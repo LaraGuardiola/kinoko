@@ -5,6 +5,7 @@ import type { Key } from "./term.ts";
 
 export type KeyAction =
   | "abort" // Esc while running
+  | "toggle-thinking" // Ctrl-R
   | "quit" // Ctrl-D on an empty editor, or Ctrl-C with nothing to clear
   | "clear-editor" // Ctrl-C with text in the editor
   | "pull-queued" // Alt+Up
@@ -38,6 +39,8 @@ export function actionFor(key: Key, ctx: KeyContext): KeyAction {
       return ctx.editorEmpty ? "quit" : "none";
     case "ctrl-t":
       return "toggle-tools";
+    case "ctrl-r":
+      return "toggle-thinking";
     case "shift-enter":
       return ctx.running ? "follow-up" : "submit";
     case "up":

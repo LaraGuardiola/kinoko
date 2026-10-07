@@ -2,8 +2,10 @@
 // how the rows look.
 
 import { renderMarkdown } from "./markdown.ts";
+import type { Message } from "../types.ts";
 
 export const STREAM_ROWS = 12; // how much streaming text stays in the live region
+export const THINK_ROWS = 4; // how much streaming thinking stays in the live region
 export const COMPACT_ROWS = 3;
 export const ABORTED = "Aborted by user"; // what the Agent puts back for a cut-short tool
 
@@ -27,6 +29,8 @@ export interface Tokens {
 
 export interface RegionInput {
   stream: string;
+  think: string;
+  showThinking: boolean;
   tool: ToolView | undefined;
   marker: string;
   queued: QueuedView[];
@@ -46,6 +50,12 @@ export interface Region {
 /** The live region: streaming text, the running tool, marker, queued messages, editor, status. */
 export function liveRegion(input: RegionInput): Region {
   const rows: string[] = [];
+  if (input.showThinking && input.think.trim() !== "") {
+    // Thinking is dim and indented: visible, but never mistaken for the answer.
+    for (const line of tail(input.think.trim(), THINK_ROWS).split("\n")) {
+      rows.push(`${ANSI.dim}  · ${line}${ANSI.reset}`);
+    }
+  }
   if (input.stream !== "") {
     rows.push(...renderStream(input.stream));
   }
@@ -68,9 +78,13 @@ export function liveRegion(input: RegionInput): Region {
 
 /** Markdown for the streaming tail; keeps only the last rows so the region stays small. */
 export function renderStream(text: string): string[] {
+  return renderMarkdown(tail(text, STREAM_ROWS)).split("\n");
+}
+
+/** The last `rows` lines of some text. */
+function tail(text: string, rows: number): string {
   const lines = text.split("\n");
-  const tail = lines.length <= STREAM_ROWS ? text : lines.slice(-STREAM_ROWS).join("\n");
-  return renderMarkdown(tail).split("\n");
+  return lines.length <= rows ? text : lines.slice(-rows).join("\n");
 }
 
 /** The part of a long message that has to move up into the scrollback instead of the region. */
@@ -109,6 +123,29 @@ export function statusLine(parts: {
   ]
     .filter((part) => part !== "")
     .join(`${ANSI.dim} | ${ANSI.reset}`);
+}
+
+/**
+ * One finished message, as it is printed above the region: the user's own words echoed back, the
+ * model's thinking (dimmed, optional) and its answer.
+ */
+export function transcriptMessage(message: Message, opts: { showThinking: boolean }): string {
+  if (message.role === "user") {
+    return `${ANSI.inverse} ${message.content} ${ANSI.reset}`;
+  }
+  if (message.role !== "assistant") return "";
+  const blocks: string[] = [];
+  if (opts.showThinking && (message.thinking ?? "") !== "") {
+    blocks.push(thinkingRows(message.thinking!, Number.MAX_SAFE_INTEGER).join("\n"));
+  }
+  if (message.content.trim() !== "") blocks.push(renderMarkdown(message.content));
+  return blocks.join("\n");
+}
+
+/** Thinking, dim and indented: visible, but never mistaken for the answer. */
+export function thinkingRows(think: string, rows: number): string[] {
+  const lines = tail(think.trim(), rows).split("\n");
+  return lines.map((line) => `${ANSI.dim}  · ${line}${ANSI.reset}`);
 }
 
 /** Tool arguments on one line, trimmed: the region is narrow. */

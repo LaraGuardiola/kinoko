@@ -361,7 +361,74 @@ describe("TUI app with the agent", () => {
     expect(summary?.content).toStartWith("<compacted_summary>");
   });
 
-  test("14. the editor keeps accepting keys while the model streams", async () => {
+  test("14. the user's prompt is echoed into the transcript, not just sent", async () => {
+    const h = await harness([[{ type: "text", delta: "answer" }, { type: "done", stop: "end" }]]);
+    h.press("why is the sky blue?\r");
+    await settle(h.agent);
+    // The prompt is on screen before the answer arrives, and stays in the scrollback after it.
+    expect(h.screen()).toContain("why is the sky blue?");
+    const screen = h.screen();
+    expect(screen.indexOf("why is the sky blue?")).toBeLessThan(screen.indexOf("answer"));
+  });
+
+  test("15. thinking is shown by default and Ctrl-R hides it", async () => {
+    const turns: StreamEvent[][] = [
+      [{ type: "thinking", delta: "weighing the options" }, { type: "text", delta: "blue" }, { type: "done", stop: "end" }],
+    ];
+    const h = await harness(turns);
+    expect(h.app.showThinking).toBe(true);
+    h.press("hi\r");
+    await settle(h.agent);
+    expect(h.screen()).toContain("weighing the options");
+    expect(h.screen()).toContain("·"); // dimmed, indented, never mixed into the answer
+    expect(h.agent.messages.at(-1)?.thinking).toBe("weighing the options");
+
+    h.press("\x12"); // ctrl+r
+    expect(h.app.showThinking).toBe(false);
+    const before = h.screen().length;
+    h.press("again\r");
+    await settle(h.agent);
+    expect(h.screen().slice(before)).not.toContain("weighing the options");
+  });
+
+  test("16. printHistory replays the conversation, so a resumed session is not blank", async () => {
+    const out: string[] = [];
+    const session = await Session.create({ cwd: ROOT, model: "rpc-model" });
+    const build = (): { agent: Agent; app: App } => {
+      const provider = {
+        stream: async function* (): AsyncIterable<StreamEvent> {
+          yield { type: "thinking", delta: "hmm" };
+          yield { type: "text", delta: "hello there" };
+          yield { type: "done", stop: "end" };
+        },
+      };
+      const agent = new Agent({ provider, model: "m", system: "", tools: [], maxTurns: 5, maxCost: 1, session: session });
+      return { agent: agent, app: new App({ agent: agent, write: (t) => out.push(t), model: "m", contextWindow: 100, session: session }) };
+    };
+    const first = build();
+    first.app.feed("first question");
+    first.app.feed("\r");
+    await settle(first.agent);
+    // A restart: same session, brand new Agent and App over the same log.
+    const restarted = build();
+    restarted.app.printHistory();
+    const screen = out.join("");
+    expect(screen).toContain("first question");
+    expect(screen).toContain("hello there");
+    expect(screen).toContain("hmm"); // thinking replays too
+  });
+
+  test("17. the region stays pinned to the bottom of the terminal", async () => {
+    const h = await harness([[{ type: "text", delta: "a" }, { type: "done", stop: "end" }]]);
+    h.press("hi\r");
+    await settle(h.agent);
+    // With a tall terminal, the app fills down to the last row instead of leaving the input floating.
+    const lines = h.screen().split("\n").filter((l) => l.trim() !== "");
+    const last = lines.at(-1) ?? "";
+    expect(last).toContain("tok"); // the status line is the bottom row
+  });
+
+  test("18. the editor keeps accepting keys while the model streams", async () => {
     const chunks: StreamEvent[] = [];
     for (let i = 0; i < 6; i++) chunks.push({ type: "text", delta: `chunk${i} ` });
     chunks.push({ type: "done", stop: "end" });

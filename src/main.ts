@@ -201,6 +201,7 @@ if (tui) {
   const app = new App({
     agent: agent,
     write: (text) => term.write(text),
+    rows: () => term.rows,
     model: config.model,
     contextWindow: config.contextWindow,
     session: session,
@@ -209,13 +210,14 @@ if (tui) {
       process.exit(0);
     },
   });
-  term.on({ key: (key) => app.handleKey(key), resize: () => app.render() });
+  term.on({ key: (key) => app.handleKey(key), resize: () => app.repaint() });
   const loop = setInterval(() => {
     term.pollKeys(); // a lone Esc waits one frame before it counts
     app.render();
   }, 33);
   term.start();
   term.write(ansi.hide);
+  app.printHistory(); // a resumed session opens on its conversation, not on an empty screen
   app.render();
   process.on("SIGINT", () => app.handleKey({ name: "ctrl-c" }));
   await new Promise<void>(() => undefined); // runs until the user quits

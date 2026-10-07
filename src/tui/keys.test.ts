@@ -45,9 +45,11 @@ describe("tui key bindings (docs/interruption.md)", () => {
     expect(actionFor(key("up"), idle)).toBe("editor");
   });
 
-  test("7. Ctrl-T toggles tool output everywhere", () => {
+  test("7. Ctrl-T and Ctrl-R toggle tool output and thinking", () => {
     expect(actionFor(key("ctrl-t"), idle)).toBe("toggle-tools");
     expect(actionFor(key("ctrl-t"), running)).toBe("toggle-tools");
+    expect(actionFor(key("ctrl-r"), idle)).toBe("toggle-thinking");
+    expect(actionFor(key("ctrl-r"), running)).toBe("toggle-thinking");
   });
 
   test("8. everything else goes to the editor", () => {

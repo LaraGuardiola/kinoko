@@ -34,11 +34,16 @@ an `AbortSignal`, nothing blocks the event loop, and the keyboard always wins:
 | `Ctrl-D` | quit (empty editor) | — |
 | `Alt+Up` | — | pull the newest queued message back into the editor |
 | `Ctrl-T` | expand or collapse tool output | same |
+| `Ctrl-R` | show or hide the model's thinking (on by default) | same |
 | `Ctrl-P` / `Ctrl-N` | previous / next history entry | same |
 | `Ctrl-O` | newline inside the editor | same |
 
 Queued messages are never lost: abort a run and they come back in the editor with an
 `Interrupted` marker. `docs/interruption.md` is the contract.
+
+The transcript is the scrollback: your own prompt is echoed the moment you send it, the model's
+thinking scrolls above its answer (dimmed, `Ctrl-R` to hide it), and the editor plus status line
+stay pinned to the bottom row however much is on screen.
 
 ## The five tools
 

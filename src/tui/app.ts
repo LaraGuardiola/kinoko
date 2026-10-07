@@ -10,7 +10,19 @@ import type { Key } from "./term.ts";
 import { Editor } from "./editor.ts";
 import { Renderer } from "./render.ts";
 import { renderMarkdown } from "./markdown.ts";
-import { ABORTED, HELP, STREAM_ROWS, liveRegion, oneLine, overflow, statusLine, toolBlock, wrapTo } from "./view.ts";
+import {
+  ABORTED,
+  HELP,
+  STREAM_ROWS,
+  liveRegion,
+  oneLine,
+  overflow,
+  statusLine,
+  thinkingRows,
+  toolBlock,
+  transcriptMessage,
+  wrapTo,
+} from "./view.ts";
 import { actionFor } from "./keys.ts";
 import type { QueuedView, ToolView } from "./view.ts";
 import type { Agent, RunResult } from "../loop.ts";
@@ -23,6 +35,8 @@ import type { Message } from "../types.ts";
 export interface AppOptions {
   agent: Agent;
   write: (text: string) => void;
+  /** Terminal height, so the live region can stay pinned to the bottom. */
+  rows?: () => number;
   /** 0-based model id shown in the status line. */
   model: string;
   contextWindow: number;
@@ -46,6 +60,8 @@ export class App {
 
   #running = false;
   #stream = ""; // assistant text still streaming
+  #think = ""; // assistant thinking still streaming
+  #showThinking = true; // ctrl+r hides it
   #tool: ToolView | undefined;
   #queued: QueuedView[] = [];
   #toolBlocksFull = false; // ctrl+t
@@ -55,7 +71,8 @@ export class App {
 
   constructor(opts: AppOptions) {
     this.#agent = opts.agent;
-    this.#renderer = new Renderer({ write: opts.write });
+    this.#renderer = new Renderer({ write: opts.write, rows: opts.rows });
+    this.#renderer.prime();
     this.#editor = new Editor();
     this.#model = opts.model;
     this.#window = opts.contextWindow;
@@ -130,6 +147,10 @@ export class App {
         this.#toolBlocksFull = !this.#toolBlocksFull;
         this.render();
         return;
+      case "toggle-thinking":
+        this.#showThinking = !this.#showThinking;
+        this.render();
+        return;
       case "pull-queued":
         this.#pullQueued();
         return;
@@ -162,8 +183,10 @@ export class App {
     }
     this.#editor.remember(text);
     this.#editor.clear();
+    this.#printAbove(transcriptMessage({ id: "echo", role: "user", content: text }, this.#viewOptions()));
     this.#running = true;
     this.#stream = "";
+    this.#think = "";
     this.#marker = "";
     if (this.#agent.state === "running") {
       // Already running: this is a steer. queue_change updates the queued area.
@@ -216,6 +239,10 @@ export class App {
       case "message_delta":
         this.#stream += e.delta;
         return;
+      case "think_delta":
+        this.#think += e.delta;
+        this.render();
+        return;
       case "tool_start":
         this.#tool = {
           name: e.call.name,
@@ -264,9 +291,16 @@ export class App {
       // Text that no longer fits moves up into the scrollback instead of the region.
       const spilled = overflow(this.#stream);
       if (spilled !== "") this.#printAbove(renderMarkdown(spilled));
-      const rows = this.#stream.split("\n");
-      this.#stream = rows.length <= STREAM_ROWS ? this.#stream : rows.slice(-STREAM_ROWS).join("\n");
+      this.#stream = keepTail(this.#stream, STREAM_ROWS);
     }
+    // The finished message joins the scrollback: thinking (if shown) first, then what was still
+    // streaming in the region. The overflow above already carried the rest, so nothing repeats.
+    if (this.#showThinking && this.#think.trim() !== "") {
+      this.#printAbove(thinkingRows(this.#think, Number.MAX_SAFE_INTEGER).join("\n"));
+    }
+    if (this.#stream.trim() !== "") this.#printAbove(renderMarkdown(this.#stream));
+    this.#stream = "";
+    this.#think = "";
     this.render();
   }
 
@@ -304,12 +338,38 @@ export class App {
     this.#renderer.printAbove(text);
   }
 
+  #viewOptions(): { showThinking: boolean } {
+    return { showThinking: this.#showThinking };
+  }
+
+  /** Shows the whole conversation again, so a resumed session is not an empty screen. */
+  printHistory(): void {
+    for (const message of this.#agent.messages) {
+      if (message.role === "tool") continue; // tool output already went to the scrollback
+      const printed = transcriptMessage(message, this.#viewOptions());
+      if (printed !== "") this.#printAbove(printed);
+    }
+    this.render();
+  }
+
+  get showThinking(): boolean {
+    return this.#showThinking;
+  }
+
+  /** Repaints everything: used on resize. */
+  repaint(): void {
+    this.#renderer.redraw();
+    this.render();
+  }
+
   // ---- the live region ----
 
   #state(): { lines: string[]; row: number; col: number } {
     const view = this.#editor.view(wrapTo(this.#window));
     return liveRegion({
       stream: this.#stream,
+      think: this.#think,
+      showThinking: this.#showThinking,
       tool: this.#tool,
       marker: this.#marker,
       queued: this.#queued,
@@ -370,3 +430,8 @@ export class App {
   }
 }
 
+/** The last `rows` lines of streamed text: the rest has already gone to the scrollback. */
+function keepTail(text: string, rows: number): string {
+  const lines = text.split("\n");
+  return lines.length <= rows ? text : lines.slice(-rows).join("\n");
+}

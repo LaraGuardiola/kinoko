@@ -31,6 +31,7 @@ export type KeyName =
   | "ctrl-n"
   | "ctrl-l"
   | "ctrl-t" // expand/collapse tool output
+  | "ctrl-r" // show/hide the model's thinking
   | "ctrl-o" // newline while idle (Alt+Enter is taken by follow-up)
   | "unknown";
 
@@ -77,6 +78,7 @@ const CTRL: Record<string, KeyName> = {
   "\x0e": "ctrl-n",
   "\x0c": "ctrl-l",
   "\x14": "ctrl-t",
+  "\x12": "ctrl-r",
   "\x0f": "ctrl-o",
   "\x7f": "backspace",
   "\x08": "backspace",
@@ -260,7 +262,8 @@ export class Term {
   }
 
   get rows(): number {
-    return process.stdout.rows ?? 24;
+    // A pty that has not been sized reports 0, which would break the bottom anchoring.
+    return Math.max(8, process.stdout.rows ?? 24);
   }
 
   /** Subscribes to keys and resizes. `start()` is separate so tests need no terminal. */

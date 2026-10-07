@@ -29,7 +29,7 @@ describe("tui key parser", () => {
       "ctrl-c",
       "ctrl-d",
     ]);
-    expect(names("\x01", "\x05", "\x0b", "\x15", "\x17", "\x10", "\x0e")).toEqual([
+    expect(names("\x01", "\x05", "\x0b", "\x15", "\x17", "\x10", "\x0e", "\x14", "\x12")).toEqual([
       "ctrl-a",
       "ctrl-e",
       "ctrl-k",
@@ -37,6 +37,8 @@ describe("tui key parser", () => {
       "ctrl-w",
       "ctrl-p",
       "ctrl-n",
+      "ctrl-t",
+      "ctrl-r",
     ]);
   });
 
