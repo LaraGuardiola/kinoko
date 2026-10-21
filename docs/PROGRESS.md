@@ -1181,3 +1181,10 @@ Deferred, for whenever an Anthropic model is actually needed:
   speaker off is silence at once. The sentence cut is sentences.ts ported to Kotlin, same tests.
 - Checked on the emulator through Android's audio state, then by the owner on the phone.
 - NOT done: speaking to the phone (STT on the phone), history read aloud.
+
+## fix/tool-band-control-chars: tool output with \r no longer breaks its band
+- A CRLF page (curl to the router) left a \r in each row: the cursor went home and the band's
+  padding painted over the text, so rows showed half-erased and the band went ragged. tools.ts
+  `printable` now keeps what follows the last \r (also right for progress bars), turns tabs into
+  spaces and drops other control characters and non-colour escapes; colours stay.
+- NOT done: errorBlock (provider errors) is not cleaned the same way; nothing seen there yet.

@@ -347,6 +347,21 @@ describe("tool blocks", () => {
     expect(bad.startsWith("\x1b[48;2;50;30;36m")).toBe(true);
   });
 
+  test("carriage returns and stray control characters in the output never break the band", () => {
+    // A page served with CRLF, a progress bar, a bell and a cursor move: each row still fills the band.
+    const output = "<title>Router</title>\r\n10%\r55%\r100%\n\x07bell\x1b[2Kgone\n\x1b[31mred\x1b[0m";
+    const rows = toolBlock({ name: "bash", args: "curl", output, aborted: false }, true, 30).split("\n");
+    for (const row of rows) {
+      for (const stray of ["\r", "\x07", "\x1b[2K"]) expect(row).not.toContain(stray);
+      expect(stripAnsi(row)).toHaveLength(28);
+    }
+    const text = rows.map((row) => stripAnsi(row).trim());
+    expect(text).toContain("<title>Router</title>");
+    expect(text).toContain("100%");
+    expect(text).toContain("bellgone");
+    expect(rows.some((row) => row.includes("\x1b[31mred"))).toBe(true);
+  });
+
   test("the tool dot is yellow, like the name", () => {
     const region = liveRegion(input({ tools: [{ name: "bash", args: "ls", live: true }] }));
     expect(region.lines[0]?.startsWith("\x1b[38;5;221m●")).toBe(true);
