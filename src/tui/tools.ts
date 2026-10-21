@@ -80,12 +80,24 @@ export function toolBlock(tool: ToolView, full: boolean, width = 80): string {
   const rows = [
     "",
     ...wrapAnsi(head, inner),
-    ...shown.flatMap((row) => wrapAnsi(row.replace(/\t/g, "  "), inner - 2)).map((row) => `  ${row}`),
+    ...shown.flatMap((row) => wrapAnsi(printable(row), inner - 2)).map((row) => `  ${row}`),
   ];
   const hidden = all.length - shown.length;
   if (hidden > 0) rows.push(`  ${ANSI.dim}… ${hidden} more lines (ctrl+t)${ANSI.reset}`);
   rows.push("");
   return band(rows, toolFailed(tool.output) ? ANSI.bgErr : ANSI.bgOk, inner);
+}
+
+/**
+ * An output row as the terminal can draw it on the band: a carriage return keeps what follows it
+ * (CRLF pages, progress bars), tabs become spaces, and other control characters and escapes other
+ * than colours go. A stray \r sent the cursor home and the band's padding wiped the row.
+ */
+function printable(row: string): string {
+  return (row.split("\r").findLast((part) => part !== "") ?? "")
+    .replace(/\t/g, "  ")
+    // oxlint-disable-next-line no-control-regex -- control characters are exactly what is cut
+    .replace(/\x1b\[[0-9;?]*[@-ln-~]|\x1b(?!\[[0-9;]*m)|[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f]/g, "");
 }
 
 /** A run that failed (the provider's error): its message on the same red band as a failed tool. */
