@@ -4,10 +4,15 @@ import { checkRead, remember } from "./tracker";
 import type { Tool, ToolContext } from "../types";
 
 interface Range {
+  index: number;
   start: number;
   end: number;
   repl: string;
 }
+
+/** Models do not agree on the names: Qwen says old_text/new_text, others old_string/new_string. */
+const OLD_KEYS = ["old", "old_text", "old_string", "oldText"] as const;
+const NEW_KEYS = ["new", "new_text", "new_string", "newText"] as const;
 
 interface Norm {
   s: string;
@@ -82,13 +87,40 @@ function overlap(target: Set<string>, line: string): number {
   return count;
 }
 
+/** The first string under any of `keys`, canonical name first. */
+function valueOf(edit: Record<string, unknown>, keys: readonly string[]): unknown {
+  for (const key of keys) {
+    const value = edit[key];
+    if (typeof value === "string") return value;
+  }
+  return undefined;
+}
+
+/** One line, cut before it fills the hint. */
+function preview(line: string): string {
+  return line.length > 160 ? `${line.slice(0, 160)}…` : line;
+}
+
+/** The first line where the model's `old` differs from the real window, with both bytes visible. */
+function firstDifference(old: string, window: string[], from: number): string {
+  const want = old.split("\n").map((l) => l.replace(/\r$/, "")).slice(0, 20);
+  for (const [i, yours] of want.entries()) {
+    const real = window[i];
+    if (real === undefined) return `First difference at old line ${i + 1}: the file's window ends at line ${from + i}.`;
+    if (yours === real) continue;
+    return `First difference at old line ${i + 1} (file line ${from + i + 1}):\n  yours: ${JSON.stringify(preview(yours))}\n  file:  ${JSON.stringify(preview(real))}`;
+  }
+  return "";
+}
+
 /**
  * The file text most like `old`, as a window of its size, so the model can copy the real lines
- * instead of guessing again. Each line of `old` votes for where the window starts.
+ * instead of guessing again. Each line of `old` votes for where the window starts. The first
+ * differing line is named explicitly: "not found" is usually one wrong character, not the whole block.
  */
 function closest(content: string, old: string): string {
-  const lines = content.split("\n");
-  const want = old.split("\n").slice(0, 20);
+  const lines = content.split("\n").map((l) => l.replace(/\r$/, ""));
+  const want = old.split("\n").map((l) => l.replace(/\r$/, "")).slice(0, 20);
   let best = { score: 0, at: 0 };
   for (const [i, w] of want.entries()) {
     const t = w.trim();
@@ -103,8 +135,10 @@ function closest(content: string, old: string): string {
   if (best.score === 0) return "Nothing similar in the file: read it again.";
   const from = Math.max(0, best.at);
   const to = Math.min(lines.length, from + want.length);
-  const rows = lines.slice(from, to).map((l, k) => `${from + k + 1}: ${l}`);
-  return `Closest text (lines ${from + 1}-${to}):\n${rows.join("\n")}`;
+  const window = lines.slice(from, to);
+  const rows = window.map((l, k) => `${from + k + 1}: ${l}`);
+  const diff = firstDifference(old, window, from);
+  return `Closest text (lines ${from + 1}-${to}):\n${rows.join("\n")}${diff ? `\n${diff}` : ""}`;
 }
 
 /** Lines of context around an edit in its result, and the most shown per edit. */
@@ -130,37 +164,46 @@ async function editRun(args: Record<string, unknown>, ctx: ToolContext): Promise
   if (!Array.isArray(rawEdits)) return "ERROR: edit: edits must be an array of { old, new }";
   let norm: Norm | undefined; // built only when an old string does not match byte for byte
   const ranges: Range[] = [];
-  for (const raw of rawEdits) {
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return "ERROR: edit: each edit must be an object";
-    const e = raw as Record<string, unknown>;
-    const old = e.old;
-    const repl = e.new;
-    if (typeof old !== "string" || typeof repl !== "string") return "ERROR: edit: old and new must be strings";
-    if (!old) return "ERROR: edit: old must not be empty";
+  for (const [index, raw] of rawEdits.entries()) {
+    const where = `edit #${index + 1}/${rawEdits.length}`;
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return `ERROR: edit: ${where} must be an object; no changes applied`;
+    const edit = raw as Record<string, unknown>;
+    const old = valueOf(edit, OLD_KEYS);
+    const repl = valueOf(edit, NEW_KEYS);
+    if (typeof old !== "string" || typeof repl !== "string") {
+      const missing = [typeof old !== "string" ? '"old"' : "", typeof repl !== "string" ? '"new"' : ""].filter(Boolean).join(" and ");
+      const keys = Object.keys(edit).join(", ") || "none";
+      return `ERROR: edit: ${where} in ${path} is missing ${missing} (got keys: ${keys}). Each edit needs string "old" and "new"; no changes applied.`;
+    }
+    if (!old) return `ERROR: edit: ${where} in ${path} has empty "old"; no changes applied.`;
     // A CRLF file (Windows) takes the model's "\n" as "\r\n", in what it looks for and what it writes.
     const crlf = isCrlf(content);
     const want = withEndings(old, crlf);
     const put = withEndings(repl, crlf);
     let hits = findAll(content, want);
-    let rangeAt = (h: number): Range => ({ start: h, end: h + want.length, repl: put });
+    let rangeAt = (h: number): Range => ({ index, start: h, end: h + want.length, repl: put });
     if (hits.length === 0) {
       // Fallback: forgive smart quotes, NFKC variants and trailing whitespace.
       const n = (norm ??= normalize(content));
       const nold = normalize(old).s;
       hits = nold ? findAll(n.s, nold) : [];
-      rangeAt = (h) => ({ start: n.map[h] ?? 0, end: (n.map[h + nold.length - 1] ?? content.length) + 1, repl: put });
+      rangeAt = (h) => ({ index, start: n.map[h] ?? 0, end: (n.map[h + nold.length - 1] ?? content.length) + 1, repl: put });
     }
-    if (hits.length === 0) return `ERROR: edit: old text not found in ${path}. ${closest(content, old)}`;
+    if (hits.length === 0) return `ERROR: edit: ${where} in ${path}: old text not found; no changes applied. ${closest(content, old)}`;
     if (hits.length > 1) {
       const at = hits.slice(0, 3).map((h) => lineOf(content, rangeAt(h).start));
-      return `ERROR: edit: ambiguous — old text matches ${hits.length} times in ${path} (lines ${at.join(", ")}…); add more context`;
+      return `ERROR: edit: ${where} in ${path}: ambiguous — old text matches ${hits.length} times (lines ${at.join(", ")}…); add more context; no changes applied`;
     }
     ranges.push(rangeAt(hits[0]!));
   }
 
   ranges.sort((a, b) => a.start - b.start);
   for (let k = 1; k < ranges.length; k++) {
-    if (ranges[k]!.start < ranges[k - 1]!.end) return "ERROR: edit: edits overlap — merge them into one edit";
+    const before = ranges[k - 1]!;
+    const after = ranges[k]!;
+    if (after.start < before.end) {
+      return `ERROR: edit: edit #${before.index + 1}/${rawEdits.length} and edit #${after.index + 1}/${rawEdits.length} overlap at line ${lineOf(content, after.start)} in ${path}; merge them into one edit; no changes applied`;
+    }
   }
 
   let out = content;
