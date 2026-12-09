@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.1
+
+The phone reads kinoko's replies aloud, and a handful of rough edges from everyday use.
+
+### The phone (through the hub)
+- `GET /v1/speech` says whether this computer can speak and in which voice; `POST /v1/speech`
+  `{"text"}` streams the sentence's raw PCM back, so a paired phone can read replies aloud
+  sentence by sentence (the app's speaker button). Needs the `voice` extension's TTS backend.
+
+### Fixes
+- `edit` tolerates the key names models actually send (`old_text`/`new_text` and the other aliases
+  Qwen uses), and every edit error says which edit failed, with the first differing line on a
+  not-found. 18 of 73 saved edit errors were this contract mismatch.
+- A server started with `&` (`bun server.ts &`, or after `cd app &&`) no longer holds bash until its
+  five-minute timeout, and the timeout no longer kills it.
+- Tool output with carriage returns (CRLF pages, progress bars) no longer breaks its band: only what
+  follows the last `\r` is kept, and stray control characters are dropped.
+
 ## 0.4.0
 
 Kinoko Lab, a live look inside the harness, and talking with kinoko: it hears you and answers out

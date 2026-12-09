@@ -1202,3 +1202,8 @@ Deferred, for whenever an Anthropic model is actually needed:
   line-number edit variant.
 - Assumption: aliases are only a compatibility shim; the tool's schema and description still teach
   `{old,new}`.
+
+## Release 0.4.1
+- Cut the phone's `/v1/speech` read-aloud plus the bash-leftover, tool-band and edit-contract fixes.
+  `bun run check` green (585 tests); package.json and CHANGELOG at 0.4.1; tag `v0.4.1`.
+- NOT done: no new runtime changes in this branch beyond the version bump.
