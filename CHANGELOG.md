@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.2
+
+Memory is global by default.
+
+### Memory (the `memory` extension)
+- Facts the model writes now go to the owner's global log (`~/.kinoko/memory/global.jsonl`) unless
+  the call asks for `scope: "project"`, so a preference learned in one project follows the owner to
+  the next. `/memory add` adds to global too. Project facts (`<project>/.kinoko/memory.jsonl`) remain
+  available on request, and are still injected when present.
+- `~/.kinoko/memory.json` keeps working: `"projectMemory": false` reads and writes global only.
+
 ## 0.4.1
 
 The phone reads kinoko's replies aloud, and a handful of rough edges from everyday use.

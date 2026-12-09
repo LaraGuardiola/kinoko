@@ -1218,3 +1218,19 @@ Deferred, for whenever an Anthropic model is actually needed:
   no cross-machine sync.
 - Assumption: project memory at `<cwd>/.kinoko/memory.jsonl` (committable), global at
   `~/.kinoko/memory/global.jsonl`.
+
+## feat/memory-global: memory is global by default (kinoko-extensions, merged)
+- The `memory` extension now stores new facts in `~/.kinoko/memory/global.jsonl` unless the call
+  passes `scope: "project"`; `/memory add` goes to global. Project facts are still read and injected
+  when they exist. docs/memory.md says the same (default global, project opt-in).
+- Checked: `bun run check` in both repos (kinoko 585 tests; extensions 148 tests), lint and tsc clean.
+  `docs/memory.md` is the only core change: no runtime code touched.
+- NOT done: the `/memory` command has no scoped add (`/memory add project <fact>`); use the tool or
+  ask the model. Past-session search still scans the current project's sessions only.
+- Assumption: the owner updates the installed extension from main (`/extensions`); the copy in
+  `~/.kinoko/ext/memory` was already in sync at commit time.
+
+## Release 0.4.2
+- Bumped package.json and CHANGELOG to 0.4.2 for the global-memory default (extension change; no
+  core runtime change). Rebuilt and reinstalled `~/.local/bin/kinoko`.
+- NOT done: no tag and no GitHub release cut (not asked); say the word and the tag is pushed.
