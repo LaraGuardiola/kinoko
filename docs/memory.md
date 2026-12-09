@@ -73,7 +73,7 @@ subcommand can rewrite it if it ever grows.
 The model writes through `memory add`; the tool description carries the policy:
 
 - One durable, reusable fact per entry, one line, with `tags`, an optional `key` (for upserts), and
-  a `scope` (default: project).
+  a `scope` (default: global; `project` for facts only that project should see).
 - Record preferences, conventions, decisions, environment facts, and gotchas. Not transient task
   state, not speculation, not secrets (keys, tokens, passwords).
 - A fact that changed is added again with the same `key`; the old one is superseded.
