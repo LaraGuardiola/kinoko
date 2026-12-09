@@ -1207,3 +1207,14 @@ Deferred, for whenever an Anthropic model is actually needed:
 - Cut the phone's `/v1/speech` read-aloud plus the bash-leftover, tool-band and edit-contract fixes.
   `bun run check` green (585 tests); package.json and CHANGELOG at 0.4.1; tag `v0.4.1`.
 - NOT done: no new runtime changes in this branch beyond the version bump.
+
+## docs/memory: the design for durable memory (approved)
+- docs/memory.md: memory as an extension (no core changes): pinned facts injected into the system
+  prompt through `before_provider_request` (~500 tokens, oldest demoted), plus an append-only JSONL
+  archive searched lexically with a `memory` tool and `/memory`, plus past-session search over
+  compaction summaries and the owner's prompts. No RAG, no embeddings, explicit writes only.
+- NOT done: the extension itself lives in kinoko-extensions (feat/memory) and is not merged yet;
+  no end-of-run LLM extraction (the extension API has no provider access), no memory-log compaction,
+  no cross-machine sync.
+- Assumption: project memory at `<cwd>/.kinoko/memory.jsonl` (committable), global at
+  `~/.kinoko/memory/global.jsonl`.
