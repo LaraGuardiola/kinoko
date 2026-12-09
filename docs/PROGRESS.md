@@ -1188,3 +1188,17 @@ Deferred, for whenever an Anthropic model is actually needed:
   `printable` now keeps what follows the last \r (also right for progress bars), turns tabs into
   spaces and drops other control characters and non-colour escapes; colours stay.
 - NOT done: errorBlock (provider errors) is not cleaned the same way; nothing seen there yet.
+
+## fix/edit-model-contract: edit tolerates the names models actually send
+- `edit` now accepts `old`/`new` plus the aliases Qwen and others use (`old_text`, `new_text`,
+  `old_string`, `new_string`, `oldText`, `newText`), canonical names first. Across the saved
+  sessions, 18 of 73 edit errors were this contract mismatch alone (14 in December, all Qwen).
+- Every edit error now says which edit of the batch failed (`edit #2/7`) and which keys arrived.
+  Not-found also shows the first differing line with both strings; overlap names the two edits and
+  the line. All batch errors say "no changes applied"; the call is still all-or-none.
+- Checked: `bun run check` (585 tests, lint and both tsc passes clean); three new tool tests cover
+  aliases, missing keys, and the first-difference hint.
+- NOT done: no auto-retry or partial application of a failed batch (atomicity kept), and no
+  line-number edit variant.
+- Assumption: aliases are only a compatibility shim; the tool's schema and description still teach
+  `{old,new}`.

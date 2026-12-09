@@ -75,6 +75,45 @@ describe("kinoko core tools", () => {
     expect(text).toBe("keep this\n  OUTDATED line  \nkeep this too\n");
   });
 
+  test("edit: old_text/new_text aliases are accepted", async () => {
+    const dir = fresh("alias");
+    writeFileSync(join(dir, "a.txt"), "alpha\nbeta\n");
+    const e = pick("edit");
+    const r = pick("read");
+    await r.run({ path: "a.txt" }, ctx(dir));
+    const ok = await e.run({ path: "a.txt", edits: [{ old_text: "beta", new_text: "gamma" }] }, ctx(dir));
+    expect(ok.includes("ERROR")).toBe(false);
+    expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("alpha\ngamma\n");
+  });
+
+  test("edit: a missing key names the edit and the keys received", async () => {
+    const dir = fresh("keys");
+    writeFileSync(join(dir, "a.txt"), "alpha\nbeta\n");
+    const e = pick("edit");
+    const r = pick("read");
+    await r.run({ path: "a.txt" }, ctx(dir));
+    const bad = await e.run({ path: "a.txt", edits: [{ old: "alpha", new: "A" }, { old: "beta", new2: "B" }] }, ctx(dir));
+    expect(bad).toContain("edit #2/2");
+    expect(bad).toContain('missing "new"');
+    expect(bad).toContain("new2");
+    expect(bad).toContain("no changes applied");
+    expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("alpha\nbeta\n");
+  });
+
+  test("edit: not found names the edit and the first differing line", async () => {
+    const dir = fresh("diff");
+    writeFileSync(join(dir, "a.txt"), "alpha one\nbeta one\ngamma two\n");
+    const e = pick("edit");
+    const r = pick("read");
+    await r.run({ path: "a.txt" }, ctx(dir));
+    const out = await e.run({ path: "a.txt", edits: [{ old: "alpha", new: "A" }, { old: "beta  one\ngamma three", new: "X" }] }, ctx(dir));
+    expect(out).toContain("edit #2/2");
+    expect(out).toContain("First difference at old line 1 (file line 2)");
+    expect(out).toContain('yours: "beta  one"');
+    expect(out).toContain('file:  "beta one"');
+    expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("alpha one\nbeta one\ngamma two\n");
+  });
+
   test("edit: ambiguous (N matches) vs not found, with line hints", async () => {
     const dir = fresh("amb");
     writeFileSync(join(dir, "a.txt"), "alpha one\nbeta one\ngamma two\n");
@@ -97,7 +136,8 @@ describe("kinoko core tools", () => {
     const r = pick("read");
     await r.run({ path: "a.txt" }, ctx(dir));
     const bad = await e.run({ path: "a.txt", edits: [{ old: "abc", new: "X" }, { old: "cde", new: "Y" }] }, ctx(dir));
-    expect(bad).toContain("overlap");
+    expect(bad).toContain("edit #1/2 and edit #2/2 overlap");
+    expect(bad).toContain("no changes applied");
     const text = readFileSync(join(dir, "a.txt"), "utf8");
     expect(text).toBe("abcdef\n");
     // Separate edits in one call all apply (this used to be rejected as an overlap).
