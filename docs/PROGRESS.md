@@ -1277,3 +1277,8 @@ Deferred, for whenever an Anthropic model is actually needed:
   then the second, and folding the first leaves the second whole.
 - NOT done: the pointer is the last motion event, so a keyboard scroll after hovering leaves it
   pointing at the old row; version 0.4.4 is not done yet (waiting for the owner's validation).
+
+## Release 0.4.4
+- Bumped package.json and CHANGELOG to 0.4.4 for the pointer-aware Ctrl+T (no protocol change).
+  `bun run check` green (598 tests); rebuilt and reinstalled `~/.local/bin/kinoko`.
+- NOT done: no tag nor GitHub release cut (not asked).
