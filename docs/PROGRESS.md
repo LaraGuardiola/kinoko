@@ -1364,3 +1364,10 @@ Deferred, for whenever an Anthropic model is actually needed:
 ## fix/status-mushroom: the live tokens/s shows a mushroom
 - The status line's live speed is `🍄 50.4 tok/s` instead of a lightning bolt; `~` still means the last
   request's rate. Tests, README and the stats entry above say the same. `bun run check` green.
+
+## Release 0.4.5
+- Cut the six changes of this cycle: session privacy, project-extension trust, click-to-expand (with
+  code panels for `write`), the engine's tokens/s in the status line (mushroom), image reads and the
+  write code panel. package.json and CHANGELOG at 0.4.5; `bun run check` green (611 tests); rebuilt and
+  reinstalled `~/.local/bin/kinoko`.
+- NOT done: no protocol version change (none needed); the release workflow builds the five binaries.

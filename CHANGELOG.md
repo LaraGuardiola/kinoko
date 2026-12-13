@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.4.5
+
+A click opens a block, the engine's own speed, and a model that can read a picture.
+
+### The TUI
+- A click on a tool block now expands or folds it (bash output, an edit's diff, a written file);
+  Ctrl+T is gone. Fenced code blocks fold too: a long one shows its first rows and a
+  `… N more lines (click to expand)` row, and a click on the panel (or its title) opens it again.
+  Short blocks stay whole, and a click on `⧉` still copies the code.
+- The `write` tool's block is now a syntax-coloured code panel (the file's language, line numbers,
+  `+N` in the head), folded to 12 rows until a click; the whole file is kept for a resumed session.
+- The status line shows the engine's own tokens/s, refreshed every 5 s: `🍄 50.4 tok/s` while it
+  generates and `~ 50.4 tok/s` for the last request. It reads Strata's `/metrics` (JSON, or the
+  Prometheus counters) and llama.cpp's; only an endpoint on this machine or the local network is
+  asked.
+
+### Tools
+- `read` now returns an image (PNG, JPEG, GIF, WebP) as a tool result with the picture attached, so a
+  vision model can look at a screenshot or a photo directly. Over 3.75 MB it asks for a resize; other
+  binaries are still refused.
+
+### Privacy and trust
+- Session logs are private to their user: the folder is `0700` and the JSONL `0600`, and a log left
+  readable by an older kinoko is fixed when it is loaded.
+- A project's `./.kinoko/ext` is code from the checked-out repository: it now runs only when
+  `"projectExtensions": true` is set in the config (default `false`), with a log line when it is
+  skipped. User extensions in `~/.kinoko/ext` are unaffected.
+
 ## 0.4.4
 
 Ctrl+T folds the tool block under the pointer.
