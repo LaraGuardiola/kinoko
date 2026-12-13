@@ -1323,9 +1323,10 @@ Deferred, for whenever an Anthropic model is actually needed:
 ## TUI: the engine's tokens/s in the status line
 - `src/tui/backend-stats.ts` reads `${baseUrl without /v1}/metrics` for a local endpoint only
   (`isLocal`), every 5 s: Strata's JSON `live.tok_s` while it generates, else `live.tok_s_mean` or the
-  newest request's `decode_tok_s`; a llama.cpp Prometheus `predicted_tokens_seconds` line also works.
-  It returns undefined for cloud endpoints and endpoints without metrics, so nothing is sent off the
-  machine or LAN.
+  newest request's `decode_tok_s`; the request asks for JSON, and a Prometheus answer is read too (llama.cpp's
+  `predicted_tokens_seconds`, or vLLM/Strata's `generation_tokens_total` counter, diffed into a rate by the
+  watcher). It returns undefined for cloud endpoints and endpoints without metrics, so nothing is sent off
+  the machine or LAN.
 - `main.ts` watches the App's current endpoint (`ModelSwitch.endpoint`) and hands the result to
   `App.setBackendStats`; `statusLine` adds `⚡ 50.4 tok/s` (live) or `~ 50.4 tok/s` (last request) after
   the model. The TUI's 33 ms render loop shows the new value as soon as it arrives.

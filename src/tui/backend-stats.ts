@@ -9,6 +9,10 @@ export interface BackendStats {
   tokS?: number;
   /** Now, not the last request's average. */
   live: boolean;
+  /** A cumulative generated-token counter (Prometheus), for the watcher to diff into tokS. */
+  total?: number;
+  /** When the counter was read (epoch ms). */
+  at?: number;
 }
 
 /** How often the engine is asked; it is a small local request. */
@@ -36,7 +40,8 @@ export async function readBackendStats(baseUrl: string, signal?: AbortSignal): P
   const root = baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
   if (!isLocal(root)) return undefined;
   const timeout = AbortSignal.timeout(TIMEOUT_MS);
-  const res = await fetch(`${root}/metrics`, { headers: { accept: "application/json, text/plain" }, signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]) }).catch(() => undefined);
+  // Ask for JSON first (Strata answers it); llama.cpp and vLLM answer Prometheus text.
+  const res = await fetch(`${root}/metrics`, { headers: { accept: "application/json" }, signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]) }).catch(() => undefined);
   if (!res?.ok) return undefined;
   const type = res.headers.get("content-type") ?? "";
   if (type.includes("json")) {
@@ -48,22 +53,45 @@ export async function readBackendStats(baseUrl: string, signal?: AbortSignal): P
     const mean = number(live.tok_s_mean) ?? number(data?.requests?.[0]?.decode_tok_s);
     return { ...(mean === undefined ? {} : { tokS: mean }), live: false };
   }
-  // llama.cpp's Prometheus form: `llamacpp:predicted_tokens_seconds 52.3`.
+  // Prometheus text: llama.cpp's own speed, or vLLM/Strata's cumulative counter (diffed by the watcher).
   const text = await res.text().catch(() => "");
-  const match = /(?:^|\n)(?:llamacpp:)?predicted_tokens_seconds\s+([\d.]+)/.exec(text);
-  const value = match === null ? undefined : number(Number(match[1]));
-  return value === undefined ? undefined : { tokS: value, live: true };
+  const speed = /(?:^|\n)(?:llamacpp:)?predicted_tokens_seconds\s+([\d.]+)/.exec(text);
+  if (speed !== null) {
+    const value = number(Number(speed[1]));
+    return value === undefined ? undefined : { tokS: value, live: true };
+  }
+  const total = /(?:^|\n)vllm:generation_tokens_total(?:\{[^}]*\})?\s+([\d.]+)/.exec(text);
+  if (total === null) return undefined;
+  const value = Number(total[1]);
+  return Number.isFinite(value) ? { total: value, at: Date.now(), live: true } : undefined;
+}
+
+/** The rate between two counter samples, per second; undefined when there is no positive delta. */
+export function deltaSpeed(previous: { total: number; at: number }, next: { total: number; at: number }): number | undefined {
+  const seconds = (next.at - previous.at) / 1000;
+  if (seconds <= 0) return undefined;
+  const rate = (next.total - previous.total) / seconds;
+  return rate > 0 ? rate : undefined;
 }
 
 /** Asks `endpoint()` every BACKEND_STATS_MS and hands what it says to `onStats`. Returns stop. */
 export function watchBackendStats(endpoint: () => string, onStats: (stats: BackendStats | undefined) => void): () => void {
   const stop = new AbortController();
   let busy = false;
+  let previous: { total: number; at: number } | undefined;
   const ask = async (): Promise<void> => {
     if (busy) return;
     busy = true;
     try {
-      onStats(await readBackendStats(endpoint(), stop.signal));
+      let stats = await readBackendStats(endpoint(), stop.signal);
+      if (stats?.total === undefined) previous = undefined;
+      else {
+        const sample = { total: stats.total, at: stats.at ?? Date.now() };
+        const tokS = previous === undefined ? undefined : deltaSpeed(previous, sample);
+        previous = sample;
+        stats = tokS === undefined ? { live: true } : { tokS, live: true };
+      }
+      onStats(stats);
     } finally {
       busy = false;
     }

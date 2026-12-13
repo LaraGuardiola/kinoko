@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { readBackendStats } from "../../tui/backend-stats.ts";
+import { deltaSpeed, readBackendStats } from "../../tui/backend-stats.ts";
 import { statusLine } from "../../tui/view.ts";
 
 let mode: "json" | "prom" = "json";
@@ -30,6 +30,14 @@ test("Strata idle: tok_s null falls back to the mean, then to the last request",
   const last = Bun.serve({ port: 0, fetch: () => Response.json({ live: { tok_s: null, tok_s_mean: null }, requests: [{ decode_tok_s: 48.7 }] }) });
   expect(await readBackendStats(`http://127.0.0.1:${last.port}/v1`)).toEqual({ tokS: 48.7, live: false });
   last.stop(true);
+});
+
+test("a vLLM/Strata Prometheus counter is read, and its delta becomes a rate", async () => {
+  const prom = Bun.serve({ port: 0, fetch: () => new Response('vllm:generation_tokens_total{model_name="m"} 100\n', { headers: { "content-type": "text/plain" } }) });
+  expect((await readBackendStats(`http://127.0.0.1:${prom.port}/v1`))?.total).toBe(100);
+  prom.stop(true);
+  expect(deltaSpeed({ total: 100, at: 1_000 }, { total: 350, at: 6_000 })).toBe(50);
+  expect(deltaSpeed({ total: 350, at: 6_000 }, { total: 350, at: 11_000 })).toBeUndefined();
 });
 
 test("a cloud endpoint is never asked; an endpoint without metrics says nothing", async () => {
