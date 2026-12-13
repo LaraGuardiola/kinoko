@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
+import { MAX_IMAGE_BYTES, sniffMime, toImage } from "../images.ts";
 import { remember } from "./tracker";
-import type { Tool, ToolContext } from "../types";
+import type { Tool, ToolContext, ToolResult } from "../types";
 
 const DEFAULT_LIMIT = 2000;
 /** ~10k tokens: a bigger read is cut at a line boundary, with the offset to continue from. */
@@ -20,12 +21,22 @@ function splitLines(text: string): string[] {
   return lines.map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
 }
 
-async function readRun(args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
+async function readRun(args: Record<string, unknown>, ctx: ToolContext): Promise<string | ToolResult> {
   const path = args.path;
   if (typeof path !== "string") return "ERROR: read: path must be a string";
   const abs = resolve(ctx.cwd, path);
   const file = Bun.file(abs);
   if (!await file.exists()) return `ERROR: file not found: ${path}`;
+  const head = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+  if (sniffMime(head) !== undefined) {
+    if (file.size > MAX_IMAGE_BYTES) {
+      return `ERROR: read: ${path} is ${(file.size / 1e6).toFixed(1)} MB (max ${MAX_IMAGE_BYTES / 1e6} MB); resize it first`;
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const image = toImage(bytes);
+    if (typeof image === "string") return `ERROR: read: ${image}`;
+    return { text: `read image ${path} (${image.mime}, ${(bytes.length / 1e6).toFixed(1)} MB); it is attached below for you to look at.`, images: [image] };
+  }
   const text = await file.text();
   if (fileIsBinary(text)) return `ERROR: read refused: ${path} looks binary`;
   const lines = splitLines(text);
@@ -52,7 +63,7 @@ async function readRun(args: Record<string, unknown>, ctx: ToolContext): Promise
 
 export const readTool: Tool = {
   name: "read",
-  description: "Read a text file, returning line-numbered lines (\"  12: text\"). offset = 1-based first line, limit = max lines (default 2000). Binary files are refused.",
+  description: "Read a text file, returning line-numbered lines (\"  12: text\"). offset = 1-based first line, limit = max lines (default 2000). An image (PNG, JPEG, GIF, WebP) is attached to the result for a vision model. Other binary files are refused.",
   schema: {
     type: "object",
     properties: {

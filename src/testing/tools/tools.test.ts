@@ -1,6 +1,7 @@
 import { expect, test, describe, afterAll } from "bun:test";
 import { mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync } from "node:fs";
 import { defaultTools } from "../../tools/registry";
+import { readTool } from "../../tools/read.ts";
 import type { Tool } from "../../types";
 import { join } from "node:path";
 import { groupAlive, killTree, stopHint } from "../../shell.ts";
@@ -44,6 +45,20 @@ describe("kinoko core tools", () => {
     writeFileSync(join(dir, "b.bin"), "a\u0000b");
     const bin = await r.run({ path: "b.bin" }, ctx(dir));
     expect(bin).toContain("ERROR");
+  });
+
+  test("read: an image comes back as a ToolResult with the picture attached", async () => {
+    const dir = fresh("read-image");
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+    writeFileSync(join(dir, "px.png"), png);
+    const answer = await readTool.run({ path: "px.png" }, ctx(dir));
+    expect(typeof answer).not.toBe("string");
+    if (typeof answer === "string") return;
+    expect(answer.text).toContain("read image px.png (image/png");
+    expect(answer.text).toContain("attached below");
+    expect(answer.images).toHaveLength(1);
+    expect(answer.images?.[0]?.mime).toBe("image/png");
+    expect(answer.images?.[0]?.data).toBe(png.toString("base64"));
   });
 
   test("read-before-edit enforced", async () => {
