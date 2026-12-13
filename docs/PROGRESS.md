@@ -1312,6 +1312,6 @@ Deferred, for whenever an Anthropic model is actually needed:
   `App.setBackendStats`; `statusLine` adds `⚡ 50.4 tok/s` (live) or `~ 50.4 tok/s` (last request) after
   the model. The TUI's 33 ms render loop shows the new value as soon as it arrives.
 - Tests: backend-stats.test (Strata live/idle fallbacks, llama.cpp text, cloud never asked, status line
-  live/last/none) and app.test 8d. `bun run check` green (604 tests).
+  live/last/none) and app.test 8d. `bun run check` green (607 tests).
 - NOT done: no config knob for the interval; a Strata behind Tailscale (not `isLocal`) is not polled,
   by design; the metrics body is requested whole (Strata has no lighter endpoint known).
