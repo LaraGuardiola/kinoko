@@ -33,6 +33,14 @@ test("label names the configured provider; a non-string is dropped; retries is r
     await Bun.write(`${dir}/.kinoko/config.json`, JSON.stringify({ label: 7, retries: 5 }));
     expect((await loadConfig()).label).toBeUndefined();
     expect((await loadConfig()).retries).toBe(5); // retries: a number, like the other limits
+    // Project extensions are trusted only when the config (or a flag) says so.
+    expect((await loadConfig()).projectExtensions).toBe(false);
+    await Bun.write(`${dir}/.kinoko/config.json`, JSON.stringify({ projectExtensions: true }));
+    expect((await loadConfig()).projectExtensions).toBe(true);
+    await Bun.write(`${dir}/.kinoko/config.json`, JSON.stringify({ projectExtensions: "yes" }));
+    expect((await loadConfig()).projectExtensions).toBe(false); // wrong type: dropped
+    expect((await loadConfig({ projectExtensions: "1" })).projectExtensions).toBe(true);
+    expect((await loadConfig({ projectExtensions: "false" })).projectExtensions).toBe(false);
   } finally {
     process.chdir(cwd);
     process.env.HOME = home;
