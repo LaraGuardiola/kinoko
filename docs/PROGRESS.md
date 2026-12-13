@@ -1302,3 +1302,34 @@ Deferred, for whenever an Anthropic model is actually needed:
   and the existing order/broken tests explicitly trust their project. `bun run check` green.
 - NOT done: no per-directory trust list (a project is trusted by config, not by a prompt); `/extensions`
   installs into `~/.kinoko/ext` and never writes a project folder.
+## feat/click-to-expand: a click opens or closes a block (Ctrl+T is gone)
+- Ctrl+T's global/per-block fold is replaced by a click on the block itself. Tool bands (output and edit
+  diffs) keep their fold; a click anywhere on one toggles that block's key (`tool:<call id>`), live or in
+  a resumed session. Fenced code panels fold too: a long fence shows `CODE_FOLD_ROWS` rows and a
+  `… N more lines (click to expand)` row, and a click anywhere on the panel (except its ⧉) toggles it.
+  Short blocks (<= 8 lines) have nothing to hide and do not fold; a click on ⧉ still copies.
+- `code.ts`: the copy registry now keeps whether a block is foldable, plus `foldKeyFor`, `isCodeRow`,
+  `toggleCodeFold` and `resetCodeFolds`; `codeBlock` takes `fold` (the code) and reads the state on every
+  draw, so a redraw or a resize keeps it. `markdown.ts` passes each closed fence's code. `app.ts` handles
+  the click (`#clickBlock`: jobs label, ⧉ copy, a tool block's key, then a code panel) and drops the
+  pointer tracking. `keys.ts` no longer binds Ctrl+T; `/help`, the README table and the hints say click.
+- Tests: view.test (a long fence folds and unfolds; the state is read at draw time), app.test 9 (a click
+  opens and closes a printed tool block; the next one arrives folded) and a click on a code panel
+  (folds, then opens); replay.test uses the new wording. `bun run check` green.
+- NOT done: prose (user, assistant, thinking) does not fold; a click there does nothing. The fold is
+  keyed by the block's code/id, so two identical code blocks fold together. No keyboard equivalent was
+  kept (redo one if the owner misses it).
+
+## TUI: the engine's tokens/s in the status line
+- `src/tui/backend-stats.ts` reads `${baseUrl without /v1}/metrics` for a local endpoint only
+  (`isLocal`), every 5 s: Strata's JSON `live.tok_s` while it generates, else `live.tok_s_mean` or the
+  newest request's `decode_tok_s`; a llama.cpp Prometheus `predicted_tokens_seconds` line also works.
+  It returns undefined for cloud endpoints and endpoints without metrics, so nothing is sent off the
+  machine or LAN.
+- `main.ts` watches the App's current endpoint (`ModelSwitch.endpoint`) and hands the result to
+  `App.setBackendStats`; `statusLine` adds `⚡ 50.4 tok/s` (live) or `~ 50.4 tok/s` (last request) after
+  the model. The TUI's 33 ms render loop shows the new value as soon as it arrives.
+- Tests: backend-stats.test (Strata live/idle fallbacks, llama.cpp text, cloud never asked, status line
+  live/last/none) and app.test 8d. `bun run check` green (604 tests).
+- NOT done: no config knob for the interval; a Strata behind Tailscale (not `isLocal`) is not polled,
+  by design; the metrics body is requested whole (Strata has no lighter endpoint known).

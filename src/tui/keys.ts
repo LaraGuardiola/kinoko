@@ -8,7 +8,6 @@ export type KeyAction =
   | "quit" // Ctrl-D on an empty editor, or Ctrl-C with nothing to clear
   | "clear-editor" // Ctrl-C with text in the editor
   | "pull-queued" // Alt+Up
-  | "toggle-tools" // Ctrl-T
   | "paste-image" // Ctrl-V
   | "send-now" // Alt+X while a steer waits
   | "cancel-queued" // Alt+C while messages wait
@@ -43,8 +42,6 @@ export function actionFor(key: Key, ctx: KeyContext): KeyAction {
       return ctx.editorEmpty ? "quit" : "clear-editor";
     case "ctrl-d":
       return ctx.editorEmpty ? "quit" : "none";
-    case "ctrl-t":
-      return "toggle-tools";
     case "ctrl-v":
       return "paste-image";
     case "enter":

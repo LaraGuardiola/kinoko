@@ -25,7 +25,7 @@ describe("replaying a resumed session", () => {
     expect(all).not.toContain("[kinoko]");
   });
 
-  test("Ctrl+T over one block: the full callback is asked for that tool's id", () => {
+  test("a click on one block: the full callback is asked for that tool's id", () => {
     const long = Array.from({ length: 9 }, (_, i) => `line ${i}`).join("\n");
     const messages: Message[] = [
       { id: "a", role: "assistant", content: "", toolCalls: [
@@ -37,13 +37,13 @@ describe("replaying a resumed session", () => {
     ];
     const full = new Set<string>();
     const [first, second] = replayBlocks(messages, 60, (id) => full.has(id)).filter((b) => b.kind === "tool");
-    expect(strip(first!.text)).toContain("more lines (ctrl+t)");
+    expect(strip(first!.text)).toContain("more lines (click to expand)");
     full.add("one"); // the block under the pointer
-    expect(strip(first!.render!(60))).not.toContain("more lines (ctrl+t)");
-    expect(strip(second!.render!(60))).toContain("more lines (ctrl+t)");
+    expect(strip(first!.render!(60))).not.toContain("more lines (click to expand)");
+    expect(strip(second!.render!(60))).toContain("more lines (click to expand)");
   });
 
-  test("Ctrl+T: a resumed tool block is drawn folded or whole by the flag read at draw time", () => {
+  test("a click: a resumed tool block is drawn folded or whole by the flag read at draw time", () => {
     const body = Array.from({ length: 20 }, (_, i) => `-line ${i}`);
     const diff = ["--- a.ts", "+++ a.ts", "@@ -1,20 +1,20 @@", ...body].join("\n");
     const messages: Message[] = [
@@ -53,10 +53,10 @@ describe("replaying a resumed session", () => {
     let full = false;
     const tool = replayBlocks(messages, 60, () => full).find((b) => b.kind === "tool");
     expect(tool).toBeDefined();
-    expect(strip(tool!.text)).toContain("more lines (ctrl+t)");
+    expect(strip(tool!.text)).toContain("more lines (click to expand)");
     full = true;
     const whole = strip(tool!.render!(60));
-    expect(whole).not.toContain("more lines (ctrl+t)");
+    expect(whole).not.toContain("more lines (click to expand)");
     expect(whole).toContain("line 19");
   });
 

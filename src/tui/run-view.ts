@@ -51,8 +51,7 @@ export class RunView {
   #written = false; // the reply is over: #calls holds all of its calls, the first one next
   #queued: QueuedView[] = [];
   #approval: ApprovalView | undefined; // a call waiting for the user's answer
-  #fullTools = false; // Ctrl+T: tool blocks printed whole
-  #expanded = new Map<string, boolean>(); // Ctrl+T over one block: its own fold, not the default
+  #expanded = new Map<string, boolean>(); // a block's fold after a click: true = whole
   #compacting: CompactProgress | undefined; // a summary on its way: the note animates
   #retrying = false; // the marker says a retry is coming: the next reply's first token clears it
   #tokens: Tokens = { context: 0, input: 0, cacheRead: 0, output: 0 };
@@ -96,26 +95,15 @@ export class RunView {
     this.#running = false;
   }
 
-  /** Ctrl+T with no block under the pointer: every tool block whole, or folded. */
-  toggleFullTools(): void {
-    this.#fullTools = !this.#fullTools;
-    this.#expanded.clear();
-  }
-
-  /** Ctrl+T over one block: only it changes; the others keep their fold. */
+  /** A click on one block: only it changes; the others keep their fold. */
   toggleTool(id: string): void {
     this.#expanded.set(id, !this.fullFor(id));
   }
 
-  /** Whether a tool block is whole: its own fold when set, else the global default. The sources
-   *  of printed blocks read this on every redraw. */
+  /** Whether a tool block is whole: what a click set. The sources of printed blocks read this on
+   *  every redraw (a resumed session's blocks too). */
   fullFor(id: string | undefined): boolean {
-    return (id === undefined ? undefined : this.#expanded.get(id)) ?? this.#fullTools;
-  }
-
-  /** Whether printed tool blocks are meant to be whole by default. */
-  get fullTools(): boolean {
-    return this.#fullTools;
+    return id === undefined ? false : (this.#expanded.get(id) ?? false);
   }
 
   /** A new or resumed session: nothing counted, nothing queued. */
@@ -306,8 +294,8 @@ export class RunView {
     this.#tool = undefined;
     // With the side column on, the plan is there: its todo calls need no block in the transcript.
     if (tool.name === TODO_TOOL && !tool.aborted && !toolFailed(tool.output) && this.#opts.sideOn()) return;
-    // The source reads the fold on every draw: Ctrl+T redraws the printed blocks too. Its key
-    // lets a hover over this block fold only it.
+    // The source reads the fold on every draw: a click redraws the printed blocks too. Its key
+    // says which block a click lands on.
     const key = tool.id === undefined ? undefined : `tool:${tool.id}`;
     scrollback.print("tool", toolBlock(tool, this.fullFor(tool.id), this.#opts.printColumns()), undefined, key, (w) => toolBlock(tool, this.fullFor(tool.id), w + 2));
   }

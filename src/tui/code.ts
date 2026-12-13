@@ -22,13 +22,35 @@ export const COPY = "⧉";
  * under the label. The rows under a clicked mark are matched against them: nothing hidden is
  * written to the terminal, so the rows the phone gets and every width stay as they are.
  */
-const copies = new Map<string, string[]>();
+interface KeptCode {
+  rows: string[];
+  foldable: boolean;
+}
+const copies = new Map<string, KeptCode>();
 const KEPT_ROWS = 8;
+/** Fenced code blocks fold to this many rows; a click on the panel opens or closes one. */
+export const CODE_FOLD_ROWS = 8;
+const foldedCode = new Set<string>();
+
+/** A new boot: no block remembered as folded. */
+export function resetCodeFolds(): void {
+  foldedCode.clear();
+}
+
+/** The code panel under a click: fold it, or open it again. Keyed by the code itself. */
+export function toggleCodeFold(code: string): void {
+  if (!foldedCode.delete(code)) foldedCode.add(code);
+}
+
+/** Whether a drawn row belongs to a code panel (its background is the panel's). */
+export function isCodeRow(line: string): boolean {
+  return line.includes(PANEL);
+}
 
 /** `under`: where the rows under the label start (a panel has a padding row above its label). */
-function keep(code: string, rows: string[], under = 2): void {
+function keep(code: string, rows: string[], under = 2, foldable = false): void {
   copies.delete(code);
-  copies.set(code, rows.slice(under, under + KEPT_ROWS).map((r) => stripAnsi(r).trim()));
+  copies.set(code, { rows: rows.slice(under, under + KEPT_ROWS).map((r) => stripAnsi(r).trim()), foldable });
   if (copies.size > 200) copies.delete(copies.keys().next().value ?? "");
 }
 
@@ -36,11 +58,25 @@ function keep(code: string, rows: string[], under = 2): void {
 export function copyFor(below: string[]): string | undefined {
   const shown = below.map((r) => stripAnsi(r).trim());
   let best: { code: string; rows: number } | undefined;
-  for (const [code, rows] of copies) {
+  for (const [code, kept] of copies) {
+    const rows = kept.rows;
     const n = rows.findIndex((r, i) => r !== shown[i]);
     const matched = n === -1 ? rows.length : n;
     // The whole block's first rows, or as many as the screen shows; the latest drawn wins a tie.
     if ((n === -1 || matched === shown.length) && matched > 0 && matched >= (best?.rows ?? 0)) best = { code, rows: matched };
+  }
+  return best?.code;
+}
+
+/** The foldable code block whose rows `below` start (a clicked panel's rows under its label). */
+export function foldKeyFor(below: string[]): string | undefined {
+  const shown = below.map((r) => stripAnsi(r).trim());
+  let best: { code: string; matched: number } | undefined;
+  for (const [code, kept] of copies) {
+    if (!kept.foldable) continue;
+    let matched = 0;
+    while (matched < kept.rows.length && matched < shown.length && kept.rows[matched] === shown[matched]) matched++;
+    if (matched > 0 && matched > (best?.matched ?? 0)) best = { code, matched };
   }
   return best?.code;
 }
@@ -55,6 +91,8 @@ export interface CodeOptions {
   split?: boolean;
   /** Put each side's line number in a gutter (the edit view does; markdown diffs do not). */
   lineNumbers?: boolean;
+  /** The code's key: a fenced block folds to CODE_FOLD_ROWS after a click, this one open or closed. */
+  fold?: string;
 }
 
 /** Columns at which a diff reads better side by side than as one column. */
@@ -64,19 +102,21 @@ export const SPLIT_DIFF_MIN = 100;
  *  (diff.ts), a directory tree its guides (tree.ts). */
 export function codeBlock(lines: string[], opts: CodeOptions): string[] {
   const color = opts.color ?? true;
-  const tree = isTree(lines) && /^(|text|txt|plain|plaintext|tree|sh|bash|shell|console)$/i.test(opts.lang);
-  if (!color) return tree ? treeRows(lines, Math.max(4, opts.width - 2), false).map((line) => `  ${line}`) : lines.map((line) => `  ${line}`);
+  const folded = opts.fold !== undefined && foldedCode.has(opts.fold) && lines.length > CODE_FOLD_ROWS;
+  const body = folded ? lines.slice(0, CODE_FOLD_ROWS) : lines;
+  const tree = isTree(body) && /^(|text|txt|plain|plaintext|tree|sh|bash|shell|console)$/i.test(opts.lang);
+  if (!color) return tree ? treeRows(body, Math.max(4, opts.width - 2), false).map((line) => `  ${line}`) : body.map((line) => `  ${line}`);
   const width = Math.max(12, opts.width);
   // A column of padding each side, and one more before the code: a two-column margin.
   const inner = width - 2;
   const codeWidth = Math.max(4, inner - 1);
-  const diff = isDiff(opts.lang, lines);
+  const diff = isDiff(opts.lang, body);
   const rows: string[] = [row("", inner), row(label(diff ? "diff" : tree ? "tree" : opts.lang, inner), inner)];
   if (tree) {
-    for (const line of treeRows(lines, codeWidth)) rows.push(row(` ${line}`, inner));
+    for (const line of treeRows(body, codeWidth)) rows.push(row(` ${line}`, inner));
   } else if (diff) {
-    const rendered = diffLines(lines);
-    const nums = opts.lineNumbers === true ? diffNumbers(lines) : undefined;
+    const rendered = diffLines(body);
+    const nums = opts.lineNumbers === true ? diffNumbers(body) : undefined;
     const numWidth = nums === undefined ? 0 : numberWidth(nums);
     if (opts.split === true) {
       rows.push(...splitDiffRows(rendered, nums, numWidth, inner));
@@ -96,7 +136,7 @@ export function codeBlock(lines: string[], opts: CodeOptions): string[] {
     }
   } else {
     let state: HighlightState = {};
-    for (const line of lines) {
+    for (const line of body) {
       const lit = highlightLine(line, opts.lang, state);
       state = lit.state;
       // A continuation row hangs two columns deeper than the line's own indentation, like an editor's
@@ -106,8 +146,9 @@ export function codeBlock(lines: string[], opts: CodeOptions): string[] {
       for (const piece of pieces) rows.push(row(` ${piece}`, inner));
     }
   }
+  if (folded) rows.push(row(`${LABEL}… ${lines.length - CODE_FOLD_ROWS} more lines (click to expand)${RESET}`, inner));
   rows.push(row("", inner));
-  keep(lines.join("\n"), rows);
+  keep(lines.join("\n"), rows, 2, opts.fold !== undefined && lines.length > CODE_FOLD_ROWS);
   return rows;
 }
 
