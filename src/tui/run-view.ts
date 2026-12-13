@@ -199,6 +199,7 @@ export class RunView {
           this.#tool.output = e.output;
           this.#tool.aborted = e.output === ABORTED;
           if (e.diff !== undefined) this.#tool.diff = e.diff;
+          if (e.code !== undefined) this.#tool.code = e.code;
         }
         return;
       case "tool_end":

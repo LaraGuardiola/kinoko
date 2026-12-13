@@ -195,7 +195,7 @@ Anthropic: `"provider": "anthropic"` with a Console API key (`apiKey`, or `$ANTH
 | tool | what it does |
 | --- | --- |
 | `read` | line-numbered text reads with `offset`/`limit`; images (PNG, JPEG, GIF, WebP) attach for a vision model; other binaries refused |
-| `write` | creates directories, refuses to overwrite something you have not read |
+| `write` | creates directories, refuses to overwrite something you have not read; the written file is a syntax-coloured code panel, click to expand |
 | `edit` | exact-substring edits, ambiguous matches refused, all-or-nothing |
 | `bash` | runs in its own process group; abort kills the whole group |
 | `search` | one tool for grep + glob + find: smart-case, .gitignore aware, token budgeted |

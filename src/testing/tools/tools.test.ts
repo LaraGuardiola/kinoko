@@ -2,6 +2,7 @@ import { expect, test, describe, afterAll } from "bun:test";
 import { mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync } from "node:fs";
 import { defaultTools } from "../../tools/registry";
 import { readTool } from "../../tools/read.ts";
+import { writeTool } from "../../tools/write.ts";
 import type { Tool } from "../../types";
 import { join } from "node:path";
 import { groupAlive, killTree, stopHint } from "../../shell.ts";
@@ -59,6 +60,15 @@ describe("kinoko core tools", () => {
     expect(answer.images).toHaveLength(1);
     expect(answer.images?.[0]?.mime).toBe("image/png");
     expect(answer.images?.[0]?.data).toBe(png.toString("base64"));
+  });
+
+  test("write: answers with the content for the code panel", async () => {
+    const dir = fresh("write-code");
+    const answer = await writeTool.run({ path: "a.ts", content: "const a = 1;\n" }, ctx(dir));
+    expect(typeof answer).toBe("object");
+    const result = answer as { text: string; code?: string };
+    expect(result.text).toContain("wrote 1 lines");
+    expect(result.code).toBe("const a = 1;\n");
   });
 
   test("read-before-edit enforced", async () => {

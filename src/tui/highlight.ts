@@ -115,7 +115,7 @@ const ALIASES: Record<string, string> = {
   ts: "c", tsx: "c", typescript: "c", js: "c", jsx: "c", javascript: "c", mjs: "c", cjs: "c",
   json: "c", jsonc: "c", java: "c", go: "c", rust: "c", rs: "c", c: "c", h: "c", cpp: "c",
   "c++": "c", cs: "c", csharp: "c", swift: "c", kotlin: "c", kt: "c", php: "c", scala: "c",
-  dart: "c", css: "c", scss: "c", zig: "c",
+  dart: "c", css: "c", scss: "c", zig: "c", glsl: "c", frag: "c", vert: "c", vs: "c", fs: "c", hlsl: "c", wgsl: "c",
   py: "python", python: "python",
   sh: "shell", bash: "shell", zsh: "shell", shell: "shell", console: "shell", fish: "shell",
   sql: "sql",
