@@ -47,7 +47,7 @@ test("a cloud endpoint is never asked; an endpoint without metrics says nothing"
 
 test("the status line shows a live speed, a last-request speed, or nothing", () => {
   const parts = { running: false, model: "m", tokens: { context: 0, input: 0, cacheRead: 0, output: 0 }, contextWindow: 1000, cost: 0 };
-  expect(statusLine({ ...parts, backend: { tokS: 50.4, live: true } })).toContain("⚡ 50.4 tok/s");
+  expect(statusLine({ ...parts, backend: { tokS: 50.4, live: true } })).toContain("🍄 50.4 tok/s");
   expect(statusLine({ ...parts, backend: { tokS: 50.4, live: false } })).toContain("~ 50.4 tok/s");
   expect(statusLine({ ...parts, backend: { live: false } })).not.toContain("tok/s");
 });

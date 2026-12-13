@@ -327,7 +327,7 @@ export function statusLine(parts: {
   const used = parts.tokens.context;
   const cache = parts.tokens.input > 0 ? Math.round((parts.tokens.cacheRead / parts.tokens.input) * 100) : 0;
   const full = parts.contextWindow > 0 ? ` ${Math.round((used / parts.contextWindow) * 100)}%` : "";
-  const speed = parts.backend?.tokS === undefined ? "" : `${parts.backend.live ? "⚡" : "~"} ${parts.backend.tokS.toFixed(1)} tok/s`;
+  const speed = parts.backend?.tokS === undefined ? "" : `${parts.backend.live ? "🍄" : "~"} ${parts.backend.tokS.toFixed(1)} tok/s`;
   return [
     parts.running ? "RUNNING" : "IDLE",
     modelName(parts.model),

@@ -1328,9 +1328,13 @@ Deferred, for whenever an Anthropic model is actually needed:
   watcher). It returns undefined for cloud endpoints and endpoints without metrics, so nothing is sent off
   the machine or LAN.
 - `main.ts` watches the App's current endpoint (`ModelSwitch.endpoint`) and hands the result to
-  `App.setBackendStats`; `statusLine` adds `⚡ 50.4 tok/s` (live) or `~ 50.4 tok/s` (last request) after
+  `App.setBackendStats`; `statusLine` adds `🍄 50.4 tok/s` (live) or `~ 50.4 tok/s` (last request) after
   the model. The TUI's 33 ms render loop shows the new value as soon as it arrives.
 - Tests: backend-stats.test (Strata live/idle fallbacks, llama.cpp text, cloud never asked, status line
   live/last/none) and app.test 8d. `bun run check` green (607 tests).
 - NOT done: no config knob for the interval; a Strata behind Tailscale (not `isLocal`) is not polled,
   by design; the metrics body is requested whole (Strata has no lighter endpoint known).
+
+## fix/status-mushroom: the live tokens/s shows a mushroom
+- The status line's live speed is `🍄 50.4 tok/s` instead of a lightning bolt; `~` still means the last
+  request's rate. Tests, README and the stats entry above say the same. `bun run check` green.
