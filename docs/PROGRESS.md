@@ -1282,3 +1282,12 @@ Deferred, for whenever an Anthropic model is actually needed:
 - Bumped package.json and CHANGELOG to 0.4.4 for the pointer-aware Ctrl+T (no protocol change).
   `bun run check` green (598 tests); rebuilt and reinstalled `~/.local/bin/kinoko`.
 - NOT done: no tag nor GitHub release cut (not asked).
+
+## fix/session-permissions: the transcript is private to its user
+- Session logs held whole conversations but were written with the process umask (0644 files, 0755 folders on
+  a typical Linux). `src/session.ts` now creates `~/.kinoko/sessions` and each project folder at 0700 and the
+  JSONL at 0600 (`appendFile` mode, plus `chmod` after the first write); `Session.load` fixes a log an older
+  kinoko left readable. Other sensitive files (`config.json`, `history.jsonl`, `serve.json`) were already 0600.
+- Tests: session.test.ts 8 -> 9 (the folder and file modes, and a 0644 log made private when loaded).
+- NOT done: `~/.kinoko` itself stays 0755 (its file names are not secret); a one-time sweep of sessions never
+  loaded again is not done.
