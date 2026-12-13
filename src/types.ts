@@ -36,6 +36,8 @@ export interface Message {
   // Display-only, never sent to the provider: the edit tool's change as a unified diff, kept with
   // the result so a resumed session can draw it again exactly as it was.
   diff?: string;
+  // Display-only: the write tool's content, drawn as a code panel (also kept with the result).
+  code?: string;
   stop?: StopReason;
   usage?: Usage;
   // Provider-opaque content replayed unchanged to the provider that produced it (Anthropic's signed
@@ -93,6 +95,8 @@ export interface ToolResult {
   images?: Image[];
   /** Display-only patch (the edit tool): shown as a diff, never sent to the model. */
   diff?: string;
+  /** Display-only content (the write tool): shown as a code panel, never sent to the model. */
+  code?: string;
 }
 
 export interface Tool extends ToolSpec {

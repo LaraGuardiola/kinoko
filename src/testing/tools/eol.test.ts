@@ -37,7 +37,10 @@ describe("Windows line endings (CRLF)", () => {
     expect(result.diff).toContain("-const a = 1;");
     expect(result.diff).toContain("+const bb = 21;");
     expect(readFileSync(join(dir, "win.ts"), "utf8")).toBe("const a = 10;\r\nconst b = 20;\r\nconst bb = 21;\r\nconst c = 3;\r\n");
-    expect(await writeTool.run({ path: "win.ts", content: "x\ny\n" }, ctx)).toStartWith("wrote 2 lines");
+    const wrote = await writeTool.run({ path: "win.ts", content: "x\ny\n" }, ctx);
+    expect(typeof wrote).toBe("object");
+    expect((wrote as { text: string }).text).toStartWith("wrote 2 lines");
+    expect((wrote as { code?: string }).code).toBe("x\ny\n");
     expect(readFileSync(join(dir, "win.ts"), "utf8")).toBe("x\r\ny\r\n");
     await writeTool.run({ path: "new.ts", content: "fresh\n" }, ctx); // a new file: as given
     expect(readFileSync(join(dir, "new.ts"), "utf8")).toBe("fresh\n");

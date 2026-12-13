@@ -1,6 +1,7 @@
 import { expect, test, describe, afterAll } from "bun:test";
 import { mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync } from "node:fs";
 import { defaultTools } from "../../tools/registry";
+import { writeTool } from "../../tools/write.ts";
 import type { Tool } from "../../types";
 import { join } from "node:path";
 import { groupAlive, killTree, stopHint } from "../../shell.ts";
@@ -44,6 +45,15 @@ describe("kinoko core tools", () => {
     writeFileSync(join(dir, "b.bin"), "a\u0000b");
     const bin = await r.run({ path: "b.bin" }, ctx(dir));
     expect(bin).toContain("ERROR");
+  });
+
+  test("write: answers with the content for the code panel", async () => {
+    const dir = fresh("write-code");
+    const answer = await writeTool.run({ path: "a.ts", content: "const a = 1;\n" }, ctx(dir));
+    expect(typeof answer).toBe("object");
+    const result = answer as { text: string; code?: string };
+    expect(result.text).toContain("wrote 1 lines");
+    expect(result.code).toBe("const a = 1;\n");
   });
 
   test("read-before-edit enforced", async () => {

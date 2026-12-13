@@ -28,6 +28,8 @@ export interface ToolView {
   aborted: boolean;
   /** A finished edit's unified diff: drawn as a code review on its own panel. */
   diff?: string;
+  /** A finished write's content: drawn as a code panel, folded until a click. */
+  code?: string;
 }
 
 export interface QueuedView {

@@ -365,6 +365,7 @@ const NAMES: Record<string, string> = {
   swift: "Swift", c: "C", h: "C", cpp: "C++", "c++": "C++", cs: "C#", csharp: "C#", php: "PHP",
   rb: "Ruby", ruby: "Ruby", scala: "Scala", dart: "Dart", zig: "Zig", sql: "SQL", html: "HTML",
   xml: "XML", css: "CSS", scss: "SCSS", md: "Markdown", markdown: "Markdown", yml: "YAML", yaml: "YAML",
+  glsl: "GLSL", frag: "GLSL", vert: "GLSL", hlsl: "HLSL", wgsl: "WGSL",
   toml: "TOML", ini: "INI", conf: "Config", dockerfile: "Dockerfile", diff: "Diff", patch: "Diff",
   text: "Text", txt: "Text", tree: "Tree", mermaid: "Mermaid", vue: "Vue", svelte: "Svelte", astro: "Astro", htm: "HTML", svg: "SVG",
 };

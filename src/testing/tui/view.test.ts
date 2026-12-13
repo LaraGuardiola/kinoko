@@ -399,6 +399,19 @@ describe("tool blocks", () => {
     expect(removed).toContain("2 -old value"); // one column keeps the line number too
   });
 
+  test("a written file is a syntax-coloured code panel, folded until a click", () => {
+    const code = Array.from({ length: 20 }, (_, i) => `const n${i} = ${i};`).join("\n");
+    const folded = stripAnsi(toolBlock({ name: "write", args: "a.ts", output: "wrote 20 lines", aborted: false, code }, false, 60));
+    expect(folded).toContain("write a.ts");
+    expect(folded).toContain("TypeScript"); // the panel's language label
+    expect(folded).toContain("n0");
+    expect(folded).not.toContain("n19");
+    expect(folded).toContain("more lines (click to expand)");
+    const full = stripAnsi(toolBlock({ name: "write", args: "a.ts", output: "wrote 20 lines", aborted: false, code }, true, 60));
+    expect(full).toContain("n19");
+    expect(full).not.toContain("more lines (click to expand)");
+  });
+
   test("an edit's long diff folds after its first rows; a click shows all", () => {
     const lines = ["--- a.ts", "+++ a.ts", "@@ -1,30 +1,30 @@", ...Array.from({ length: 30 }, (_, i) => `-line ${i}`)];
     const folded = toolBlock({ name: "edit", args: "a.ts", output: "edited", aborted: false, diff: lines.join("\n") }, false, 40);

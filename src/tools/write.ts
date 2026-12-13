@@ -3,7 +3,7 @@ import { isCrlf, withEndings } from "./eol";
 import { checkRead, remember } from "./tracker";
 import type { Tool, ToolContext } from "../types";
 
-async function writeRun(args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
+async function writeRun(args: Record<string, unknown>, ctx: ToolContext): Promise<string | { text: string; code?: string }> {
   const path = args.path;
   const content = args.content;
   if (typeof path !== "string") return "ERROR: write: missing path (string)";
@@ -19,7 +19,8 @@ async function writeRun(args: Record<string, unknown>, ctx: ToolContext): Promis
   await Bun.write(abs, text);
   await remember(abs, text);
   const lines = content === "" ? 0 : content.split("\n").length - (content.endsWith("\n") ? 1 : 0);
-  return `wrote ${lines} lines (${content.length} chars) to ${path}`;
+  const summary = `wrote ${lines} lines (${content.length} chars) to ${path}`;
+  return content === "" ? summary : { text: summary, code: content };
 }
 
 export const writeTool: Tool = {

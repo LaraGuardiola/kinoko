@@ -14,6 +14,9 @@ export const COMPACT_ROWS = 3;
 /** Rows of an edit's diff shown before it folds; a typical edit fits whole. */
 export const EDIT_ROWS = 12;
 
+/** Rows of a written file shown before it folds; a click opens the whole code panel. */
+export const WRITE_ROWS = 12;
+
 /** The tool line: name in bold yellow, what it acts on in bold white. `dot` recolours the bullet. */
 export function toolHead(tool: Pick<ToolView, "name" | "args">, dot: string = ANSI.toolDot): string {
   const args = tool.args === "" ? "" : ` ${ANSI.white}${tool.args}`;
@@ -79,6 +82,7 @@ export function toolBlock(tool: ToolView, full: boolean, width = 80): string {
   const head = toolHead(tool);
   if (tool.aborted) return `${head} ${ANSI.dim}aborted${ANSI.reset}`;
   if (tool.diff !== undefined) return editBlock(tool, tool.diff, full, width);
+  if (tool.code !== undefined) return writeBlock(tool, tool.code, full, width);
   const all = tool.output.replace(/\n+$/, "").split("\n");
   const shown = full ? all : all.slice(0, COMPACT_ROWS);
   // One column of padding each side, plus the renderer's own margin.
@@ -109,6 +113,28 @@ function editBlock(tool: ToolView, diff: string, full: boolean, width: number): 
   const hidden = all.length - shown.length;
   const hint = hidden > 0 ? [`${ANSI.dim}… ${hidden} more lines (click to expand)${ANSI.reset}`] : [];
   return [...wrapAnsi(head, Math.max(1, width - 2)), ...panel, ...hint].join("\n");
+}
+
+/**
+ * A written file: its head and the content as a syntax-coloured code panel, line-numbered. Folded,
+ * the first rows are shown and the rest wait for a click (the tool block's own key).
+ */
+function writeBlock(tool: ToolView, code: string, full: boolean, width: number): string {
+  const all = code.replace(/\r\n/g, "\n").replace(/\n+$/, "").split("\n");
+  const shown = full ? all : all.slice(0, WRITE_ROWS);
+  const head = `${toolHead(tool)} ${SYNTAX.added}+${all.length}${ANSI.reset}`;
+  const panel = codeBlock(shown, { lang: langOfPath(tool.args), width: Math.max(12, width - 2), lineNumbers: true });
+  const hidden = all.length - shown.length;
+  const hint = hidden > 0 ? [`${ANSI.dim}… ${hidden} more lines (click to expand)${ANSI.reset}`] : [];
+  return [...wrapAnsi(head, Math.max(1, width - 2)), ...panel, ...hint].join("\n");
+}
+
+/** A file's language for the highlighter: its extension ("ts", "py", "frag"); "" when it has none. */
+export function langOfPath(path: string): string {
+  const base = (path.split(/[\\/]/).at(-1) ?? path).toLowerCase();
+  if (base === "dockerfile") return "dockerfile";
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(dot + 1) : "";
 }
 
 /**

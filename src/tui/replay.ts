@@ -23,8 +23,8 @@ export interface ReplayBlock {
 /** `cols` is the terminal width: text wraps two columns short of it, tool bands span it (as live).
  *  `full` is read again each draw, so a click expands a resumed tool block too. */
 export function replayBlocks(messages: Message[], cols = 80, full: (id: string) => boolean = () => false): ReplayBlock[] {
-  const results = new Map<string, { output: string; diff?: string }>();
-  for (const m of messages) if (m.role === "tool" && m.toolCallId) results.set(m.toolCallId, { output: m.content, ...(m.diff === undefined ? {} : { diff: m.diff }) });
+  const results = new Map<string, { output: string; diff?: string; code?: string }>();
+  for (const m of messages) if (m.role === "tool" && m.toolCallId) results.set(m.toolCallId, { output: m.content, ...(m.diff === undefined ? {} : { diff: m.diff }), ...(m.code === undefined ? {} : { code: m.code }) });
   const out: ReplayBlock[] = [];
   for (const m of messages) {
     if (m.role === "user") {
@@ -36,7 +36,7 @@ export function replayBlocks(messages: Message[], cols = 80, full: (id: string) 
       for (const call of m.toolCalls ?? []) {
         const result = results.get(call.id);
         const output = result?.output ?? "";
-        const view = { id: call.id, name: call.name, args: toolSummary(call.name, call.args), output, aborted: output === ABORTED, ...(result?.diff === undefined ? {} : { diff: result.diff }) };
+        const view = { id: call.id, name: call.name, args: toolSummary(call.name, call.args), output, aborted: output === ABORTED, ...(result?.diff === undefined ? {} : { diff: result.diff }), ...(result?.code === undefined ? {} : { code: result.code }) };
         out.push({ kind: "tool", key: `tool:${call.id}`, text: toolBlock(view, full(call.id), cols), render: (at) => toolBlock(view, full(call.id), at) });
       }
     }

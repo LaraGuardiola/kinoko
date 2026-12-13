@@ -1334,3 +1334,18 @@ Deferred, for whenever an Anthropic model is actually needed:
   live/last/none) and app.test 8d. `bun run check` green (607 tests).
 - NOT done: no config knob for the interval; a Strata behind Tailscale (not `isLocal`) is not polled,
   by design; the metrics body is requested whole (Strata has no lighter endpoint known).
+
+## feat/write-code-block: a written file is a code panel, folded until a click
+- The `write` tool answered only with "wrote N lines...", so its block was a short band. It now also returns
+  the content (display-only, like the edit tool's diff): `ToolResult.code` -> `tool_output.code` ->
+  `Message.code` -> `ToolView.code`. `src/tui/tools.ts` draws it as a `codeBlock` panel (the file's language
+  from its extension, syntax colours, line numbers, `+N` in the head), the first `WRITE_ROWS` (12) rows
+  folded with `… N more lines (click to expand)`. A click toggles the block's existing `tool:<id>` fold, so
+  live and resumed sessions both work; the panel's `⧉` still copies the whole file.
+- `langOfPath` picks the extension; GLSL shaders (`frag`, `vert`, ...) got aliases and names in the
+  highlighter. `replay.ts` carries `code` so a resumed session draws the same panel.
+- Tests: tools.test (write returns its content), eol.test (CRLF write keeps its text and code), view.test
+  (the panel, its label, the fold and the full view), replay.test (a resumed write keeps its panel).
+  `bun run check` green.
+- NOT done: no diff for an overwritten file (the panel shows the new content, not what changed); a very
+  long single line still wraps inside the panel.

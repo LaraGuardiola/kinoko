@@ -60,6 +60,17 @@ describe("replaying a resumed session", () => {
     expect(whole).toContain("line 19");
   });
 
+  test("a written file keeps its code panel on a resumed session", () => {
+    const messages: Message[] = [
+      { id: "a", role: "assistant", content: "", toolCalls: [{ id: "w", name: "write", args: { path: "a.ts" } }] },
+      { id: "t", role: "tool", toolCallId: "w", content: "wrote 2 lines (24 chars) to a.ts", code: "const a = 1;\nconst b = 2;" },
+    ];
+    const tool = replayBlocks(messages, 60).find((b) => b.kind === "tool");
+    expect(tool).toBeDefined();
+    expect(strip(tool!.text)).toContain("write a.ts");
+    expect(strip(tool!.text)).toContain("const a = 1;");
+  });
+
   test("an edit's stored diff is drawn again as the same panel", () => {
     const diff = "--- a.ts\n+++ a.ts\n@@ -1 +1 @@\n-old\n+new";
     const messages: Message[] = [
