@@ -79,6 +79,19 @@ describe("tui renderer", () => {
     expect(renderer.drawn).toEqual(["live one", "live two"]);
   });
 
+  test("keyAt: the printed block under a screen row, and none for the region", () => {
+    const { renderer, tick } = harness();
+    renderer.update({ lines: ["> "], row: 0, col: 1 });
+    tick(50);
+    renderer.printAbove("head", "tool:a");
+    renderer.printAbove("body"); // printed without a key: nothing to fold
+    renderer.requestPosition();
+    renderer.position(3); // the cursor is on the region's row, under two printed rows
+    expect(renderer.keyAt(1)).toBe("tool:a");
+    expect(renderer.keyAt(2)).toBeUndefined();
+    expect(renderer.keyAt(3)).toBeUndefined(); // the live region has no block key
+  });
+
   test("6. printAbove before anything was drawn just prints", () => {
     const { renderer, out } = harness();
     renderer.printAbove("hello");
