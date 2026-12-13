@@ -1264,3 +1264,21 @@ Deferred, for whenever an Anthropic model is actually needed:
   display-only `diff` on `tool_output` and on a tool `Message` (optional, no protocol version bump).
   `bun run check` green (596 tests); rebuilt and reinstalled `~/.local/bin/kinoko`.
 - NOT done: no tag nor GitHub release cut (not asked).
+
+## fix/ctrl-t-hover-block: Ctrl+T folds the block under the pointer
+- Printed blocks now carry a key (`tool:<call id>`) and the renderer says which key is on a screen
+  row (`keyAt`). Motion tracking (1003) stays on without a menu, so the app knows where the pointer
+  is; Ctrl+T over a tool block folds only that block, and anywhere else (or over the side column)
+  it keeps the old global fold. Each block's source reads its own fold on every redraw, live and in
+  a resumed session; a global Ctrl+T clears the per-block overrides.
+- Tests: keyAt maps printed rows to keys, replay asks the fold callback per call id, and the mouse
+  mode test now expects motion to stay on. `bun run check` green (598 tests).
+- Checked live in tmux by injecting SGR motion: hovering the first of two bands expands only it,
+  then the second, and folding the first leaves the second whole.
+- NOT done: the pointer is the last motion event, so a keyboard scroll after hovering leaves it
+  pointing at the old row; version 0.4.4 is not done yet (waiting for the owner's validation).
+
+## Release 0.4.4
+- Bumped package.json and CHANGELOG to 0.4.4 for the pointer-aware Ctrl+T (no protocol change).
+  `bun run check` green (598 tests); rebuilt and reinstalled `~/.local/bin/kinoko`.
+- NOT done: no tag nor GitHub release cut (not asked).

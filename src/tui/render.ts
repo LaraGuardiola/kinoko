@@ -250,6 +250,16 @@ export class Renderer {
     return this.#printed.at(y - this.#top);
   }
 
+  /** The key of the printed block under screen row `y` (a tool's, say), if it was printed with one. */
+  keyAt(y: number): string | undefined {
+    if (this.#top === undefined || y < 1 || y >= this.#top) return undefined;
+    const at = this.#rowsOut - this.#top + y;
+    for (const [key, entry] of this.#blocks) {
+      if (at >= entry.row && at < entry.row + entry.rows) return key;
+    }
+    return undefined;
+  }
+
   /**
    * Rewrites a block printed with `key` in place (the startup panel's capabilities), keeping its
    * row count on screen: when the new text needs more rows, each line is cut instead. The history (what a redraw prints)

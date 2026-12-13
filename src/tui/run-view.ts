@@ -52,6 +52,7 @@ export class RunView {
   #queued: QueuedView[] = [];
   #approval: ApprovalView | undefined; // a call waiting for the user's answer
   #fullTools = false; // Ctrl+T: tool blocks printed whole
+  #expanded = new Map<string, boolean>(); // Ctrl+T over one block: its own fold, not the default
   #compacting: CompactProgress | undefined; // a summary on its way: the note animates
   #retrying = false; // the marker says a retry is coming: the next reply's first token clears it
   #tokens: Tokens = { context: 0, input: 0, cacheRead: 0, output: 0 };
@@ -95,12 +96,24 @@ export class RunView {
     this.#running = false;
   }
 
-  /** Ctrl+T: tool blocks printed whole, or folded. */
+  /** Ctrl+T with no block under the pointer: every tool block whole, or folded. */
   toggleFullTools(): void {
     this.#fullTools = !this.#fullTools;
+    this.#expanded.clear();
   }
 
-  /** Whether printed tool blocks are meant to be whole (a redraw reads this each time). */
+  /** Ctrl+T over one block: only it changes; the others keep their fold. */
+  toggleTool(id: string): void {
+    this.#expanded.set(id, !this.fullFor(id));
+  }
+
+  /** Whether a tool block is whole: its own fold when set, else the global default. The sources
+   *  of printed blocks read this on every redraw. */
+  fullFor(id: string | undefined): boolean {
+    return (id === undefined ? undefined : this.#expanded.get(id)) ?? this.#fullTools;
+  }
+
+  /** Whether printed tool blocks are meant to be whole by default. */
   get fullTools(): boolean {
     return this.#fullTools;
   }
@@ -110,6 +123,7 @@ export class RunView {
     this.#tokens = { context: 0, input: 0, cacheRead: 0, output: 0 };
     this.#cost = 0;
     this.#queued = [];
+    this.#expanded.clear();
   }
 
   /** A resumed conversation: how full its context was, and its totals so far. */
@@ -188,7 +202,7 @@ export class RunView {
         const at = this.#calls.findIndex((c) => c.id === e.call.id);
         this.#calls.splice(at < 0 ? 0 : at, 1);
         this.#opts.side.toolCall(e.call);
-        this.#tool = { name: e.call.name, args: toolSummary(e.call.name, e.call.args), output: "", aborted: false };
+        this.#tool = { id: e.call.id, name: e.call.name, args: toolSummary(e.call.name, e.call.args), output: "", aborted: false };
         render();
         return;
       }
@@ -292,8 +306,10 @@ export class RunView {
     this.#tool = undefined;
     // With the side column on, the plan is there: its todo calls need no block in the transcript.
     if (tool.name === TODO_TOOL && !tool.aborted && !toolFailed(tool.output) && this.#opts.sideOn()) return;
-    // The source reads the flag on every draw: Ctrl+T redraws the printed blocks too.
-    scrollback.print("tool", toolBlock(tool, this.#fullTools, this.#opts.printColumns()), undefined, undefined, (w) => toolBlock(tool, this.#fullTools, w + 2));
+    // The source reads the fold on every draw: Ctrl+T redraws the printed blocks too. Its key
+    // lets a hover over this block fold only it.
+    const key = tool.id === undefined ? undefined : `tool:${tool.id}`;
+    scrollback.print("tool", toolBlock(tool, this.fullFor(tool.id), this.#opts.printColumns()), undefined, key, (w) => toolBlock(tool, this.fullFor(tool.id), w + 2));
   }
 
   #finishRun(reason: RunResult["reason"], dropped: string[] | undefined, detail?: string): void {

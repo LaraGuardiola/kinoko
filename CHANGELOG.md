@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.4
+
+Ctrl+T folds the tool block under the pointer.
+
+### The TUI
+- With the pointer over a tool block, `ctrl+t` expands or folds only that block; anywhere else it
+  keeps the global fold (every block, as before). The per-block fold survives a redraw and works in
+  a resumed session too. Mouse motion is now tracked without a menu, so the pointer is where the
+  hover says it is.
+
 ## 0.4.3
 
 An edit reads as a diff.

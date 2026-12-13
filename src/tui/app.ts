@@ -83,6 +83,8 @@ export class App {
   // pick, hovering selects and the wheel moves through it. With Shift held the terminal has it
   // (scrolling the history, selecting text). undefined: not told to the terminal yet.
   #mouse: boolean | undefined;
+  /** Where the pointer was last seen, in screen cells: Ctrl+T folds the block under it. */
+  #pointer: { x: number; y: number } | undefined;
 
   // What the live region shows, top to bottom.
   #run: RunView; // the run in progress: tool rows, queue, approval
@@ -298,16 +300,16 @@ export class App {
     const menuOpen = this.#slash.showing;
     if (menuOpen !== this.#mouse) {
       this.#mouse = menuOpen;
-      // 1003: every motion too, so hovering an item selects it; 1000: clicks only. Turning 1003 off
-      // turns tracking off altogether, so 1000 comes after it.
-      this.#write(menuOpen ? "\x1b[?1003h\x1b[?1006h" : "\x1b[?1003l\x1b[?1000h\x1b[?1006h");
+      // 1003 reports motion as well as clicks, so the menus can hover and Ctrl+T knows which
+      // block the pointer is over; 1006 sends the positions as SGR. It stays on without a menu.
+      this.#write("\x1b[?1003h\x1b[?1006h");
     }
   }
 
   /** A resumed session: its conversation goes to the scrollback, and the context counter is back. */
   replay(messages: Message[], note: string): void {
     this.#scrollback.print("system", note);
-    for (const block of replayBlocks(messages, this.#printCols, () => this.#run.fullTools)) this.#scrollback.print(block.kind, block.text, undefined, undefined, block.render && ((w) => block.render!(w + 2)));
+    for (const block of replayBlocks(messages, this.#printCols, (id) => this.#run.fullFor(id))) this.#scrollback.print(block.kind, block.text, undefined, block.key, block.render && ((w) => block.render!(w + 2)));
     this.#images.startAfter(messages.reduce((n, m) => n + (m.images?.length ?? 0), 0));
     this.#side.history(messages);
     this.#run.count(messages);
@@ -398,6 +400,7 @@ export class App {
       return;
     }
     if (key.name === "mouse") {
+      if (key.mouse !== undefined) this.#pointer = { x: key.mouse.x, y: key.mouse.y };
       if (this.#mouse) this.#slash.mouse(key);
       else if (key.mouse?.press && key.mouse.button === 0 && key.mouse.wheel === undefined && !this.#clickJobs(key.mouse.x, key.mouse.y)) this.#clickCopy(key.mouse.x, key.mouse.y);
       return;
@@ -430,12 +433,17 @@ export class App {
         this.#editor.clear();
         this.render();
         return;
-      case "toggle-tools":
-        this.#run.toggleFullTools();
-        // The blocks already printed are drawn again from their sources: a folded result expands
-        // (and a pruned history only redraws the rows still on screen).
+      case "toggle-tools": {
+        // Under the pointer, only that tool block folds; anywhere else, every block follows the
+        // global default. Either way the printed history is drawn again from its sources.
+        const cols = this.#printCols;
+        const overText = this.#pointer !== undefined && cols !== undefined && this.#pointer.x <= cols;
+        const under = overText ? this.#renderer.keyAt(this.#pointer!.y) : undefined;
+        if (under?.startsWith("tool:")) this.#run.toggleTool(under.slice("tool:".length));
+        else this.#run.toggleFullTools();
         this.#renderer.redraw();
         return;
+      }
       case "pull-queued":
         this.#input.takeBack(this.#agent.unqueue("last"));
         return;
@@ -492,9 +500,9 @@ export class App {
     this.#renderer.suspend();
     const code = await this.#handOver(command).catch(() => -1);
     this.#renderer.resume();
-    // The shell turned the mouse off: clicks (⧉, the jobs label) are kinoko's again.
+    // The shell turned the mouse off: clicks and hovers (⧉, the jobs label, Ctrl+T) are kinoko's again.
     this.#mouse = false;
-    this.#write("\x1b[?1000h\x1b[?1006h");
+    this.#write("\x1b[?1003h\x1b[?1006h");
     this.#scrollback.release();
     if (code !== 0) this.#marker.warn(`${command ? "the command" : "the shell"} exited with ${code}`);
     this.render();

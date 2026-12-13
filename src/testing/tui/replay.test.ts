@@ -25,6 +25,24 @@ describe("replaying a resumed session", () => {
     expect(all).not.toContain("[kinoko]");
   });
 
+  test("Ctrl+T over one block: the full callback is asked for that tool's id", () => {
+    const long = Array.from({ length: 9 }, (_, i) => `line ${i}`).join("\n");
+    const messages: Message[] = [
+      { id: "a", role: "assistant", content: "", toolCalls: [
+        { id: "one", name: "bash", args: { command: "ls" } },
+        { id: "two", name: "bash", args: { command: "ls" } },
+      ] },
+      { id: "t1", role: "tool", toolCallId: "one", content: long },
+      { id: "t2", role: "tool", toolCallId: "two", content: long },
+    ];
+    const full = new Set<string>();
+    const [first, second] = replayBlocks(messages, 60, (id) => full.has(id)).filter((b) => b.kind === "tool");
+    expect(strip(first!.text)).toContain("more lines (ctrl+t)");
+    full.add("one"); // the block under the pointer
+    expect(strip(first!.render!(60))).not.toContain("more lines (ctrl+t)");
+    expect(strip(second!.render!(60))).toContain("more lines (ctrl+t)");
+  });
+
   test("Ctrl+T: a resumed tool block is drawn folded or whole by the flag read at draw time", () => {
     const body = Array.from({ length: 20 }, (_, i) => `-line ${i}`);
     const diff = ["--- a.ts", "+++ a.ts", "@@ -1,20 +1,20 @@", ...body].join("\n");

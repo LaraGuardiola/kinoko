@@ -1574,19 +1574,17 @@ describe("the extensions and skills pages", () => {
 });
 
 describe("the mouse in the menu", () => {
-  test("clicks only, until the menu opens: then motion too, and the wheel moves the selection", async () => {
+  test("motion is always on (so a hover knows its block); the wheel moves the menu's selection", async () => {
     const h = await harness([], { viewportRows: 30 });
     h.app.render();
-    expect(h.out.join("")).not.toContain("\x1b[?1003h");
-    expect(h.out.join("")).toContain("\x1b[?1000h\x1b[?1006h");
-    h.press("/");
     expect(h.out.join("")).toContain("\x1b[?1003h\x1b[?1006h");
+    h.press("/");
     h.app.handleKey({ name: "mouse", mouse: { x: 1, y: 1, button: 0, press: true, wheel: "down" } });
     await paced();
     h.app.render();
     expect(h.screen()).toContain("→ models");
-    h.press("\x1b"); // closed: back to clicks only
-    expect(h.out.join("")).toContain("\x1b[?1003l\x1b[?1000h\x1b[?1006h");
+    h.press("\x1b"); // closed: motion stays on, so a later hover still finds its block
+    expect(h.out.join("")).not.toContain("\x1b[?1003l");
   });
 });
 
@@ -1928,7 +1926,7 @@ describe("the user's shell, lent the terminal", () => {
     expect(h.out.join("")).toBe(""); // the screen and the keyboard are the shell's
     shell.end(0);
     await paced();
-    expect(h.out.join("")).toContain("\x1b[?1000h"); // clicks are kinoko's again
+    expect(h.out.join("")).toContain("\x1b[?1003h"); // clicks and hovers are kinoko's again
     expect(h.app.editorText).toBe("");
     h.press("hola");
     expect(h.app.editorText).toBe("hola");
