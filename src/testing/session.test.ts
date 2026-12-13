@@ -1,10 +1,10 @@
 import { expect, test, describe, afterAll } from "bun:test";
-import { mkdirSync, rmSync, readFileSync } from "node:fs";
+import { mkdirSync, rmSync, readFileSync, statSync } from "node:fs";
 import { Session, findSession, latestSession, sessionDir } from "../session.ts";
 import { openaiCompat } from "../providers/openai-compat.ts";
 import { Agent } from "../loop.ts";
 import type { Message, ProviderRequest, StreamEvent, Usage } from "../types.ts";
-import { join, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 
 const HOME = `${process.cwd()}/.tmp-session-test-${process.pid}`;
 const CWD = join(HOME, "project");
@@ -240,5 +240,19 @@ describe("session log", () => {
     await session.append({ id: "u", role: "user", content: "hi" });
     expect(session.empty).toBe(false);
     expect((await Session.load(session.path)).empty).toBe(false);
+  });
+
+  test("9. the log and its folder are private to this user", async () => {
+    if (process.platform === "win32") return;
+    rmSync(HOME, { recursive: true, force: true });
+    const session = await Session.create({ cwd: CWD, model: "m", home: HOME });
+    expect(statSync(session.path).mode & 0o777).toBe(0o600);
+    expect(statSync(dirname(session.path)).mode & 0o777).toBe(0o700);
+    // A log left world-readable by an older kinoko is fixed when it is loaded.
+    const { chmodSync } = await import("node:fs");
+    chmodSync(session.path, 0o644);
+    const loaded = await Session.load(session.path);
+    expect(statSync(loaded.path).mode & 0o777).toBe(0o600);
+    expect(statSync(dirname(loaded.path)).mode & 0o777).toBe(0o700);
   });
 });

@@ -5,9 +5,9 @@
 // derived from the last compaction record. Forking later is just appending a new
 // `head` record.
 
-import { appendFile, mkdir } from "node:fs/promises";
+import { appendFile, chmod, mkdir } from "node:fs/promises";
 import { readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { hashOf } from "./tools/tracker.ts";
 import type { Message } from "./types.ts";
 import { userHome } from "./home.ts";
@@ -41,6 +41,16 @@ export interface SessionOptions {
 
 function homeOf(home?: string): string {
   return home ?? userHome();
+}
+
+/** A session holds the whole conversation: only this user may read it or its folder. */
+async function privateDir(path: string): Promise<void> {
+  await mkdir(path, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") await chmod(path, 0o700);
+}
+
+async function privateFile(path: string): Promise<void> {
+  if (process.platform !== "win32") await chmod(path, 0o600);
 }
 
 /** Directory holding this project's sessions (hashed by cwd). */
@@ -117,10 +127,12 @@ export class Session {
   static async create(opts: SessionOptions): Promise<Session> {
     const meta: SessionMeta = { id: crypto.randomUUID(), created: Date.now(), cwd: opts.cwd, model: opts.model };
     const dir = sessionDir(opts.cwd, opts.home);
-    await mkdir(dir, { recursive: true });
+    await privateDir(dirname(dir));
+    await privateDir(dir);
     const path = join(dir, `${meta.id}.jsonl`);
     const session = new Session(path, meta);
     await session.#write({ type: "session", meta });
+    await privateFile(path);
     return session;
   }
 
@@ -130,6 +142,8 @@ export class Session {
     if (!first || first.type !== "session") throw new Error(`not a kinoko session: ${path}`);
     const session = new Session(path, first.meta);
     for (const record of records) session.#absorb(record);
+    await privateDir(dirname(path));
+    await privateFile(path); // a log written before the folder was private
     return session;
   }
 
@@ -209,7 +223,7 @@ export class Session {
 
   /** One append per record: O_APPEND, so a resumed session can never rewrite earlier lines. */
   async #write(record: Record): Promise<void> {
-    await appendFile(this.path, `${JSON.stringify(record)}\n`, "utf8");
+    await appendFile(this.path, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
     this.#absorb(record);
   }
 
