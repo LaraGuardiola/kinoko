@@ -1334,3 +1334,16 @@ Deferred, for whenever an Anthropic model is actually needed:
   live/last/none) and app.test 8d. `bun run check` green (607 tests).
 - NOT done: no config knob for the interval; a Strata behind Tailscale (not `isLocal`) is not polled,
   by design; the metrics body is requested whole (Strata has no lighter endpoint known).
+
+## fix/read-images: the model can read a picture
+- `read` refused every binary, so a vision model asked for a screenshot got `ERROR: ... looks binary` and fell
+  back to ImageMagick pixel/ASCII analysis (the blackhole session shows exactly that). `src/tools/read.ts` now
+  sniffs the first bytes: a PNG/JPEG/GIF/WebP comes back as a `ToolResult` with the text `read image ...` and
+  the picture in `images`, which the loop puts on the tool message; both providers already carry tool images
+  (openai-compat as a user message after the results, Anthropic inside the tool_result). Over 3.75 MB it asks
+  for a resize; other binaries are still refused.
+- `MAX_IMAGE_BYTES`, `sniffMime` and `toImage` moved to `src/images.ts` (the clipboard and the read tool share
+  them); `src/tui/images.ts` re-exports them, so its tests did not change.
+- Tests: tools.test (a 1×1 PNG returns its mime and base64; the text says it is attached). `bun run check` green.
+- NOT done: no automatic downscale (no image library in the core); a text-only model that calls read on an
+  image gets the provider's own error.
