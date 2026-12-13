@@ -677,7 +677,7 @@ describe("TUI app with the agent", () => {
     expect(out).toMatch(/\r \r\n {20,}\r\n +● read two\.ts/);
   });
 
-  test("9. tool blocks print above the region, and Ctrl-T expands them", async () => {
+  test("9. tool blocks print above the region, and Ctrl-T redraws them expanded", async () => {
     const long = Array.from({ length: 9 }, (_, i) => `line ${i}`).join("\n");
     const h = await harness(
       [
@@ -702,14 +702,15 @@ describe("TUI app with the agent", () => {
     expect(h.screen()).toContain("● bash ls");
     expect(h.screen()).toContain("… 6 more lines (ctrl+t)");
 
-    h.press("\x14"); // ctrl+t, then run again to see the expanded block
-    h.press("list again\r");
+    h.out.length = 0; // what Ctrl-T draws from now on
+    h.press("\x14"); // ctrl+t: the block already printed is redrawn whole
+    expect(h.screen()).toContain("line 8");
+    expect(h.screen()).not.toContain("more lines (ctrl+t)");
+
+    h.press("list again\r"); // and the next one is printed expanded too
     await settle(h.agent);
-    // The second block was printed expanded; the first stays collapsed in the history above it.
-    // Only the first block was collapsed, so the hint appears exactly once.
-    const screen = h.screen();
-    expect(screen).toContain("line 8");
-    expect(screen.split("more lines (ctrl+t)")).toHaveLength(2);
+    expect(h.screen()).toContain("line 8");
+    expect(h.screen()).not.toContain("more lines (ctrl+t)");
   });
 
   test("10. an aborted tool says aborted, not a result", async () => {

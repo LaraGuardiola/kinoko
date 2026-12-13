@@ -24,6 +24,8 @@ export interface ToolView {
   args: string;
   output: string;
   aborted: boolean;
+  /** A finished edit's unified diff: drawn as a code review on its own panel. */
+  diff?: string;
 }
 
 export interface QueuedView {

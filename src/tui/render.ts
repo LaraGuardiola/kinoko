@@ -150,6 +150,12 @@ export class Renderer {
     return true;
   }
 
+  /** Draws the printed history and the region again from their sources (Ctrl+T's folding; a
+   *  block printed folded is redrawn whole, and the other way round). */
+  redraw(): void {
+    this.#redraw();
+  }
+
   /** Repaints right now, ignoring the throttle (used on resize and before printing above). */
   flush(): void {
     // The window changed size under the side column: the terminal re-wrapped the screen, column

@@ -1,7 +1,8 @@
 import { resolve } from "node:path";
 import { isCrlf, withEndings } from "./eol";
 import { checkRead, remember } from "./tracker";
-import type { Tool, ToolContext } from "../types";
+import { unifiedDiff } from "./diff";
+import type { Tool, ToolContext, ToolResult } from "../types";
 
 interface Range {
   index: number;
@@ -149,7 +150,7 @@ function fileIsBinary(text: string): boolean {
   return text.slice(0, 8192).includes("\u0000");
 }
 
-async function editRun(args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
+async function editRun(args: Record<string, unknown>, ctx: ToolContext): Promise<string | ToolResult> {
   const path = args.path;
   if (typeof path !== "string") return "ERROR: edit: missing path (string)";
   const abs = resolve(ctx.cwd, path);
@@ -214,7 +215,10 @@ async function editRun(args: Record<string, unknown>, ctx: ToolContext): Promise
   }
   await Bun.write(abs, out);
   await remember(abs, out);
-  return `edited ${path}: ${ranges.length} edit(s) applied. The file now reads:\n${changed(out, ranges)}`;
+  return {
+    text: `edited ${path}: ${ranges.length} edit(s) applied. The file now reads:\n${changed(out, ranges)}`,
+    diff: unifiedDiff(content, out, path),
+  };
 }
 
 /** Lines around each edit as they are now on disk: the result, not the model's memory of it. */

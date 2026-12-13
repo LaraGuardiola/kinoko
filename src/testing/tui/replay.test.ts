@@ -24,4 +24,35 @@ describe("replaying a resumed session", () => {
     expect(all).not.toContain("private");
     expect(all).not.toContain("[kinoko]");
   });
+
+  test("Ctrl+T: a resumed tool block is drawn folded or whole by the flag read at draw time", () => {
+    const body = Array.from({ length: 20 }, (_, i) => `-line ${i}`);
+    const diff = ["--- a.ts", "+++ a.ts", "@@ -1,20 +1,20 @@", ...body].join("\n");
+    const messages: Message[] = [
+      { id: "a", role: "assistant", content: "", toolCalls: [{ id: "e", name: "edit", args: { path: "a.ts" } }] },
+      { id: "t", role: "tool", toolCallId: "e", content: "edited a.ts", diff },
+    ];
+    let full = false;
+    const tool = replayBlocks(messages, 60, () => full).find((b) => b.kind === "tool");
+    expect(tool).toBeDefined();
+    expect(strip(tool!.text)).toContain("more lines (ctrl+t)");
+    full = true;
+    const whole = strip(tool!.render!(60));
+    expect(whole).not.toContain("more lines (ctrl+t)");
+    expect(whole).toContain("line 19");
+  });
+
+  test("an edit's stored diff is drawn again as the same panel", () => {
+    const diff = "--- a.ts\n+++ a.ts\n@@ -1 +1 @@\n-old\n+new";
+    const messages: Message[] = [
+      { id: "u", role: "user", content: "fix it" },
+      { id: "a", role: "assistant", content: "", toolCalls: [{ id: "e", name: "edit", args: { path: "a.ts" } }] },
+      { id: "t", role: "tool", toolCallId: "e", content: "edited a.ts: 1 edit(s) applied", diff },
+    ];
+    const tool = replayBlocks(messages, 60).find((b) => b.kind === "tool");
+    expect(tool).toBeDefined();
+    expect(strip(tool!.text)).toContain("edit a.ts");
+    expect(strip(tool!.text)).toContain("-old");
+    expect(strip(tool!.text)).toContain("+new");
+  });
 });

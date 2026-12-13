@@ -14,11 +14,17 @@ function fresh(name: string): string {
   return dir;
 }
 
-/** A core tool; they all answer in text, never with images. */
+/** A core tool; all answer in text here (a ToolResult's text when a tool adds display detail). */
 function pick(name: string): Tool & { run: (args: unknown, ctx: { signal: AbortSignal; cwd: string }) => Promise<string> } {
   const found = defaultTools().find((t) => t.name === name);
   if (!found) throw new Error(`tool ${name} not registered`);
-  return { ...found, run: async (args, c) => String(await found.run(args, c)) };
+  return {
+    ...found,
+    run: async (args, c) => {
+      const answer = await found.run(args, c);
+      return typeof answer === "string" ? answer : answer.text;
+    },
+  };
 }
 
 function ctx(cwd: string): { signal: AbortSignal; cwd: string } {

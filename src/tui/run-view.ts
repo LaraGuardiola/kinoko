@@ -100,6 +100,11 @@ export class RunView {
     this.#fullTools = !this.#fullTools;
   }
 
+  /** Whether printed tool blocks are meant to be whole (a redraw reads this each time). */
+  get fullTools(): boolean {
+    return this.#fullTools;
+  }
+
   /** A new or resumed session: nothing counted, nothing queued. */
   reset(): void {
     this.#tokens = { context: 0, input: 0, cacheRead: 0, output: 0 };
@@ -191,6 +196,7 @@ export class RunView {
         if (this.#tool) {
           this.#tool.output = e.output;
           this.#tool.aborted = e.output === ABORTED;
+          if (e.diff !== undefined) this.#tool.diff = e.diff;
         }
         return;
       case "tool_end":
@@ -286,8 +292,8 @@ export class RunView {
     this.#tool = undefined;
     // With the side column on, the plan is there: its todo calls need no block in the transcript.
     if (tool.name === TODO_TOOL && !tool.aborted && !toolFailed(tool.output) && this.#opts.sideOn()) return;
-    const full = this.#fullTools;
-    scrollback.print("tool", toolBlock(tool, full, this.#opts.printColumns()), undefined, undefined, (w) => toolBlock(tool, full, w + 2));
+    // The source reads the flag on every draw: Ctrl+T redraws the printed blocks too.
+    scrollback.print("tool", toolBlock(tool, this.#fullTools, this.#opts.printColumns()), undefined, undefined, (w) => toolBlock(tool, this.#fullTools, w + 2));
   }
 
   #finishRun(reason: RunResult["reason"], dropped: string[] | undefined, detail?: string): void {

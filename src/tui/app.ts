@@ -307,7 +307,7 @@ export class App {
   /** A resumed session: its conversation goes to the scrollback, and the context counter is back. */
   replay(messages: Message[], note: string): void {
     this.#scrollback.print("system", note);
-    for (const block of replayBlocks(messages, this.#printCols)) this.#scrollback.print(block.kind, block.text, undefined, undefined, block.render && ((w) => block.render!(w + 2)));
+    for (const block of replayBlocks(messages, this.#printCols, () => this.#run.fullTools)) this.#scrollback.print(block.kind, block.text, undefined, undefined, block.render && ((w) => block.render!(w + 2)));
     this.#images.startAfter(messages.reduce((n, m) => n + (m.images?.length ?? 0), 0));
     this.#side.history(messages);
     this.#run.count(messages);
@@ -432,7 +432,9 @@ export class App {
         return;
       case "toggle-tools":
         this.#run.toggleFullTools();
-        this.render();
+        // The blocks already printed are drawn again from their sources: a folded result expands
+        // (and a pruned history only redraws the rows still on screen).
+        this.#renderer.redraw();
         return;
       case "pull-queued":
         this.#input.takeBack(this.#agent.unqueue("last"));

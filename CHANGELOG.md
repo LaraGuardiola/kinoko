@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.3
+
+An edit reads as a diff.
+
+### The TUI
+- The `edit` tool's block now shows the change as a proper diff: syntax coloured, the words that
+  changed marked, `+N −M` in the head. At 100 columns or wider it splits into two panes (old and new
+  side by side, line numbers on each); narrower it stays in one column with the relevant line
+  number. `ctrl+t` expands or folds the blocks already printed too, including a resumed session's.
+- The diff is display-only: it is kept with the tool message for replay and is never sent to the
+  model.
+
 ## 0.4.2
 
 Memory is global by default.
