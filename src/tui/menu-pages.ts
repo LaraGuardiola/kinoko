@@ -138,7 +138,6 @@ const KEYS: Array<[string, string]> = [
   ["Esc", "Abort the run; in the menu, back a page, then close it"],
   ["Ctrl-C", "Abort / clear the input / quit on a second press"],
   ["Ctrl-D", "Quit when the input is empty"],
-  ["Ctrl-T", "Expand or collapse tool output"],
   ["Ctrl-O", "Unfold the plan over the side column (↑↓ PgUp PgDn scroll, Esc folds); narrow: print it"],
   ["Ctrl-V", "Paste the clipboard image as [Image #N] (also drop an image file)"],
   ["Alt+Up", "Pull the last queued message back into the input"],
@@ -148,6 +147,7 @@ const KEYS: Array<[string, string]> = [
   ["/", "Open the menu below; type to narrow it, arrows and Enter to choose"],
   ["!command", "Run it in your shell, here (sudo asks as usual); its output stays above"],
   ["@", "Reference a file: lists the directory as you type; arrows, Tab or Enter to complete"],
+  ["Click a block", "Expand or collapse it (tool output, a code block); ⧉ copies code"],
   ["Click ⧉", "Copy the code block (the mouse is kinoko's)"],
   ["Shift + wheel / drag", "The terminal's: scroll the history, select text"],
 ];

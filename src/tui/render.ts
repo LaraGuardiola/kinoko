@@ -150,7 +150,7 @@ export class Renderer {
     return true;
   }
 
-  /** Draws the printed history and the region again from their sources (Ctrl+T's folding; a
+  /** Draws the printed history and the region again from their sources (a click's folding; a
    *  block printed folded is redrawn whole, and the other way round). */
   redraw(): void {
     this.#redraw();

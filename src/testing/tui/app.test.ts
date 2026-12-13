@@ -484,6 +484,17 @@ describe("TUI app with the agent", () => {
     expect(h.screen()).toContain("IDLE");
   });
 
+  test("8d. the engine's tokens/s sits in the status line, live or from its last request", async () => {
+    const h = await harness([], { model: "m" });
+    expect(h.app.statusLine).not.toContain("tok/s");
+    h.app.setBackendStats({ tokS: 42.24, live: true });
+    expect(h.app.statusLine).toContain("⚡ 42.2 tok/s");
+    h.app.setBackendStats({ tokS: 42.24, live: false });
+    expect(h.app.statusLine).toContain("~ 42.2 tok/s");
+    h.app.setBackendStats(undefined);
+    expect(h.app.statusLine).not.toContain("tok/s");
+  });
+
   test("8c. context usage is the latest request, not the sum of every tool round", async () => {
     const h = await harness(
       [
@@ -677,7 +688,7 @@ describe("TUI app with the agent", () => {
     expect(out).toMatch(/\r \r\n {20,}\r\n +● read two\.ts/);
   });
 
-  test("9. tool blocks print above the region, and Ctrl-T redraws them expanded", async () => {
+  test("9. tool blocks print above the region, and a click opens and closes one", async () => {
     const long = Array.from({ length: 9 }, (_, i) => `line ${i}`).join("\n");
     const h = await harness(
       [
@@ -687,30 +698,34 @@ describe("TUI app with the agent", () => {
         [{ type: "text", delta: "listed again" }, { type: "done", stop: "end" }],
       ],
       {
-        tools: [
-          {
-            name: "bash",
-            description: "",
-            schema: {},
-            run: async () => long,
-          },
-        ],
+        viewportRows: 30,
+        viewportCols: 80,
+        tools: [{ name: "bash", description: "", schema: {}, run: async () => long }],
       },
     );
     h.press("list\r");
     await settle(h.agent);
     expect(h.screen()).toContain("● bash ls");
-    expect(h.screen()).toContain("… 6 more lines (ctrl+t)");
+    expect(h.screen()).toContain("… 6 more lines (click to expand)");
 
-    h.out.length = 0; // what Ctrl-T draws from now on
-    h.press("\x14"); // ctrl+t: the block already printed is redrawn whole
-    expect(h.screen()).toContain("line 8");
-    expect(h.screen()).not.toContain("more lines (ctrl+t)");
+    // The block sits above the live region: find its row and click it. One click opens it.
+    const clickUntil = (opened: boolean): void => {
+      h.app.handleKey({ name: "cursor-report", at: { row: 30, col: 1 } });
+      for (let y = 1; y <= 29; y++) {
+        h.out.length = 0;
+        h.app.handleKey({ name: "mouse", mouse: { x: 4, y, button: 0, press: true } });
+        const rows = h.screen();
+        if (opened ? rows.includes("line 8") && !rows.includes("click to expand") : rows.includes("click to expand")) return;
+      }
+      throw new Error(opened ? "no click opened the block" : "no click closed the block");
+    };
+    clickUntil(true);
+    clickUntil(false); // and another closes it again
 
-    h.press("list again\r"); // and the next one is printed expanded too
+    h.out.length = 0;
+    h.press("list again\r"); // the next block arrives folded, as before
     await settle(h.agent);
-    expect(h.screen()).toContain("line 8");
-    expect(h.screen()).not.toContain("more lines (ctrl+t)");
+    expect(h.screen()).toContain("… 6 more lines (click to expand)");
   });
 
   test("10. an aborted tool says aborted, not a result", async () => {
@@ -753,7 +768,7 @@ describe("TUI app with the agent", () => {
     const h = await harness([[{ type: "text", delta: "hi" }, { type: "done", stop: "end" }]]);
     h.press("/help\r"); // through the menu: its "help" item runs the command
     await new Promise((r) => setTimeout(r, 10));
-    expect(h.screen()).toContain("Ctrl-T"); // the keys table
+    expect(h.screen()).toContain("Click a block"); // the keys table
     expect(h.agent.messages).toHaveLength(0); // no run was started
     expect(h.app.editorText).toBe("");
 
@@ -1617,6 +1632,29 @@ describe("a click on a code block's mark", () => {
       if (saved.wayland !== undefined) process.env.WAYLAND_DISPLAY = saved.wayland;
       if (saved.display !== undefined) process.env.DISPLAY = saved.display;
     }
+  });
+});
+
+describe("a click on a code panel", () => {
+  test("folds its tail, and another click opens it again", async () => {
+    const code = Array.from({ length: 20 }, (_, i) => `const n${i} = ${i};`).join("\n");
+    const h = await harness([[{ type: "text", delta: `Here:\n\`\`\`ts\n${code}\n\`\`\`` }, { type: "done", stop: "end" }]], { viewportRows: 30, viewportCols: 60 });
+    h.press("code\r");
+    await settle(h.agent);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    h.app.render();
+    const clickUntil = (folded: boolean): void => {
+      h.app.handleKey({ name: "cursor-report", at: { row: 30, col: 1 } });
+      for (let y = 1; y <= 29; y++) {
+        h.out.length = 0;
+        h.app.handleKey({ name: "mouse", mouse: { x: 4, y, button: 0, press: true } });
+        const rows = h.screen();
+        if (folded ? rows.includes("more lines (click to expand)") && !rows.includes("const n19") : rows.includes("const n19") && !rows.includes("click to expand")) return;
+      }
+      throw new Error(folded ? "no click folded the panel" : "no click opened the panel");
+    };
+    clickUntil(true);
+    clickUntil(false);
   });
 });
 

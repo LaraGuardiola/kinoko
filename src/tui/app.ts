@@ -29,7 +29,7 @@ import type { CommandHost } from "../commands.ts";
 import type { AppOptions } from "./app-options.ts";
 import { approvalKey, approvalRows } from "./approval.ts";
 import type { ApprovalView } from "./approval.ts";
-import { COPY, copyFor } from "./code.ts";
+import { COPY, copyFor, foldKeyFor, isCodeRow, toggleCodeFold } from "./code.ts";
 import { Editor } from "./editor.ts";
 import { ExtensionsMenu } from "./extensions-menu.ts";
 import type { Apply } from "./extensions-menu.ts";
@@ -59,6 +59,7 @@ import type { Key } from "./term.ts";
 import { ThinkingLevel } from "./thinking-level.ts";
 import type { Todo } from "./todos.ts";
 import { formatBlock, liveRegion, statusLine, wrapTo } from "./view.ts";
+import type { BackendStats } from "./backend-stats.ts";
 import type { QueuedView, Region } from "./view.ts";
 
 /** What a first run without any model says. */
@@ -83,8 +84,6 @@ export class App {
   // pick, hovering selects and the wheel moves through it. With Shift held the terminal has it
   // (scrolling the history, selecting text). undefined: not told to the terminal yet.
   #mouse: boolean | undefined;
-  /** Where the pointer was last seen, in screen cells: Ctrl+T folds the block under it. */
-  #pointer: { x: number; y: number } | undefined;
 
   // What the live region shows, top to bottom.
   #run: RunView; // the run in progress: tool rows, queue, approval
@@ -112,6 +111,8 @@ export class App {
   #extKeys: AppOptions["extensionKeys"];
   /** What an extension says it is doing ("● listening"), on the rule above the editor. */
   #extStatus: string | undefined;
+  /** The engine's own tokens/s, from its /metrics (only local endpoints are asked). */
+  #backend: BackendStats | undefined;
 
   constructor(opts: AppOptions) {
     this.#agent = opts.agent;
@@ -300,8 +301,8 @@ export class App {
     const menuOpen = this.#slash.showing;
     if (menuOpen !== this.#mouse) {
       this.#mouse = menuOpen;
-      // 1003 reports motion as well as clicks, so the menus can hover and Ctrl+T knows which
-      // block the pointer is over; 1006 sends the positions as SGR. It stays on without a menu.
+      // 1003 reports motion as well as clicks, so the menus can hover; 1006 sends the positions as
+      // SGR. It stays on without a menu, ready for the next click on a block.
       this.#write("\x1b[?1003h\x1b[?1006h");
     }
   }
@@ -372,7 +373,21 @@ export class App {
       tokens: this.#run.tokens,
       contextWindow: this.#models.contextWindow,
       cost: this.#run.cost,
+      backend: this.#backend,
     });
+  }
+
+  /** The endpoint in use: the backend-stats poller asks it for its tokens/s. */
+  get backendEndpoint(): string {
+    return this.#models.endpoint;
+  }
+
+  /** The engine's tokens/s, from the poller; undefined while it has nothing to say. */
+  setBackendStats(stats: BackendStats | undefined): void {
+    const same = stats?.tokS === this.#backend?.tokS && stats?.live === this.#backend?.live;
+    if (same) return;
+    this.#backend = stats;
+    this.render();
   }
 
   /** An extension speaking for the user (k.send): see PromptInput.send. */
@@ -400,9 +415,8 @@ export class App {
       return;
     }
     if (key.name === "mouse") {
-      if (key.mouse !== undefined) this.#pointer = { x: key.mouse.x, y: key.mouse.y };
       if (this.#mouse) this.#slash.mouse(key);
-      else if (key.mouse?.press && key.mouse.button === 0 && key.mouse.wheel === undefined && !this.#clickJobs(key.mouse.x, key.mouse.y)) this.#clickCopy(key.mouse.x, key.mouse.y);
+      else if (key.mouse?.press && key.mouse.button === 0 && key.mouse.wheel === undefined) this.#clickBlock(key.mouse.x, key.mouse.y);
       return;
     }
     // An approval waiting takes its keys first (Esc denies it); ctrl-c still aborts the run.
@@ -433,17 +447,6 @@ export class App {
         this.#editor.clear();
         this.render();
         return;
-      case "toggle-tools": {
-        // Under the pointer, only that tool block folds; anywhere else, every block follows the
-        // global default. Either way the printed history is drawn again from its sources.
-        const cols = this.#printCols;
-        const overText = this.#pointer !== undefined && cols !== undefined && this.#pointer.x <= cols;
-        const under = overText ? this.#renderer.keyAt(this.#pointer!.y) : undefined;
-        if (under?.startsWith("tool:")) this.#run.toggleTool(under.slice("tool:".length));
-        else this.#run.toggleFullTools();
-        this.#renderer.redraw();
-        return;
-      }
       case "pull-queued":
         this.#input.takeBack(this.#agent.unqueue("last"));
         return;
@@ -500,7 +503,7 @@ export class App {
     this.#renderer.suspend();
     const code = await this.#handOver(command).catch(() => -1);
     this.#renderer.resume();
-    // The shell turned the mouse off: clicks and hovers (⧉, the jobs label, Ctrl+T) are kinoko's again.
+    // The shell turned the mouse off: clicks and hovers (⧉, the jobs label, folding) are kinoko's again.
     this.#mouse = false;
     this.#write("\x1b[?1003h\x1b[?1006h");
     this.#scrollback.release();
@@ -646,19 +649,57 @@ export class App {
     return true;
   }
 
-  /** A click on a code block's ⧉ (or the cell either side of it) copies the block. */
-  #clickCopy(x: number, y: number): void {
+  /** A click on printed content: the jobs label, a block's fold, or a code block's ⧉ copy. */
+  #clickBlock(x: number, y: number): void {
+    if (this.#clickJobs(x, y)) return;
+    if (this.#clickCopy(x, y)) {
+      this.render();
+      return;
+    }
+    const key = this.#renderer.keyAt(y);
+    if (key?.startsWith("tool:")) {
+      this.#run.toggleTool(key.slice("tool:".length));
+      this.#renderer.redraw();
+      return;
+    }
+    if (this.#clickCodeFold(y)) this.#renderer.redraw();
+  }
+
+  /** A click on a code block's ⧉ (or the cell either side of it) copies it. */
+  #clickCopy(x: number, y: number): boolean {
     const row = this.#renderer.rowAt(y);
-    if (row === undefined) return;
+    if (row === undefined) return false;
     const chars: string[] = [];
     for (const cell of cells(stripAnsi(row))) for (let i = 0; i < Math.max(1, cell.width); i++) chars.push(cell.text);
-    if (![x - 2, x - 1, x].some((i) => chars[i] === COPY)) return;
+    if (![x - 2, x - 1, x].some((i) => chars[i] === COPY)) return false;
     const below: string[] = [];
     for (let next = this.#renderer.rowAt(y + 1), i = 2; next !== undefined && below.length < 8; next = this.#renderer.rowAt(y + i++)) below.push(next);
     const code = copyFor(below);
-    if (code === undefined) return;
+    if (code === undefined) return false;
     this.#pages.copy(code);
-    this.render();
+    return true;
+  }
+
+  /** A click on a code panel (outside its ⧉): fold it, or open it again. */
+  #clickCodeFold(y: number): boolean {
+    const row = this.#renderer.rowAt(y);
+    if (row === undefined || !isCodeRow(row)) return false;
+    let top = y;
+    let bottom = y;
+    while (top > 1 && isCodeRow(this.#renderer.rowAt(top - 1) ?? "")) top--;
+    while (isCodeRow(this.#renderer.rowAt(bottom + 1) ?? "")) bottom++;
+    let label = -1;
+    for (let i = top; i <= bottom && label < 0; i++) if ((this.#renderer.rowAt(i) ?? "").includes(COPY)) label = i;
+    if (label < 0) return false;
+    const below: string[] = [];
+    for (let i = label + 1; i <= bottom; i++) {
+      const line = this.#renderer.rowAt(i);
+      if (line !== undefined) below.push(line);
+    }
+    const code = foldKeyFor(below);
+    if (code === undefined) return false;
+    toggleCodeFold(code);
+    return true;
   }
 
   /** /clear: the screen and the terminal's scrollback go; the conversation stays as it was. */

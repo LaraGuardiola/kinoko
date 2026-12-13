@@ -69,6 +69,11 @@ export class ModelSwitch {
     return this.#model;
   }
 
+  /** The endpoint in use (the status line asks it for its tokens/s). */
+  get endpoint(): string {
+    return this.#endpoint;
+  }
+
   get contextWindow(): number {
     return this.#window;
   }

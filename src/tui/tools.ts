@@ -8,7 +8,7 @@ import { diffStat } from "../tools/diff.ts";
 import type { ToolView } from "./view.ts";
 import { TODO_TOOL, todosOf } from "./todos.ts";
 
-/** Rows of tool output shown before the block collapses (ctrl+t expands). */
+/** Rows of tool output shown before the block collapses (a click expands it). */
 export const COMPACT_ROWS = 3;
 
 /** Rows of an edit's diff shown before it folds; a typical edit fits whole. */
@@ -90,14 +90,14 @@ export function toolBlock(tool: ToolView, full: boolean, width = 80): string {
     ...shown.flatMap((row) => wrapAnsi(printable(row), inner - 2)).map((row) => `  ${row}`),
   ];
   const hidden = all.length - shown.length;
-  if (hidden > 0) rows.push(`  ${ANSI.dim}… ${hidden} more lines (ctrl+t)${ANSI.reset}`);
+  if (hidden > 0) rows.push(`  ${ANSI.dim}… ${hidden} more lines (click to expand)${ANSI.reset}`);
   rows.push("");
   return band(rows, toolFailed(tool.output) ? ANSI.bgErr : ANSI.bgOk, inner);
 }
 
 /**
  * An edit's block: its head and a diff drawn like a fenced one (code.ts), so the change reads as a
- * review. Folded, the first rows are shown and the rest wait for ctrl+t.
+ * review. Folded, the first rows are shown and the rest wait for a click.
  */
 function editBlock(tool: ToolView, diff: string, full: boolean, width: number): string {
   const all = diff.split("\n");
@@ -107,7 +107,7 @@ function editBlock(tool: ToolView, diff: string, full: boolean, width: number): 
   const head = `${toolHead(tool)} ${stat}`;
   const panel = codeBlock(shown, { lang: "diff", width: Math.max(12, width - 2), split: width >= SPLIT_DIFF_MIN, lineNumbers: true });
   const hidden = all.length - shown.length;
-  const hint = hidden > 0 ? [`${ANSI.dim}… ${hidden} more lines (ctrl+t)${ANSI.reset}`] : [];
+  const hint = hidden > 0 ? [`${ANSI.dim}… ${hidden} more lines (click to expand)${ANSI.reset}`] : [];
   return [...wrapAnsi(head, Math.max(1, width - 2)), ...panel, ...hint].join("\n");
 }
 

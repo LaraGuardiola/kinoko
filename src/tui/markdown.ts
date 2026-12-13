@@ -86,7 +86,7 @@ export function renderMarkdown(text: string, opts: MarkdownOptions = {}): string
       // Still streaming (no closing fence yet): the source, drawn once it is whole.
       const rows = color && end < lines.length ? drawn(lang, body.join("\n"), width - 3) : undefined;
       const drawnRows = rows === undefined ? undefined : MATH_FENCES.has(lang.toLowerCase()) ? formulaBlock(rows, { width, code: body.join("\n") }) : drawnBlock(rows, { lang, width, code: body.join("\n") });
-      out.push(...(drawnRows ?? codeBlock(body, { lang, width, color })));
+      out.push(...(drawnRows ?? codeBlock(body, { lang, width, color, fold: body.join("\n") })));
       i = end + 1;
       continue;
     }

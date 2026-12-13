@@ -1,6 +1,7 @@
 import { expect, test, describe } from "bun:test";
 import { formatBlock, liveRegion, splitStable, STREAM_ROWS, wrapAnsi } from "../../tui/view.ts";
 import { pulseDot, pulseLevel, toolBlock, toolFailed, toolSummary } from "../../tui/tools.ts";
+import { codeBlock, resetCodeFolds, toggleCodeFold } from "../../tui/code.ts";
 import { visibleLength } from "../../tui/style.ts";
 import type { RegionInput } from "../../tui/view.ts";
 
@@ -398,13 +399,13 @@ describe("tool blocks", () => {
     expect(removed).toContain("2 -old value"); // one column keeps the line number too
   });
 
-  test("an edit's long diff folds after its first rows; ctrl+t shows all", () => {
+  test("an edit's long diff folds after its first rows; a click shows all", () => {
     const lines = ["--- a.ts", "+++ a.ts", "@@ -1,30 +1,30 @@", ...Array.from({ length: 30 }, (_, i) => `-line ${i}`)];
     const folded = toolBlock({ name: "edit", args: "a.ts", output: "edited", aborted: false, diff: lines.join("\n") }, false, 40);
-    expect(folded).toContain("more lines (ctrl+t)");
+    expect(folded).toContain("more lines (click to expand)");
     expect(folded.split("\n").filter((row) => stripAnsi(row).includes("-line "))).toHaveLength(9);
     const full = toolBlock({ name: "edit", args: "a.ts", output: "edited", aborted: false, diff: lines.join("\n") }, true, 40);
-    expect(full).not.toContain("more lines (ctrl+t)");
+    expect(full).not.toContain("more lines (click to expand)");
     expect(full.split("\n").filter((row) => stripAnsi(row).includes("-line "))).toHaveLength(30);
   });
 
@@ -439,4 +440,20 @@ test("system blocks break between words and keep each line's indent; without a w
   const intro = "Kinoko can inspect and change this project.\n  Skills: diagnose-crash, flux-send, omarchy";
   expect(formatBlock("system", intro, 20)).toBe("Kinoko can inspect\nand change this\nproject.\n  Skills:\n  diagnose-crash,\n  flux-send, omarchy");
   expect(formatBlock("system", intro)).toBe(intro);
+});
+
+describe("fenced code folds on a click", () => {
+  test("a long fenced block hides its tail until unfolded; each draw reads the state", () => {
+    resetCodeFolds();
+    const lines = Array.from({ length: 20 }, (_, i) => `line ${i}`);
+    const key = "a long fenced block";
+    expect(stripAnsi(codeBlock(lines, { lang: "ts", width: 40, fold: key }).join("\n"))).toContain("line 19");
+    toggleCodeFold(key);
+    const folded = stripAnsi(codeBlock(lines, { lang: "ts", width: 40, fold: key }).join("\n"));
+    expect(folded).toContain("more lines (click to expand)");
+    expect(folded).not.toContain("line 19");
+    toggleCodeFold(key);
+    expect(stripAnsi(codeBlock(lines, { lang: "ts", width: 40, fold: key }).join("\n"))).toContain("line 19");
+    resetCodeFolds();
+  });
 });

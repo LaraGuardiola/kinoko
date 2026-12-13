@@ -14,6 +14,7 @@ import { extensionName, loadExtensions, loadOne } from "./ext-load.ts";
 import { EXTENSIONS, SKILLS, catalog } from "./catalog.ts";
 import type { Change } from "./catalog.ts";
 import { App } from "./tui/app.ts";
+import { watchBackendStats } from "./tui/backend-stats.ts";
 import { addToPromptHistory, loadPromptHistory } from "./tui/prompt-history.ts";
 import { THINKING, profileLabel } from "./tui/menu-pages.ts";
 import { activeProfile } from "./profiles.ts";
@@ -285,6 +286,7 @@ if (tui) {
   // The interactive mode: raw terminal in, live region out. Everything else is the same Agent.
   const term = new Term();
   const startup = startupPanel({ context, skills, extensions: [...loadedExtensions], version: VERSION, profile: await profileLine(), ...(await faceOf()), integrations: await integrationsLine() });
+  let stopStats: (() => void) | undefined;
   const app = new App({
     agent: agent,
     noModel,
@@ -367,6 +369,7 @@ if (tui) {
       }
     },
     onQuit: () => {
+      stopStats?.();
       term.stop();
       process.stdout.write(farewell(session));
       process.exit(0);
@@ -379,6 +382,8 @@ if (tui) {
     term.pollKeys(); // a lone Esc waits one frame before it counts
     app.render();
   }, 33);
+  // The engine's tokens/s, in the status line, from its own /metrics (local endpoints only).
+  stopStats = watchBackendStats(() => app.backendEndpoint, (stats) => app.setBackendStats(stats));
   term.start();
   term.write(`${ansi.clearScreen}${ansi.hide}\n`);
   app.intro(startup);
