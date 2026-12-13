@@ -50,7 +50,7 @@ describe("extension loader", () => {
     writeFileSync(join(cwd, ".kinoko/ext/notes.md"), "not an extension");
 
     const { ext } = extBus();
-    const loaded = await loadExtensions(ext, { cwd: cwd, home: home });
+    const loaded = await loadExtensions(ext, { cwd: cwd, home: home, project: true });
     expect(loaded.map((p) => basename(p))).toEqual([
       "a-first.ts",
       "z-second.ts",
@@ -58,6 +58,19 @@ describe("extension loader", () => {
     ]);
     const log = (await Bun.file(join(home, ".kinoko/ext/order.log")).text()).trim().split("\n");
     expect(log).toEqual(["user:a-first.ts", "user:z-second.ts"]);
+  });
+
+  test("1b. project extensions wait for trust: not loaded, and the log says why", async () => {
+    const home = join(ROOT, "untrusted-home");
+    const cwd = join(ROOT, "untrusted-project");
+    rmSync(join(ROOT, "untrusted-home"), { recursive: true, force: true });
+    writeOrderProbe(join(home, ".kinoko/ext"), "user.ts", "user");
+    writeOrderProbe(join(cwd, ".kinoko/ext"), "project.ts", "project");
+
+    const { ext, log } = extBus();
+    const loaded = await loadExtensions(ext, { cwd: cwd, home: home });
+    expect(loaded.map((p) => basename(p))).toEqual(["user.ts"]);
+    expect(log.some((l) => l.includes("project extensions") && l.includes("projectExtensions: true"))).toBe(true);
   });
 
   test("1a. a folder with an index.ts is an extension, in name order with the files; its name is the folder's", async () => {
@@ -129,7 +142,7 @@ describe("extension loader", () => {
     writeExt(join(cwd, ".kinoko/ext"), "3-throws.ts", "export default function (): void { throw new Error('boom'); }");
     writeExt(join(cwd, ".kinoko/ext"), "4-fine.ts", "export default function (k: { log: (m: string) => void }): void { k.log('fine loaded'); }");
 
-    const loaded = await loadExtensions(ext, { cwd: cwd, home: home });
+    const loaded = await loadExtensions(ext, { cwd: cwd, home: home, project: true });
     expect(loaded.map((p) => basename(p))).toEqual(["4-fine.ts"]);
     expect(log.some((l) => l.includes("failed to load") && l.includes("1-syntax.ts"))).toBe(true);
     expect(log.some((l) => l.includes("no default export") && l.includes("2-no-default.ts"))).toBe(true);

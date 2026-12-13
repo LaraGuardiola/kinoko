@@ -13,16 +13,23 @@ import { extensionPlatforms, runsHere } from "./platforms.ts";
 export interface LoadOptions {
   cwd: string;
   home?: string;
+  /** Load <cwd>/.kinoko/ext too. Off unless the config trusts the project: that code runs at start. */
+  project?: boolean;
 }
 
 /**
- * User extensions first, then project ones, each directory in name order, so load order (and
- * therefore who wins a command name) is the same on every machine. Imported in parallel, then run
- * in that order.
+ * User extensions first, then project ones (only when trusted), each directory in name order, so
+ * load order (and therefore who wins a command name) is the same on every machine. Imported in
+ * parallel, then run in that order.
  */
 export async function loadExtensions(k: Extensions, opts: LoadOptions): Promise<string[]> {
   const home = opts.home ?? userHome();
-  const dirs = uniqueDirs([join(home, ".kinoko", "ext"), join(opts.cwd, ".kinoko", "ext")]);
+  const user = join(home, ".kinoko", "ext");
+  const project = join(opts.cwd, ".kinoko", "ext");
+  const dirs = uniqueDirs(opts.project === true ? [user, project] : [user]);
+  if (opts.project !== true && project !== user && listEntries(project).length > 0) {
+    k.log(`project extensions in ${project} not loaded (projectExtensions: true in config trusts this project)`);
+  }
   const off = new Set((await readDisabled(home)).extensions); // switched off in /extensions
   const paths: string[] = [];
   for (const dir of dirs) {

@@ -102,10 +102,12 @@ if (!prompt && mode === "print") {
 }
 
 const cwd = process.cwd();
+// Read before the extensions: whether this project's ./.kinoko/ext may run is the config's call.
+const config = await loadConfig(flags);
 
 // Extensions load first and need nothing but the cwd, so a slash command works without an engine.
 const ext = new Extensions();
-const extensionPaths = await loadExtensions(ext, { cwd: cwd });
+const extensionPaths = await loadExtensions(ext, { cwd: cwd, project: config.projectExtensions === true });
 const loadedExtensions = new Set(extensionPaths.map(extensionName)); // /extensions changes it live
 for (const path of extensionPaths) process.stderr.write(`[ext] loaded ${path}\n`);
 setFenceRenderers((lang) => ext.renderer(lang)); // ```mermaid and the like, drawn by extensions
@@ -124,7 +126,6 @@ if (prompt !== undefined && prompt.startsWith("/")) {
   process.exit(0);
 }
 
-const config = await loadConfig(flags);
 if (config.provider === "anthropic") {
   // Values still at the generic defaults take the provider's and the model's own.
   if (config.baseUrl === DEFAULTS.baseUrl) config.baseUrl = "https://api.anthropic.com";

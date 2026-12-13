@@ -175,6 +175,7 @@ warning: when a setting seems to do nothing, check its spelling and type first.
 | `approvalTimeoutMs` | `600000` | an unanswered approval counts as denied |
 | `label` | the endpoint's host | the provider's name in `/models` |
 | `extensionsRepo` / `skillsRepo` | kinoko-extensions / kinoko-skills | where `/extensions` and `/skills` install from |
+| `projectExtensions` | `false` | load `./.kinoko/ext` too: code from the checked-out project runs at start (trust it first) |
 
 Anthropic: `"provider": "anthropic"` with a Console API key (`apiKey`, or `$ANTHROPIC_API_KEY`).
 `baseUrl`, `contextWindow` and `maxOutputTokens` left at their defaults come from
