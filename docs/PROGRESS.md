@@ -1282,3 +1282,15 @@ Deferred, for whenever an Anthropic model is actually needed:
 - Bumped package.json and CHANGELOG to 0.4.4 for the pointer-aware Ctrl+T (no protocol change).
   `bun run check` green (598 tests); rebuilt and reinstalled `~/.local/bin/kinoko`.
 - NOT done: no tag nor GitHub release cut (not asked).
+
+## fix/project-extensions: a project's extensions run only when trusted
+- `./.kinoko/ext` is code the checked-out project supplies, and kinoko ran it at start: opening kinoko in
+  an untrusted clone executed that clone's TypeScript. `loadExtensions` now takes `project` (off unless
+  `projectExtensions: true` in config; default `false`), and logs one line when it skips a non-empty
+  project folder. `src/main.ts` reads the config before loading extensions (a slash command still works
+  without an engine) and passes the flag; user extensions in `~/.kinoko/ext` are unaffected.
+- Config: `projectExtensions` (boolean; `true`/`false`/`1`/`0` from a flag), sanitized like the rest.
+- Tests: config.test (default false, type check, flag), ext.test 1b (untrusted project skipped, logged)
+  and the existing order/broken tests explicitly trust their project. `bun run check` green.
+- NOT done: no per-directory trust list (a project is trusted by config, not by a prompt); `/extensions`
+  installs into `~/.kinoko/ext` and never writes a project folder.

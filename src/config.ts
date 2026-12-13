@@ -29,6 +29,9 @@ export interface Config {
   // The git repositories /extensions and /skills install from (kinoko-extensions, kinoko-skills).
   extensionsRepo?: string;
   skillsRepo?: string;
+  // Load extensions from ./.kinoko/ext too: code from the checked-out project, run at start. Off by
+  // default, so opening kinoko in an untrusted repository never runs its code.
+  projectExtensions?: boolean;
 }
 
 export const DEFAULTS: Config = {
@@ -40,9 +43,11 @@ export const DEFAULTS: Config = {
   maxCost: 5,
   contextWindow: 128_000,
   maxOutputTokens: 8192,
+  projectExtensions: false,
 }
 
 const NUM_KEYS: ReadonlySet<string> = new Set(["maxTurns", "maxCost", "contextWindow", "maxOutputTokens", "thinkingBudget", "retries", "approvalTimeoutMs"]);
+const BOOL_KEYS: ReadonlySet<string> = new Set(["projectExtensions"]);
 const FILE_KEYS: ReadonlySet<string> = new Set([
   "provider",
   "baseUrl",
@@ -60,12 +65,13 @@ const FILE_KEYS: ReadonlySet<string> = new Set([
   "approvalTimeoutMs",
   "extensionsRepo",
   "skillsRepo",
+  "projectExtensions",
 ]);
 const REPLAYS: ReadonlySet<string> = new Set(["turn", "none"]);
 const EFFORTS: ReadonlySet<string> = new Set(["off", "low", "medium", "high"]);
 const PROVIDERS: ReadonlySet<string> = new Set(["openai-compat", "anthropic"]);
 
-type Loose = Record<string, string | number>;
+type Loose = Record<string, string | number | boolean>;
 
 /** Keeps only known keys with the right primitive type. */
 function sanitize(raw: Loose): Partial<Config> {
@@ -74,6 +80,8 @@ function sanitize(raw: Loose): Partial<Config> {
     if (!FILE_KEYS.has(k)) continue;
     if (NUM_KEYS.has(k)) {
       if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+    } else if (BOOL_KEYS.has(k)) {
+      if (typeof v === "boolean") out[k] = v;
     } else if (k === "reasoningEffort") {
       if (typeof v === "string" && EFFORTS.has(v)) out[k] = v;
     } else if (k === "provider") {
@@ -104,6 +112,11 @@ function fromFlag(key: string, value: string): Partial<Config> {
   if (NUM_KEYS.has(key)) {
     const n = Number(value);
     return Number.isFinite(n) ? ({ [key]: n } as Partial<Config>) : {};
+  }
+  if (BOOL_KEYS.has(key)) {
+    if (value === "true" || value === "1") return { [key]: true } as Partial<Config>;
+    if (value === "false" || value === "0") return { [key]: false } as Partial<Config>;
+    return {};
   }
   if (key === "reasoningEffort") {
     return EFFORTS.has(value) ? ({ reasoningEffort: value as ReasoningEffort } as Partial<Config>) : {};
