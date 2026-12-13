@@ -20,7 +20,7 @@ export const ABORTED = "Aborted by user"; // what the Agent puts back for a cut-
 export type BlockKind = "user" | "thinking" | "assistant" | "tool" | "system";
 
 export interface ToolView {
-  /** The tool call's id: what Ctrl+T uses to fold just the block under the pointer. */
+  /** The tool call's id: the key a click uses to fold just this block. */
   id?: string;
   name: string;
   args: string;
@@ -321,13 +321,17 @@ export function statusLine(parts: {
   tokens: Tokens;
   contextWindow: number;
   cost: number;
+  /** The engine's own tokens/s: live now, or its last request's (`~`). */
+  backend?: { tokS?: number; live: boolean };
 }): string {
   const used = parts.tokens.context;
   const cache = parts.tokens.input > 0 ? Math.round((parts.tokens.cacheRead / parts.tokens.input) * 100) : 0;
   const full = parts.contextWindow > 0 ? ` ${Math.round((used / parts.contextWindow) * 100)}%` : "";
+  const speed = parts.backend?.tokS === undefined ? "" : `${parts.backend.live ? "⚡" : "~"} ${parts.backend.tokS.toFixed(1)} tok/s`;
   return [
     parts.running ? "RUNNING" : "IDLE",
     modelName(parts.model),
+    speed,
     `${used.toLocaleString("en-US")}/${parts.contextWindow.toLocaleString("en-US")} tok${full}`,
     // Up: sent to the model (every request's whole prompt). Down: what it generated.
     `↑ ${parts.tokens.input.toLocaleString("en-US")} ↓ ${parts.tokens.output.toLocaleString("en-US")}`,

@@ -71,8 +71,8 @@ an `AbortSignal`, nothing blocks the event loop, and the keyboard always wins:
 | `Alt+Up` | — | pull the newest queued message back into the editor |
 | `Alt+X` | — | send the waiting steer **now**: cuts the reply being written, thinking included, or stops the tools running (the rest of the batch does not run) |
 | `Alt+C` | — | cancel the queued messages: they go back into the editor |
-| `Ctrl-T` | expand or collapse tool output | same |
 | `Ctrl-V` | paste the clipboard image as `[Image #N]` | same |
+| Click a block | expand or collapse it (tool output, a code block); click `⧉` to copy code | same |
 | `@` | reference a file: lists the directory as you type (Tab/Enter completes) | same |
 | `↑` / `↓` at the start or end of the text, or `Ctrl-P` / `Ctrl-N` | previous / next message you sent, earlier runs too (`~/.kinoko/history.jsonl`) | same |
 | `Shift+Enter` / `Ctrl-J` | newline inside the editor | same |
@@ -80,6 +80,11 @@ an `AbortSignal`, nothing blocks the event loop, and the keyboard always wins:
 
 `Alt+Enter` is told apart from `Shift+Enter` only by terminals with the kitty keyboard protocol;
 elsewhere both send ESC+Enter, which kinoko reads as a newline (as Claude Code and pi do).
+
+The status line under the input shows the model, context use, tokens sent and generated, the cache hit
+rate and the cost. For an engine on this machine or the local network it also shows the engine's own
+speed, refreshed every 5 s (Strata's `/metrics`; `⚡` is now, `~` is its last request). Cloud endpoints
+are never asked.
 
 Queued messages are never lost: abort a run and they come back in the editor with an
 `Interrupted` marker. `docs/interruption.md` is the contract.

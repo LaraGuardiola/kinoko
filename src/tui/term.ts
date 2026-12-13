@@ -31,7 +31,7 @@ export type KeyName =
   | "ctrl-p"
   | "ctrl-n"
   | "ctrl-l"
-  | "ctrl-t" // expand/collapse tool output
+  | "ctrl-t" // free: blocks fold on click (kept so the editor ignores it)
   | "ctrl-o" // unfold the plan over the side column
   | "ctrl-v" // paste an image from the clipboard
   | "ctrl-space" // left to extensions (registerKey): the voice extension's

@@ -15,13 +15,13 @@ const NOTE = "[kinoko]";
 export interface ReplayBlock {
   kind: BlockKind;
   text: string;
-  /** The renderer's key, when a hover can act on it (a tool block's fold). */
+  /** The renderer's key, when a click can act on it (a tool block's fold). */
   key?: string;
   render?: (cols: number) => string;
 }
 
 /** `cols` is the terminal width: text wraps two columns short of it, tool bands span it (as live).
- *  `full` is read again each draw, so Ctrl+T expands a resumed tool block too. */
+ *  `full` is read again each draw, so a click expands a resumed tool block too. */
 export function replayBlocks(messages: Message[], cols = 80, full: (id: string) => boolean = () => false): ReplayBlock[] {
   const results = new Map<string, { output: string; diff?: string }>();
   for (const m of messages) if (m.role === "tool" && m.toolCallId) results.set(m.toolCallId, { output: m.content, ...(m.diff === undefined ? {} : { diff: m.diff }) });
