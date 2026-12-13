@@ -83,7 +83,7 @@ elsewhere both send ESC+Enter, which kinoko reads as a newline (as Claude Code a
 
 The status line under the input shows the model, context use, tokens sent and generated, the cache hit
 rate and the cost. For an engine on this machine or the local network it also shows the engine's own
-speed, refreshed every 5 s (Strata's `/metrics`; `⚡` is now, `~` is its last request). Cloud endpoints
+speed, refreshed every 5 s (Strata's `/metrics`; `🍄` is now, `~` is its last request). Cloud endpoints
 are never asked.
 
 Queued messages are never lost: abort a run and they come back in the editor with an

@@ -488,7 +488,7 @@ describe("TUI app with the agent", () => {
     const h = await harness([], { model: "m" });
     expect(h.app.statusLine).not.toContain("tok/s");
     h.app.setBackendStats({ tokS: 42.24, live: true });
-    expect(h.app.statusLine).toContain("⚡ 42.2 tok/s");
+    expect(h.app.statusLine).toContain("🍄 42.2 tok/s");
     h.app.setBackendStats({ tokS: 42.24, live: false });
     expect(h.app.statusLine).toContain("~ 42.2 tok/s");
     h.app.setBackendStats(undefined);
