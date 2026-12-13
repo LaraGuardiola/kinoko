@@ -1234,3 +1234,33 @@ Deferred, for whenever an Anthropic model is actually needed:
 - Bumped package.json and CHANGELOG to 0.4.2 for the global-memory default (extension change; no
   core runtime change). Rebuilt and reinstalled `~/.local/bin/kinoko`.
 - NOT done: no tag and no GitHub release cut (not asked); say the word and the tag is pushed.
+
+## feat/edit-diff-view: an edit reads as a diff, not as the file's new lines
+- `src/tools/diff.ts`: a small line diff (LCS, common head/tail trimmed, a bounded table for huge
+  rewrites) producing a unified diff with three context lines and `@@` hunks; CRLF read as LF.
+- The edit tool now answers with a `ToolResult`: the same text the model saw before, plus a
+  display-only `diff` of the whole file before/after. The loop carries it on `tool_output` and
+  stores it on the tool message (`Message.diff`), so a resumed session draws the same change; no
+  provider sends it (their wire builders read fields explicitly).
+- TUI: `ToolView.diff` is drawn by `toolBlock` as the existing diff code panel (syntax coloured,
+  word marks inside changed lines, +green/−red rows) under the edit head, which also shows `+N −M`.
+  At 100 columns or wider the panel splits into two panes (old and new side by side, no divider,
+  the k-th removed paired with the k-th added and context on both); narrower it keeps one column.
+  The edit view has a line-number gutter on each side (old on the left, new on the right; one
+  relevant number per row in the narrow view). Folded it shows 12 diff rows and the usual
+  `ctrl+t` hint; errors keep the red band. `ctrl+t` now draws the printed blocks again from their
+  sources, so a block already in the scrollback expands or folds too (the same for the generic
+  tool bands and for a resumed session's replay, whose sources read the flag at each draw).
+- Tests: the diff walk/hunks/stat, an edit's diff in the event and the history, the panel, its
+  side-by-side threshold, line numbers and folding, Ctrl+T redrawing a printed block, replaying a
+  stored diff and expanding it. `bun run check` green (596 tests); rebuilt and reinstalled
+  `~/.local/bin/kinoko` (a running `kinoko serve` keeps the old binary until restarted).
+- NOT done: no user toggle for side-by-side (the width decides), no click-to-expand for one block
+  (ctrl+t remains global), no diff for write or for bash-made changes, a pruned history (past the
+  renderer's kept rows) is not expanded while off screen.
+
+## Release 0.4.3
+- Bumped package.json and CHANGELOG to 0.4.3 for the edit diff view. docs/protocol.md documents the
+  display-only `diff` on `tool_output` and on a tool `Message` (optional, no protocol version bump).
+  `bun run check` green (596 tests); rebuilt and reinstalled `~/.local/bin/kinoko`.
+- NOT done: no tag nor GitHub release cut (not asked).

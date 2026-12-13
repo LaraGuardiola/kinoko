@@ -2,11 +2,17 @@
 // on a soft green (ok) or red (failed) band.
 
 import { ANSI, visibleLength, wrapAnsi } from "./style.ts";
+import { codeBlock, SPLIT_DIFF_MIN } from "./code.ts";
+import { SYNTAX } from "./highlight.ts";
+import { diffStat } from "../tools/diff.ts";
 import type { ToolView } from "./view.ts";
 import { TODO_TOOL, todosOf } from "./todos.ts";
 
 /** Rows of tool output shown before the block collapses (ctrl+t expands). */
 export const COMPACT_ROWS = 3;
+
+/** Rows of an edit's diff shown before it folds; a typical edit fits whole. */
+export const EDIT_ROWS = 12;
 
 /** The tool line: name in bold yellow, what it acts on in bold white. `dot` recolours the bullet. */
 export function toolHead(tool: Pick<ToolView, "name" | "args">, dot: string = ANSI.toolDot): string {
@@ -72,6 +78,7 @@ export function toolFailed(output: string): boolean {
 export function toolBlock(tool: ToolView, full: boolean, width = 80): string {
   const head = toolHead(tool);
   if (tool.aborted) return `${head} ${ANSI.dim}aborted${ANSI.reset}`;
+  if (tool.diff !== undefined) return editBlock(tool, tool.diff, full, width);
   const all = tool.output.replace(/\n+$/, "").split("\n");
   const shown = full ? all : all.slice(0, COMPACT_ROWS);
   // One column of padding each side, plus the renderer's own margin.
@@ -86,6 +93,22 @@ export function toolBlock(tool: ToolView, full: boolean, width = 80): string {
   if (hidden > 0) rows.push(`  ${ANSI.dim}… ${hidden} more lines (ctrl+t)${ANSI.reset}`);
   rows.push("");
   return band(rows, toolFailed(tool.output) ? ANSI.bgErr : ANSI.bgOk, inner);
+}
+
+/**
+ * An edit's block: its head and a diff drawn like a fenced one (code.ts), so the change reads as a
+ * review. Folded, the first rows are shown and the rest wait for ctrl+t.
+ */
+function editBlock(tool: ToolView, diff: string, full: boolean, width: number): string {
+  const all = diff.split("\n");
+  const shown = full ? all : all.slice(0, EDIT_ROWS);
+  const { added, removed } = diffStat(diff);
+  const stat = `${SYNTAX.added}+${added}${ANSI.reset} ${SYNTAX.removed}−${removed}${ANSI.reset}`;
+  const head = `${toolHead(tool)} ${stat}`;
+  const panel = codeBlock(shown, { lang: "diff", width: Math.max(12, width - 2), split: width >= SPLIT_DIFF_MIN, lineNumbers: true });
+  const hidden = all.length - shown.length;
+  const hint = hidden > 0 ? [`${ANSI.dim}… ${hidden} more lines (ctrl+t)${ANSI.reset}`] : [];
+  return [...wrapAnsi(head, Math.max(1, width - 2)), ...panel, ...hint].join("\n");
 }
 
 /**

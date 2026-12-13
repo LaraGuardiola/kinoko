@@ -367,6 +367,47 @@ describe("tool blocks", () => {
     expect(region.lines[0]?.startsWith("\x1b[38;5;221m●")).toBe(true);
   });
 
+  test("a finished edit draws its patch as a diff panel, with the counts in the head", () => {
+    const diff = ["--- a.ts", "+++ a.ts", "@@ -1,2 +1,2 @@", " keep", "-old value", "+new value"].join("\n");
+    const block = toolBlock({ name: "edit", args: "a.ts", output: "edited a.ts", aborted: false, diff }, false, 40);
+    const rows = block.split("\n");
+    const plain = rows.map(stripAnsi);
+    expect(plain[0]).toContain("edit");
+    expect(plain[0]).toContain("a.ts");
+    expect(plain[0]).toContain("+1");
+    expect(plain[0]).toContain("−1");
+    expect(plain.some((row) => row.includes("Diff"))).toBe(true);
+    expect(plain.some((row) => row.includes("-old value"))).toBe(true);
+    expect(plain.some((row) => row.includes("+new value"))).toBe(true);
+    expect(rows.some((row) => row.includes("\x1b[48;2;70;36;44m"))).toBe(true); // the removed row's tint
+    expect(rows.some((row) => row.includes("\x1b[48;2;34;62;46m"))).toBe(true); // the added row's tint
+  });
+
+  test("a wide edit diff puts old and new side by side; a narrow one keeps one column", () => {
+    const diff = ["--- a.ts", "+++ a.ts", "@@ -1,2 +1,2 @@", " keep", "-old value", "+new value"].join("\n");
+    const wide = toolBlock({ name: "edit", args: "a.ts", output: "edited a.ts", aborted: false, diff }, false, 120).split("\n").map(stripAnsi);
+    const pair = wide.find((row) => row.includes("-old value"));
+    expect(pair).toBeDefined();
+    expect(pair).toContain("+new value");
+    expect(pair).not.toContain("│"); // the panes sit next to each other, no divider
+    expect(pair).toContain("2 -old value"); // the old line's number on the left
+    expect(pair).toContain("2 +new value"); // and the new line's on the right
+    const narrow = toolBlock({ name: "edit", args: "a.ts", output: "edited a.ts", aborted: false, diff }, false, 90).split("\n").map(stripAnsi);
+    const removed = narrow.find((row) => row.includes("-old value"));
+    expect(removed).not.toContain("+new value");
+    expect(removed).toContain("2 -old value"); // one column keeps the line number too
+  });
+
+  test("an edit's long diff folds after its first rows; ctrl+t shows all", () => {
+    const lines = ["--- a.ts", "+++ a.ts", "@@ -1,30 +1,30 @@", ...Array.from({ length: 30 }, (_, i) => `-line ${i}`)];
+    const folded = toolBlock({ name: "edit", args: "a.ts", output: "edited", aborted: false, diff: lines.join("\n") }, false, 40);
+    expect(folded).toContain("more lines (ctrl+t)");
+    expect(folded.split("\n").filter((row) => stripAnsi(row).includes("-line "))).toHaveLength(9);
+    const full = toolBlock({ name: "edit", args: "a.ts", output: "edited", aborted: false, diff: lines.join("\n") }, true, 40);
+    expect(full).not.toContain("more lines (ctrl+t)");
+    expect(full.split("\n").filter((row) => stripAnsi(row).includes("-line "))).toHaveLength(30);
+  });
+
   test("several calls: one row each, in order; only the live one pulses and trails …, the rest wait dim", () => {
     const tools = [
       { name: "read", args: "a.ts", live: true },

@@ -29,8 +29,13 @@ describe("Windows line endings (CRLF)", () => {
     expect(read).not.toContain("\r");
     expect(read).toContain("2: const b = 2;");
     const edited = await editTool.run({ path: "win.ts", edits: [{ old: "const a = 1;\nconst b = 2;", new: "const a = 10;\nconst b = 20;\nconst bb = 21;" }] }, ctx);
-    expect(edited).toStartWith("edited win.ts: 1 edit(s) applied");
-    expect(edited).not.toContain("\r");
+    expect(typeof edited).toBe("object");
+    const result = edited as { text: string; diff?: string };
+    expect(result.text).toStartWith("edited win.ts: 1 edit(s) applied");
+    expect(result.text).not.toContain("\r");
+    expect(result.diff).toContain("--- win.ts\n+++ win.ts");
+    expect(result.diff).toContain("-const a = 1;");
+    expect(result.diff).toContain("+const bb = 21;");
     expect(readFileSync(join(dir, "win.ts"), "utf8")).toBe("const a = 10;\r\nconst b = 20;\r\nconst bb = 21;\r\nconst c = 3;\r\n");
     expect(await writeTool.run({ path: "win.ts", content: "x\ny\n" }, ctx)).toStartWith("wrote 2 lines");
     expect(readFileSync(join(dir, "win.ts"), "utf8")).toBe("x\r\ny\r\n");

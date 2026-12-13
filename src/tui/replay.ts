@@ -18,10 +18,11 @@ export interface ReplayBlock {
   render?: (cols: number) => string;
 }
 
-/** `cols` is the terminal width: text wraps two columns short of it, tool bands span it (as live). */
-export function replayBlocks(messages: Message[], cols = 80): ReplayBlock[] {
-  const results = new Map<string, string>();
-  for (const m of messages) if (m.role === "tool" && m.toolCallId) results.set(m.toolCallId, m.content);
+/** `cols` is the terminal width: text wraps two columns short of it, tool bands span it (as live).
+ *  `full` is read again each draw, so Ctrl+T expands a resumed tool block too. */
+export function replayBlocks(messages: Message[], cols = 80, full: () => boolean = () => false): ReplayBlock[] {
+  const results = new Map<string, { output: string; diff?: string }>();
+  for (const m of messages) if (m.role === "tool" && m.toolCallId) results.set(m.toolCallId, { output: m.content, ...(m.diff === undefined ? {} : { diff: m.diff }) });
   const out: ReplayBlock[] = [];
   for (const m of messages) {
     if (m.role === "user") {
@@ -31,9 +32,10 @@ export function replayBlocks(messages: Message[], cols = 80): ReplayBlock[] {
       const draw = (at: number): string => formatBlock("assistant", m.content, at - 2);
       if (m.content.trim() !== "") out.push({ kind: "assistant", text: draw(cols), render: draw });
       for (const call of m.toolCalls ?? []) {
-        const output = results.get(call.id) ?? "";
-        const view = { name: call.name, args: toolSummary(call.name, call.args), output, aborted: output === ABORTED };
-        out.push({ kind: "tool", text: toolBlock(view, false, cols), render: (at) => toolBlock(view, false, at) });
+        const result = results.get(call.id);
+        const output = result?.output ?? "";
+        const view = { name: call.name, args: toolSummary(call.name, call.args), output, aborted: output === ABORTED, ...(result?.diff === undefined ? {} : { diff: result.diff }) };
+        out.push({ kind: "tool", text: toolBlock(view, full(), cols), render: (at) => toolBlock(view, full(), at) });
       }
     }
   }

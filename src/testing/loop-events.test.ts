@@ -89,6 +89,17 @@ describe("the events Kinoko Lab draws", () => {
     expect(ofType(events, "gate").map((g) => g.decision)).toEqual(["pass"]);
   });
 
+  test("a tool's display diff reaches the event and the history, never the model's text", async () => {
+    const patch = "--- a.ts\n+++ a.ts\n@@ -1 +1 @@\n-old\n+new";
+    const patched: Tool = { name: "patched", description: "edits", schema: { type: "object" }, run: async () => ({ text: "edited a.ts", diff: patch }) };
+    const { agent, events } = agentWith(scripted([call("patched"), answer]), { tools: [patched] });
+    await agent.prompt("go");
+    expect(ofType(events, "tool_output")[0]).toMatchObject({ output: "edited a.ts", diff: patch });
+    const result = agent.messages.find((m) => m.role === "tool");
+    expect(result?.content).toBe("edited a.ts");
+    expect(result?.diff).toBe(patch);
+  });
+
   test("appended tells each message joining the history and why; the harness's own words in full", async () => {
     const { agent, events } = agentWith(scripted([call("echo", { text: "hi" }), answer, answer]));
     agent.note("a skill was installed");

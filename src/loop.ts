@@ -576,11 +576,13 @@ export class Agent {
         throw new Error("Aborted by user");
       }
       const output = typeof answer === "string" ? answer : answer.text;
+      const diff = typeof answer === "string" ? undefined : answer.diff;
       const result = { name: tc.name, output: output, signal: signal };
       this.#ext?.emit("tool_result", result);
-      this.#emit({ type: "tool_output", call: tc, output: result.output });
+      this.#emit({ type: "tool_output", call: tc, output: result.output, ...(diff === undefined ? {} : { diff }) });
       this.#emit({ type: "tool_end", call: tc });
       const message: Message = { id: crypto.randomUUID(), role: "tool", content: result.output, toolCallId: tc.id };
+      if (diff !== undefined) message.diff = diff;
       // Images (a vision tool's) go with the result: each provider carries them its own way.
       if (typeof answer !== "string" && answer.images !== undefined && answer.images.length > 0) message.images = answer.images;
       return message;

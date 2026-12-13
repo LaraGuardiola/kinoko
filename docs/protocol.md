@@ -206,6 +206,7 @@ Message {
   toolCalls?: [{ id: string; name: string; args: object }];   // assistant
   toolCallId?: string;                                        // tool: the call it answers
   images?: [{ mime: string; data: ""; size: number }];        // bytes stay on the computer
+  diff?: string;                                              // tool: display-only unified diff
   stop?: "end" | "tool_use" | "length" | "aborted" | "error";
   usage?: { input: number; output: number; cacheRead?: number; cost?: number };
 }
@@ -224,7 +225,7 @@ Message {
 | `tool_pending` | `name`, `args?`, `index?` | a tool call being written; `index` tells the calls of one reply apart |
 | `tool_start` | `call {id, name, args}` | the call, running |
 | `gate` | `call`, `decision: pass \| block \| ask`, `by?` (the extension), `reason?`, `rewritten?`, `skipped?: auto \| remembered` | the extensions' word on the call, before it runs (`skipped`: an ask nobody is asked) |
-| `tool_output` | `call`, `output` | its result (`ERROR: …` is a failure) |
+| `tool_output` | `call`, `output`, `diff?` | its result (`ERROR: …` is a failure); `diff` is a display-only unified patch (the edit tool) |
 | `tool_end` | `call` | done |
 | `message_end` | `message` | the finished message: replace what the deltas built |
 | `appended` | `role`, `kind: prompt \| steer \| follow_up \| reply \| result \| note \| nudge`, `chars`, `text?` | a message joined the history; `text` only for what the harness wrote itself (a note, a nudge) |

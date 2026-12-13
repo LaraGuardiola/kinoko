@@ -33,6 +33,9 @@ export interface Message {
   toolCalls?: ToolCall[];
   toolCallId?: string; // toolCallId only on role "tool"
   images?: Image[]; // role "user" (the text refers to them as [Image #N]) or "tool" (a vision tool's result)
+  // Display-only, never sent to the provider: the edit tool's change as a unified diff, kept with
+  // the result so a resumed session can draw it again exactly as it was.
+  diff?: string;
   stop?: StopReason;
   usage?: Usage;
   // Provider-opaque content replayed unchanged to the provider that produced it (Anthropic's signed
@@ -88,6 +91,8 @@ export interface ToolContext {
 export interface ToolResult {
   text: string;
   images?: Image[];
+  /** Display-only patch (the edit tool): shown as a diff, never sent to the model. */
+  diff?: string;
 }
 
 export interface Tool extends ToolSpec {

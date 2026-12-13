@@ -3,7 +3,8 @@
 // with a hanging indent, so the background never breaks. No line numbers: a terminal cannot make
 // them unselectable, and a mouse copy should come out as the code (plus the two-column margin).
 
-import { diffLines, isDiff } from "./diff.ts";
+import { ADDED_BG, diffLines, isDiff, REMOVED_BG } from "./diff.ts";
+import type { DiffLine } from "./diff.ts";
 import { highlightLine } from "./highlight.ts";
 import type { HighlightState } from "./highlight.ts";
 import { cells, stripAnsi, visibleLength, wrapAnsi } from "./style.ts";
@@ -50,7 +51,14 @@ export interface CodeOptions {
   /** Columns the panel spans (the transcript width). */
   width: number;
   color?: boolean;
+  /** Draw a diff as two panes (old | new) when the panel is wide enough. */
+  split?: boolean;
+  /** Put each side's line number in a gutter (the edit view does; markdown diffs do not). */
+  lineNumbers?: boolean;
 }
+
+/** Columns at which a diff reads better side by side than as one column. */
+export const SPLIT_DIFF_MIN = 100;
 
 /** The panel's rows for a code block's lines (fences excluded). A diff gets its review colours
  *  (diff.ts), a directory tree its guides (tree.ts). */
@@ -67,8 +75,24 @@ export function codeBlock(lines: string[], opts: CodeOptions): string[] {
   if (tree) {
     for (const line of treeRows(lines, codeWidth)) rows.push(row(` ${line}`, inner));
   } else if (diff) {
-    for (const line of diffLines(lines)) {
-      for (const piece of wrapCode(line.text, codeWidth, 2)) rows.push(row(` ${piece}`, inner, line.bg));
+    const rendered = diffLines(lines);
+    const nums = opts.lineNumbers === true ? diffNumbers(lines) : undefined;
+    const numWidth = nums === undefined ? 0 : numberWidth(nums);
+    if (opts.split === true) {
+      rows.push(...splitDiffRows(rendered, nums, numWidth, inner));
+    } else {
+      const gutter = numWidth === 0 ? 0 : numWidth + 1;
+      for (const [i, line] of rendered.entries()) {
+        if (nums !== undefined && metaLine(stripAnsi(line.text))) {
+          for (const piece of wrapCode(line.text, codeWidth, 2)) rows.push(row(` ${piece}`, inner, line.bg));
+          continue;
+        }
+        const info = nums?.[i];
+        const number = info?.now ?? info?.old;
+        for (const [n, piece] of wrapCode(line.text, Math.max(4, codeWidth - gutter), 2).entries()) {
+          rows.push(row(` ${n === 0 ? numberCell(number, numWidth) : " ".repeat(gutter)}${piece}`, inner, line.bg));
+        }
+      }
     }
   } else {
     let state: HighlightState = {};
@@ -85,6 +109,122 @@ export function codeBlock(lines: string[], opts: CodeOptions): string[] {
   rows.push(row("", inner));
   keep(lines.join("\n"), rows);
   return rows;
+}
+
+/** A git or diff header line: it spans both panes rather than belonging to one side. */
+function metaLine(text: string): boolean {
+  return /^(--- |\+\+\+ |@@|diff --git|index |new file|deleted file|similarity|rename |old mode|new mode|\\ )/.test(text);
+}
+
+/** Where each line of a hunk sits in the old and the new file. */
+interface Numbers {
+  old?: number;
+  now?: number;
+}
+
+/** The old/new line counts a unified diff's `@@` headers announce. */
+function diffNumbers(lines: string[]): Numbers[] {
+  let old = 0;
+  let now = 0;
+  let inHunk = false;
+  return lines.map((line) => {
+    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (hunk) {
+      old = Number(hunk[1]);
+      now = Number(hunk[2]);
+      inHunk = true;
+      return {};
+    }
+    if (!inHunk || metaLine(line)) return {};
+    if (line.startsWith("-")) return { old: old++ };
+    if (line.startsWith("+")) return { now: now++ };
+    if (line.startsWith(" ")) return { old: old++, now: now++ };
+    return {};
+  });
+}
+
+/** How many columns the widest line number needs. */
+function numberWidth(numbers: Numbers[]): number {
+  let max = 0;
+  for (const n of numbers) max = Math.max(max, n.old ?? 0, n.now ?? 0);
+  return Math.max(1, String(max).length);
+}
+
+/** A line number in its gutter, or blanks on a continuation or an absent side. */
+function numberCell(value: number | undefined, width: number): string {
+  if (width === 0) return "";
+  return `${value === undefined ? "" : String(value)}`.padStart(width) + " ";
+}
+
+/** One pane of a split row, `width` wide, its text on `bg` and its padding too. */
+function pane(text: string, width: number, bg: string): string {
+  // A reset inside the text must not end the pane's background.
+  const body = text.replaceAll(RESET, `${RESET}${bg}`);
+  return `${bg}${body}${" ".repeat(Math.max(0, width - visibleLength(text)))}`;
+}
+
+/** One terminal row of the two panes, one beside the other. */
+function splitRow(left: string, leftBg: string, right: string, rightBg: string, leftW: number, rightW: number): string {
+  const l = pane(` ${left}`, leftW, leftBg);
+  const r = pane(` ${right}`, rightW, rightBg);
+  return `${PANEL} ${l}${r}${PANEL} ${RESET}`;
+}
+
+/** One side's wrapped pieces, each after its gutter (the number only on the first). */
+function panePieces(text: string, value: number | undefined, width: number, numWidth: number): string[] {
+  const gutter = numWidth === 0 ? 0 : numWidth + 1;
+  const pieces = text === "" ? [""] : wrapCode(text, Math.max(4, width - 2 - gutter), 2);
+  return pieces.map((piece, n) => `${numberCell(n === 0 ? value : undefined, numWidth)}${piece}`);
+}
+
+/** Pairs the k-th removed line with the k-th added one, every context line on both sides, and the
+ *  headers across the full pane. */
+function splitDiffRows(lines: DiffLine[], numbers: Numbers[] | undefined, numWidth: number, inner: number): string[] {
+  const leftW = Math.floor(inner / 2);
+  const rightW = inner - leftW;
+  const out: string[] = [];
+  const full = (text: string, bg?: string): void => {
+    for (const piece of wrapCode(text, Math.max(4, inner - 2), 2)) out.push(row(` ${piece}`, inner, bg));
+  };
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i];
+    if (line === undefined) break;
+    if (line.bg === undefined) {
+      if (metaLine(stripAnsi(line.text))) {
+        full(line.text);
+      } else {
+        const info = numbers?.[i];
+        const left = panePieces(line.text, info?.old, leftW, numWidth);
+        const right = panePieces(line.text, info?.now, rightW, numWidth);
+        for (let n = 0; n < Math.max(left.length, right.length); n++) {
+          out.push(splitRow(left[n] ?? "", PANEL, right[n] ?? "", PANEL, leftW, rightW));
+        }
+      }
+      i++;
+      continue;
+    }
+    let end = i;
+    while (end < lines.length && lines[end]?.bg !== undefined) end++;
+    const removed: Array<{ text: string; value?: number }> = [];
+    const added: Array<{ text: string; value?: number }> = [];
+    for (let j = i; j < end; j++) {
+      const changed = lines[j];
+      if (changed === undefined) continue;
+      if (changed.bg === REMOVED_BG) removed.push({ text: changed.text, value: numbers?.[j]?.old });
+      else added.push({ text: changed.text, value: numbers?.[j]?.now });
+    }
+    for (let k = 0; k < Math.max(removed.length, added.length); k++) {
+      const old = removed[k];
+      const now = added[k];
+      const left = panePieces(old?.text ?? "", old?.value, leftW, numWidth);
+      const right = panePieces(now?.text ?? "", now?.value, rightW, numWidth);
+      for (let n = 0; n < Math.max(left.length, right.length); n++) {
+        out.push(splitRow(left[n] ?? "", old === undefined ? PANEL : REMOVED_BG, right[n] ?? "", now === undefined ? PANEL : ADDED_BG, leftW, rightW));
+      }
+    }
+    i = end;
+  }
+  return out;
 }
 
 /** Rows an extension drew for the fence (a diagram), in the same panel, uncoloured by us. */
