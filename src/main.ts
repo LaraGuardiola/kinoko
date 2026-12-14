@@ -37,6 +37,7 @@ import { Jobs, endNote } from "./jobs.ts";
 import { userHome } from "./home.ts";
 import { shell, userShellArgv } from "./shell.ts";
 import { VERSION } from "./version.ts";
+import { queueOmarchyUsage } from "./omarchy.ts";
 
 /** Text to stdout, everything else (thinking, tool activity, timing) to stderr. */
 function print(agent: Agent): void {
@@ -240,6 +241,8 @@ if (jobs) {
   process.on("SIGTERM", () => process.exit(143));
   process.on("SIGHUP", () => process.exit(129));
 }
+const omarchyHome = userHome();
+void queueOmarchyUsage(omarchyHome);
 const agent = new Agent({
   provider: connect(start),
   model: start.model,
@@ -254,6 +257,7 @@ const agent = new Agent({
   // Print mode has nobody to ask: an approval there is a deny at once.
   approvalTimeoutMs: mode === "print" ? 0 : config.approvalTimeoutMs,
   ...(jobs ? { background: (command: string, at: string) => jobs.start(command, at) } : {}),
+  onUsage: () => void queueOmarchyUsage(omarchyHome),
 });
 
 // A resumed session already read or wrote files: those still on disk exactly as it last saw them

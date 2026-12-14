@@ -21,7 +21,7 @@ export interface SessionMeta {
 
 type Record =
   | { type: "session"; meta: SessionMeta }
-  | { type: "message"; message: Message }
+  | { type: "message"; message: Message; at?: number }
   | { type: "head"; id: string }
   | { type: "compaction"; summary: string; keepFrom: string }
   | ({ type: "model" } & SessionModel);
@@ -150,7 +150,7 @@ export class Session {
   /** Appends a finalized message, giving it a parentId when it has none. */
   async append(message: Message): Promise<Message> {
     const stored = message.parentId ? message : { ...message, parentId: this.#log.at(-1)?.id };
-    await this.#write({ type: "message", message: stored });
+    await this.#write({ type: "message", message: stored, at: Date.now() });
     return stored;
   }
 

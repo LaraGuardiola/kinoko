@@ -237,6 +237,19 @@ describe("Agent loop with abort, steer and follow-up", () => {
     expect(agent.messages.at(-1)!.replay).toEqual([{ type: "text", text: "ok" }]);
   });
 
+  test("a reply with usage reports its model and tokens to onUsage", async () => {
+    const provider = {
+      stream: async function* (): AsyncIterable<StreamEvent> {
+        yield { type: "text", delta: "ok" };
+        yield { type: "done", stop: "end", usage: { input: 12, output: 3, cacheRead: 4 } };
+      },
+    } as unknown as RealProvider;
+    const seen: Array<{ model: string; usage: { input: number; output: number; cacheRead?: number } }> = [];
+    const agent = new Agent({ provider, model: "m", system: "", tools: [], maxTurns: 10, maxCost: 100, onUsage: (model, usage) => seen.push({ model, usage }) });
+    await agent.prompt("test");
+    expect(seen).toEqual([{ model: "m", usage: { input: 12, output: 3, cacheRead: 4 } }]);
+  });
+
   test("reported cost counts against maxCost", async () => {
     const tool = { name: "t", description: "", schema: {}, run: async () => "done" };
     const provider = {
