@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.0
+
+Kinoko in Omarchy's Agents panel, and what running locally saves.
+
+### Omarchy
+- Kinoko publishes its own usage record to `~/.local/state/omarchy/agents/usage/kinoko.json`, so
+  Omarchy's Agents panel discovers a Kinoko tab on its own: tokens today and by day, by model,
+  sessions, active days.
+- Replies now carry a timestamp in the append-only session log, so tokens land on the day they were
+  spent; existing sessions are imported at start.
+- The record prices tokens at Qwen4 35B-A3B's online API rates ($0.06 input, $0.36 output, $0.003
+  cache hit per million) and carries a `savings` block for the panel to show the amount a local
+  model saves.
+
+### Behind the scenes
+- `Agent` reports each reply's usage through an optional `onUsage` hook.
+
 ## 0.4.5
 
 A click opens a block, the engine's own speed, and a model that can read a picture.

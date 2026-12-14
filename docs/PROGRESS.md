@@ -1395,3 +1395,11 @@ Deferred, for whenever an Anthropic model is actually needed:
 - NOT done: no `omarchy-default-agent` entry or system collector (system files are root-owned; a
   collector would need an Omarchy package change); compaction summary requests are still not
   recorded as usage; historical non-Qwen4 tokens are priced at Qwen4 35B rates as an estimate.
+
+## Release 0.5.0
+- Cut `feat/omarchy-agents`: Kinoko now publishes the Omarchy Agents usage record with tokens by
+  day/model and online API savings. Version 0.5.0 in package.json and CHANGELOG; `bun run check`
+  green (616 tests); rebuilt and reinstalled `~/.local/bin/kinoko`.
+- Omarchy local panel: mushroom icon is now transparent and larger; verified with a screenshot.
+- NOT done: icon and SAVED section live in the cloned user plugin, not in Omarchy's stock plugin, so
+  another machine gets the Kinoko record but not the custom mark/section without that clone.
