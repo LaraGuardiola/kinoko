@@ -59,6 +59,7 @@ export class Agent {
   #autoApprove = false;
   #background: ((command: string, cwd: string) => { id: number; pid: number; log: string }) | undefined;
   #lastRequest: ProviderRequest | undefined; // what the model was last sent, for Kinoko Lab
+  #onUsage: ((model: string, usage: Usage, at: number) => void) | undefined;
 
   constructor(opts: {
     provider: Provider;
@@ -75,6 +76,7 @@ export class Agent {
     retryMs?: number; // the first wait; each next one doubles (default 2s: 2s, 4s, 8s)
     approvalTimeoutMs?: number; // an unanswered approval is a deny after this (default 10 min; 0: deny at once)
     background?: (command: string, cwd: string) => { id: number; pid: number; log: string }; // bash background: true
+    onUsage?: (model: string, usage: Usage, at: number) => void; // a reply with token usage
   }) {
     this.#provider = opts.provider;
     this.#model = opts.model;
@@ -90,6 +92,7 @@ export class Agent {
     this.#retryMs = opts.retryMs ?? 2000;
     this.#approvals = new Approvals(opts.approvalTimeoutMs ?? 600_000);
     this.#background = opts.background;
+    this.#onUsage = opts.onUsage;
     if (this.#session) this.#messages = [...this.#session.view()];
   }
 
@@ -397,6 +400,7 @@ export class Agent {
       const replay = streamEvents.findLast((e) => e.type === "replay");
       if (replay?.type === "replay") assistantMsg.replay = replay.data;
       await this.#push(assistantMsg, "reply");
+      if (usage) this.#onUsage?.(this.#model, usage, Date.now());
       this.#ext?.emit("turn_end", assistantMsg);
       this.#emit({ type: "message_end", message: assistantMsg });
 

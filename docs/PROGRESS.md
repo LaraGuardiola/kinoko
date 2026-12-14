@@ -1371,3 +1371,27 @@ Deferred, for whenever an Anthropic model is actually needed:
   write code panel. package.json and CHANGELOG at 0.4.5; `bun run check` green (611 tests); rebuilt and
   reinstalled `~/.local/bin/kinoko`.
 - NOT done: no protocol version change (none needed); the release workflow builds the five binaries.
+
+## feat/omarchy-agents: Kinoko in Omarchy's Agents panel, with online API savings
+- `src/omarchy.ts` keeps `~/.local/state/omarchy/agents/usage/kinoko.json` in Omarchy's record
+  format by scanning the append-only session logs (with a per-file cache in
+  `~/.cache/kinoko/omarchy-usage-cache.json`): tokens today/by day/by model, sessions, active
+  days, pipeline of fresh input/output/cache read/cache write, and `savings` priced at Qwen4
+  35B-A3B's Alibaba Cloud Model Studio rates ($0.06 input / $0.36 output / $0.003 cache hit per
+  1M tokens, Singapore, Dec 2026). It writes only when Omarchy's state folder exists; writes are
+  serialized per home and atomic.
+- `Agent` gained an optional `onUsage(model, usage, at)` hook; `main.ts` calls it on every reply
+  with usage and once at startup to import existing sessions. `Session.append` stores a top-level
+  `at` timestamp so new replies land on their own day (older sessions without it fall back to
+  their creation date).
+- Local Omarchy setup (outside this repo): cloned `omarchy.agents` to
+  `~/.config/omarchy/plugins/enterprise.agents`, added the APK's mushroom as a transparent,
+  tightly cropped `assets/kinoko.svg` (no dark background, larger mark), added a SAVED ONLINE API
+  section to the clone's panel, and disabled Claude/Codex/Fireworks in the widget settings so
+  Kinoko is the only tab. Verified live with screenshots.
+- Tests: omarchy.test (record fields, per-model buckets, savings, old-session dates, no write
+  without Omarchy, cache picks up appended reply) and loop.test (onUsage reports model and usage).
+  `bun run check` green (616 tests); binary rebuilt and reinstalled.
+- NOT done: no `omarchy-default-agent` entry or system collector (system files are root-owned; a
+  collector would need an Omarchy package change); compaction summary requests are still not
+  recorded as usage; historical non-Qwen4 tokens are priced at Qwen4 35B rates as an estimate.
