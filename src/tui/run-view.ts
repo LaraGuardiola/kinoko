@@ -11,6 +11,8 @@ import type { Message } from "../types.ts";
 import { answeredNote } from "./approval.ts";
 import type { ApprovalView } from "./approval.ts";
 import type { Marker } from "./marker.ts";
+import { RuleGlowState } from "./rule-glow.ts";
+import type { RuleGlow } from "./rule-glow.ts";
 import type { Scrollback } from "./scrollback.ts";
 import type { SidePanel } from "./side.ts";
 import { TODO_TOOL } from "./todos.ts";
@@ -58,6 +60,8 @@ export class RunView {
   #expanded = new Map<string, boolean>(); // a block's fold after a click: true = whole
   #compacting: CompactProgress | undefined; // a summary on its way: the note animates
   #retrying = false; // the marker says a retry is coming: the next reply's first token clears it
+  #awaitingFirst = false; // true from prompt submit until the run's first output token
+  #ruleGlow = new RuleGlowState(); // psychedelic bars while reading the initial prompt
   #tokens: Tokens = { context: 0, input: 0, cacheRead: 0, output: 0 };
   #cost = 0;
 
@@ -91,6 +95,7 @@ export class RunView {
 
   /** The user sent a prompt: the run is on from now, before the agent says so. */
   started(): void {
+    if (!this.#running) this.#awaitingFirst = true;
     this.#running = true;
   }
 
@@ -116,6 +121,8 @@ export class RunView {
     this.#cost = 0;
     this.#queued = [];
     this.#expanded.clear();
+    this.#awaitingFirst = false;
+    this.#ruleGlow.reset();
   }
 
   /** A resumed conversation: how full its context was, and its totals so far. */
@@ -142,6 +149,11 @@ export class RunView {
     return this.#tool || this.#calls.length > 0 ? pulseLevel(Date.now()) : undefined;
   }
 
+  /** Current psychedelic rule frame while the model reads the prompt (or fades back to red). */
+  ruleGlow(): RuleGlow | undefined {
+    return this.#ruleGlow.frame();
+  }
+
   /** What the user (or kinoko, or the phone) said to the model, into the transcript in its place. */
   echoUser(text: string): void {
     const scrollback = this.#opts.scrollback;
@@ -161,14 +173,19 @@ export class RunView {
         // A run this terminal did not start: a prompt from the phone, through kinoko serve.
         if (!this.#running) {
           this.#running = true;
+          this.#awaitingFirst = true;
           marker.clear();
           this.echoUser(e.prompt);
         }
         return;
       case "message_delta":
+        this.#awaitingFirst = false;
+        this.#ruleGlow.stop();
         scrollback.append("assistant", e.delta);
         return;
       case "thinking_delta":
+        this.#awaitingFirst = false;
+        this.#ruleGlow.stop();
         this.#thinkingSeen = true;
         scrollback.append("thinking", e.delta);
         return;
@@ -176,8 +193,15 @@ export class RunView {
         // A request starts afresh: calls left from the last reply (an unknown tool's) are gone.
         this.#calls = [];
         this.#written = false;
+        // Only while reading the initial prompt of a run; later tool rounds stay calm red.
+        if (this.#awaitingFirst) {
+          this.#ruleGlow.start();
+          render();
+        }
         return;
       case "tool_pending": {
+        this.#awaitingFirst = false;
+        this.#ruleGlow.stop();
         // The text before the call is final; the call itself shows at once, its bullet pulsing.
         scrollback.closeBlock();
         // Its name first, then what it acts on as soon as that arg is complete (a write's path).
@@ -238,6 +262,8 @@ export class RunView {
         scrollback.closeBlock();
         this.#calls = [];
         this.#thinkingSeen = false;
+        this.#awaitingFirst = false;
+        this.#ruleGlow.stop();
         marker.warn(`${e.error} · retry ${e.attempt}/${e.of} in ${Math.round(e.inMs / 1000)}s`);
         this.#retrying = true;
         render();
@@ -245,6 +271,9 @@ export class RunView {
       case "first_token":
         if (this.#retrying) marker.clear();
         this.#retrying = false;
+        this.#awaitingFirst = false;
+        this.#ruleGlow.stop();
+        render();
         return;
       case "approval_request":
         this.#approval = { id: e.id, call: e.call, reason: e.reason };
@@ -324,6 +353,8 @@ export class RunView {
     this.#opts.refreshPlace();
     this.#refreshSide();
     this.#running = false;
+    this.#awaitingFirst = false;
+    this.#ruleGlow.stop();
     this.#calls = [];
     this.#queued = [];
     scrollback.closeBlock();

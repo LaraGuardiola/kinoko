@@ -622,6 +622,7 @@ export class App {
       thinking: this.#thinking.label,
       jobs: jobsLabel(this.#jobs?.running ?? 0),
       extension: this.#extStatus,
+      ruleGlow: this.#run.ruleGlow(),
       menu: this.#slash.rows(),
       tailCols,
       viewportRows: this.#viewportRows,

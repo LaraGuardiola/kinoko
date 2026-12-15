@@ -1436,3 +1436,19 @@ Deferred, for whenever an Anthropic model is actually needed:
 - `bun run check` green (627 tests, 0 warnings); binary rebuilt and installed at `~/.local/bin/kinoko`.
 - NOT done: normal wheel scrolling without `Shift` (would require either disabling mouse clicks outside
   the menu or switching to an alternate screen with a virtual scrollback buffer).
+
+## feat/psychedelic-rules: flowing psychedelic input bars while the model reads the initial prompt
+- Added `src/tui/rule-glow.ts` (128 lines): `RuleGlowState` runs strictly during the run's initial
+  prompt read (first `request_start` after submit until `first_token` / first delta / `retry` /
+  `run_end`) with a smooth 320 ms bloom-in and a 600 ms tide-dissolve fade back to amanita red
+  `rgb(232, 36, 36)`. Subsequent tool rounds within the same run stay calm red (no disco flicker).
+  Two interfering truecolor HSL waves drift in counter-motion across the top rule (including `──`
+  connectors between labels) and the bottom rule, settling back to plain `ANSI.amanita` with zero
+  repaint overhead once work starts or idle.
+- Wired into `src/tui/run-view.ts`, `src/tui/view.ts`, and `src/tui/app.ts`; also fixed `labelledRule`
+  connector spacing for three simultaneous labels.
+- Tests: `src/testing/tui/rule-glow.test.ts` (3 tests) + app integration test in
+  `src/testing/tui/app.test.ts` (initial prompt blooms, fades to red on first token, later tool
+  round stays plain red). `bun run check` green (631 tests, 0 warnings); binary rebuilt and
+  installed at `~/.local/bin/kinoko`.
+- Assumptions: branched off `feat/tui-batch` so the testable binary keeps the validated TUI fixes.

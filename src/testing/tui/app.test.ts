@@ -16,7 +16,7 @@ import { Agent } from "../../loop.ts";
 import { Extensions } from "../../ext.ts";
 import { Jobs } from "../../jobs.ts";
 import { Session } from "../../session.ts";
-import type { Image, ProviderRequest, StreamEvent, Tool } from "../../types.ts";
+import type { Image, Provider, ProviderRequest, StreamEvent, Tool } from "../../types.ts";
 
 const ROOT = `${process.cwd()}/.tmp-tui-test-${process.pid}`;
 
@@ -2179,6 +2179,53 @@ describe("/profile", () => {
 
 /** The widths of the rows on a tool's green band, in what was written. */
 const band = (chunk: string): number[] => chunk.split("\r\n").filter((row) => row.includes(STYLE.bgOk)).map((row) => visibleLength(row.replace(ANSI, "")));
+
+describe("psychedelic reading rules in the app", () => {
+  test("bars bloom only while reading the initial prompt, fade back to red on first token, and stay red on later tool rounds", async () => {
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const firstGate = new Promise<void>((r) => (releaseFirst = r));
+    const secondGate = new Promise<void>((r) => (releaseSecond = r));
+    let turn = 0;
+    const echoTool: Tool = { name: "echo", description: "", schema: {}, run: async () => "ok" };
+    const provider: Provider = {
+      async *stream() {
+        turn++;
+        if (turn === 1) {
+          await firstGate;
+          yield { type: "thinking", delta: "planning..." };
+          yield { type: "tool_call", call: { id: "t1", name: "echo", args: {} } };
+          yield { type: "done", stop: "tool_use" };
+        } else {
+          await secondGate;
+          yield { type: "text", delta: "all done" };
+          yield { type: "done", stop: "end" };
+        }
+      },
+    };
+    const agent = new Agent({ provider, model: "local", system: "", tools: [echoTool], maxTurns: 5, maxCost: 10 });
+    const out: string[] = [];
+    const app = new App({ agent, write: (t) => out.push(t), model: "local", contextWindow: 1000, viewportRows: 20, viewportCols: 50 });
+    app.render();
+    for (const ch of "hi\r") app.feed(ch);
+    // Turn 1 before first token: bars bloom into multiple truecolor shades.
+    await new Promise((r) => setTimeout(r, 140));
+    out.length = 0;
+    app.render();
+    const rgbSgr = new RegExp(`${String.fromCharCode(27)}\\[38;2;\\d+;\\d+;\\d+m`, "g");
+    expect(new Set(out.join("").match(rgbSgr) ?? []).size).toBeGreaterThan(8);
+    // Once turn 1 yields its first token and moves to turn 2 (waiting on secondGate), the bars fade
+    // back to amanita red and do NOT re-trigger for turn 2.
+    releaseFirst();
+    await new Promise((r) => setTimeout(r, 680));
+    out.length = 0;
+    app.render();
+    expect(out.join("")).toContain(`${STYLE.amanita}${"─".repeat(48)}${STYLE.reset}`);
+    expect(new Set(out.join("").match(rgbSgr) ?? []).size).toBeLessThanOrEqual(2);
+    releaseSecond();
+    await settle(agent);
+  });
+});
 
 describe("a resize redraws the transcript at the new width", () => {
   test("a tool's band and a reply printed wide are drawn again narrower, and wide again when it widens", async () => {
