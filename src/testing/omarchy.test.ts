@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { publishOmarchyUsage } from "../omarchy.ts";
+import { KINOKO_ICON_SVG } from "../omarchy-icon.ts";
 
 const ROOTS: string[] = [];
 afterAll(() => {
@@ -145,5 +146,17 @@ describe("Omarchy agents record", () => {
     expect(record.totalPrompts).toBe(2);
     expect(record.todayPrompts).toBe(2);
     expect(record.todayTotalTokens).toBe(3400);
+  });
+
+  test("places kinoko.svg into an existing cloned omarchy.agents plugin on publish", async () => {
+    const home = freshHome();
+    const pluginDir = join(home, ".config", "omarchy", "plugins", "enterprise.agents");
+    mkdirSync(join(pluginDir, "assets"), { recursive: true });
+    writeFileSync(
+      join(pluginDir, "manifest.json"),
+      JSON.stringify({ id: "enterprise.agents", omarchy: { clonedFrom: "omarchy.agents" } }),
+    );
+    await publishOmarchyUsage(home, at(12));
+    expect(readFileSync(join(pluginDir, "assets", "kinoko.svg"), "utf8")).toBe(KINOKO_ICON_SVG);
   });
 });

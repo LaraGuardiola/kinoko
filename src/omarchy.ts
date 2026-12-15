@@ -6,6 +6,7 @@
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { userHome } from "./home.ts";
+import { installOmarchyIcon } from "./omarchy-icon.ts";
 
 export interface TokenBucket {
   inputTokens: number; outputTokens: number; cacheReadInputTokens: number; cacheCreationInputTokens: number;
@@ -244,6 +245,7 @@ export async function publishOmarchyUsage(home = userHome(), now = Date.now()): 
   if (!(await stat(omarchy).then((s) => s.isDirectory()).catch(() => false))) return;
   const record = buildKinokoUsageRecord(await scanSessions(home), now);
   await writeAtomic(join(usageDir(home), "kinoko.json"), `${JSON.stringify(record)}\n`);
+  await installOmarchyIcon({ home, allowClone: false }).catch(() => undefined);
 }
 
 /** Serializes writes per home so overlapping replies never race the cache or the record. */
