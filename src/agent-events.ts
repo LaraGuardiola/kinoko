@@ -4,7 +4,7 @@
 // the harness does between the lines a chat shows, and a client that does not draw them ignores them.
 
 import type { ApprovalBy } from "./approvals.ts";
-import type { Message, ToolCall } from "./types.ts";
+import type { Image, Message, ToolCall } from "./types.ts";
 
 /** What a request carries (inspect.ts measures it). */
 export interface RequestSize {
@@ -36,7 +36,7 @@ export type AgentEvent =
   // `skipped` when nobody is: a profile that allows all, or a call allowed for the session).
   // `by` names the extension that decided; `rewritten` when one changed the call's arguments.
   | { type: "gate"; call: ToolCall; decision: "pass" | "block" | "ask"; by?: string; reason?: string; rewritten?: boolean; skipped?: "auto" | "remembered" }
-  | { type: "tool_output"; call: ToolCall; output: string; diff?: string; code?: string }
+  | { type: "tool_output"; call: ToolCall; output: string; diff?: string; code?: string; images?: Image[] }
   | { type: "tool_end"; call: ToolCall }
   // A message joined the history (the next request carries it). `text` only for what the harness
   // wrote itself (a note, a nudge): the rest a client already has.

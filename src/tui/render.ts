@@ -191,6 +191,24 @@ export class Renderer {
     this.#write(`${out}${this.#paint()}${SYNC_END}`);
   }
 
+  /**
+   * Prints a finished picture above the live region. `escape` draws it (a Sixel sequence) and
+   * `rows` rows of screen it takes, plus one blank row before it when `gap`. The cursor is saved
+   * and restored around the escape and then moved down explicitly, so the terminal's own picture
+   * cursor movement never changes our row count.
+   */
+  printImage(escape: string, rows: number, gap: boolean): void {
+    const taken = rows + (gap ? 1 : 0);
+    const entry: Printed = { lines: [], source: undefined, row: this.#rowsOut, rows: taken, image: { escape, rows, gap } };
+    this.#remember(entry);
+    this.#keepPrinted(Array.from({ length: taken }, () => ""));
+    const out = `${SYNC_START}${this.#eraseSide()}${this.#moveToTop()}${CLEAR_BELOW}${gap ? "\r\n" : ""} \x1b7${escape}\x1b8${"\r\n".repeat(rows)}`;
+    if (this.#top !== undefined) this.#top += taken;
+    this.#drawn = [];
+    this.#cursorRow = 0;
+    this.#write(`${out}${this.#paint()}${SYNC_END}`);
+  }
+
   /** Wipes the screen and the terminal's scrollback (/clear): the region starts again on the top row. */
   clear(): void {
     this.#blocks.clear();
@@ -297,7 +315,7 @@ export class Renderer {
   #remember(entry: Printed, key?: string): void {
     if (key !== undefined) this.#blocks.set(key, entry);
     this.#history.push(entry);
-    let lines = this.#history.reduce((n, e) => n + e.lines.length, 0);
+    let lines = this.#history.reduce((n, e) => n + e.lines.length + (e.image ? e.image.rows + (e.image.gap ? 1 : 0) : 0), 0);
     while (lines > HISTORY && this.#history.length > 1) {
       const gone = this.#history.shift()!;
       this.#whole = false;
@@ -340,25 +358,66 @@ export class Renderer {
     const room = Math.max(0, this.#rows() - this.#state.lines.length);
     const width = this.#textWidth();
     // Each piece drawn again at this width when it can be (a reply rewraps, a band refills), else
-    // its lines as printed, rewrapped.
-    const wrapped = this.#history.map((entry) => {
+    // its lines as printed, rewrapped; pictures keep their escape and row count.
+    const pieces: RenderedPiece[] = this.#history.map((entry) => {
+      if (entry.image !== undefined) {
+        const count = entry.image.rows + (entry.image.gap ? 1 : 0);
+        entry.rows = count;
+        return { kind: "image", ...entry.image, count };
+      }
       if (entry.source) entry.lines = entry.source(width).split("\n");
-      return entry.lines.flatMap((line) => wrapAnsi(line, width));
+      const lines = entry.lines.flatMap((line) => wrapAnsi(line, width));
+      entry.rows = lines.length;
+      return { kind: "text", lines, count: lines.length };
     });
-    const all = wrapped.flat();
+    const totalRows = pieces.reduce((n, p) => n + p.count, 0);
     const whole = this.#whole;
-    const rows = whole ? all : all.slice(-room);
+    let visible = pieces;
+    if (!whole) {
+      const kept: RenderedPiece[] = [];
+      let used = 0;
+      for (let i = pieces.length - 1; i >= 0; i--) {
+        const piece = pieces[i]!;
+        const left = room - used;
+        if (piece.count <= left) {
+          kept.unshift(piece);
+          used += piece.count;
+        } else if (piece.kind === "text" && left > 0) {
+          const lines = piece.lines.slice(-left);
+          kept.unshift({ kind: "text", lines, count: lines.length });
+          used += lines.length;
+          break;
+        } else {
+          break;
+        }
+      }
+      visible = kept;
+    }
+    const visibleRows = visible.reduce((n, p) => n + p.count, 0);
     // Where each piece's rows are now (above the screen when cut off), for a rewrite in place.
-    let before = this.#rowsOut - (all.length - rows.length);
-    for (const [i, entry] of this.#history.entries()) {
+    let before = this.#rowsOut - (totalRows - visibleRows);
+    for (const entry of this.#history) {
       entry.row = before;
-      entry.rows = wrapped[i]?.length ?? 0;
       before += entry.rows;
     }
-    const body = rows.map((line) => ` ${line}\r\n`).join("");
+    let body = "";
     this.#printed = [];
-    this.#keepPrinted(rows);
-    this.#top = rows.length + 1; // past the bottom when whole: #paint brings it back on screen
+    for (const piece of visible) {
+      if (piece.kind === "text") {
+        body += piece.lines.map((line) => ` ${line}\r\n`).join("");
+        this.#printed.push(...piece.lines.map((line) => ` ${line}`));
+      } else {
+        if (piece.gap) {
+          body += "\r\n";
+          this.#printed.push("");
+        }
+        body += ` \x1b7${piece.escape}\x1b8${"\r\n".repeat(piece.rows)}`;
+        this.#printed.push(...Array.from({ length: piece.rows }, () => ""));
+      }
+    }
+    if (this.#printed.length > 500) this.#printed.splice(0, this.#printed.length - 500);
+    this.#rowsOut += visibleRows;
+    this.#top = visibleRows + 1; // past the bottom when whole: #paint brings it back on screen
     this.#drawn = [];
     this.#cursorRow = 0;
     this.#write(`${SYNC_START}${RESET}${ESC}H${ESC}2J${whole ? `${ESC}3J` : ""}${body}${this.#paint()}${SYNC_END}`);
@@ -469,4 +528,10 @@ interface Printed {
   /** Its first row's absolute index, and how many rows it took. */
   row: number;
   rows: number;
+  /** A picture printed by printImage: the escape, its rows, and a blank row above. */
+  image?: { escape: string; rows: number; gap: boolean };
 }
+
+type RenderedPiece =
+  | { kind: "text"; lines: string[]; count: number }
+  | { kind: "image"; escape: string; rows: number; gap: boolean; count: number };

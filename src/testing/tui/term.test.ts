@@ -111,6 +111,8 @@ describe("tui key parser", () => {
       { name: "size-report", size: { of: "window", width: 1502, height: 814 } },
       { name: "size-report", size: { of: "screen", width: 1920, height: 1080 } },
     ]);
+    // The terminal's DA1 answer: its capability numbers (Sixel is 4).
+    expect(parse("\x1b[?62;4;22;28;52c")).toEqual([{ name: "device-attributes", attributes: [62, 4, 22, 28, 52] }]);
     expect(names("\x1b[8;24;80t")).toEqual(["unknown"]);
     expect(parse("\x1b[98;3u")).toEqual([{ name: "char", char: "b", alt: true }]);
   });
