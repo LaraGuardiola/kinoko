@@ -175,9 +175,11 @@ export class RunView {
         }
         return;
       case "message_delta":
+        this.#ruleGlow.stop();
         scrollback.append("assistant", e.delta);
         return;
       case "thinking_delta":
+        this.#ruleGlow.stop();
         this.#thinkingSeen = true;
         scrollback.append("thinking", e.delta);
         return;
@@ -185,10 +187,15 @@ export class RunView {
         // A request starts afresh: calls left from the last reply (an unknown tool's) are gone.
         this.#calls = [];
         this.#written = false;
-        this.#ruleGlow.start();
+        return;
+      case "prefill":
+        // Only while the engine is genuinely reading the prompt: never on cached turns or thinking.
+        if (e.done < e.total) this.#ruleGlow.start();
+        else this.#ruleGlow.stop();
         render();
         return;
       case "tool_pending": {
+        this.#ruleGlow.stop();
         // The text before the call is final; the call itself shows at once, its bullet pulsing.
         scrollback.closeBlock();
         // Its name first, then what it acts on as soon as that arg is complete (a write's path).

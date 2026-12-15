@@ -2181,12 +2181,17 @@ describe("/profile", () => {
 const band = (chunk: string): number[] => chunk.split("\r\n").filter((row) => row.includes(STYLE.bgOk)).map((row) => visibleLength(row.replace(ANSI, "")));
 
 describe("psychedelic reading rules in the app", () => {
-  test("bars bloom with colours while waiting for the first token and fade back to amanita red after", async () => {
-    let release!: () => void;
-    const gate = new Promise<void>((r) => (release = r));
+  test("bars bloom only during prompt prefill (never while thinking) and fade back to amanita red", async () => {
+    let releasePrefill!: () => void;
+    let releaseThinking!: () => void;
+    const prefillGate = new Promise<void>((r) => (releasePrefill = r));
+    const thinkGate = new Promise<void>((r) => (releaseThinking = r));
     const provider: Provider = {
       async *stream() {
-        await gate;
+        yield { type: "progress", done: 1000, total: 10000 };
+        await prefillGate;
+        yield { type: "thinking", delta: "let me think..." };
+        await thinkGate;
         yield { type: "text", delta: "ready" };
         yield { type: "done", stop: "end" };
       },
@@ -2196,22 +2201,43 @@ describe("psychedelic reading rules in the app", () => {
     const app = new App({ agent, write: (t) => out.push(t), model: "local", contextWindow: 1000, viewportRows: 20, viewportCols: 50 });
     app.render();
     for (const ch of "hi\r") app.feed(ch);
-    // Let the bloom progress while the provider has not yielded its first token yet.
+    // While prefill progress is active, the bars bloom into multiple truecolor shades.
     await new Promise((r) => setTimeout(r, 120));
     out.length = 0;
     app.render();
-    const readingFrame = out.join("");
     const rgbSgr = new RegExp(`${String.fromCharCode(27)}\\[38;2;\\d+;\\d+;\\d+m`, "g");
-    const colours = new Set(readingFrame.match(rgbSgr) ?? []);
-    expect(colours.size).toBeGreaterThan(8);
-    // Release the first token, finish the run, and wait past the fade-out back to amanita red.
-    release();
-    await settle(agent);
-    await new Promise((r) => setTimeout(r, 760));
+    expect(new Set(out.join("").match(rgbSgr) ?? []).size).toBeGreaterThan(8);
+    // Once thinking starts, the bars dissolve back to amanita red even while still thinking.
+    releasePrefill();
+    await new Promise((r) => setTimeout(r, 660));
     out.length = 0;
     app.render();
-    const settled = out.join("");
-    expect(settled).toContain(`${STYLE.amanita}${"─".repeat(48)}${STYLE.reset}`);
+    expect(out.join("")).toContain(`${STYLE.amanita}${"─".repeat(48)}${STYLE.reset}`);
+    releaseThinking();
+    await settle(agent);
+
+    // A turn with no prefill (cached prompt -> straight to thinking) stays plain red throughout.
+    let releaseCached!: () => void;
+    const cachedGate = new Promise<void>((r) => (releaseCached = r));
+    const cachedProvider: Provider = {
+      async *stream() {
+        await cachedGate;
+        yield { type: "thinking", delta: "thinking..." };
+        yield { type: "text", delta: "done" };
+        yield { type: "done", stop: "end" };
+      },
+    };
+    const cachedAgent = new Agent({ provider: cachedProvider, model: "local", system: "", tools: [], maxTurns: 5, maxCost: 10 });
+    const cachedOut: string[] = [];
+    const cachedApp = new App({ agent: cachedAgent, write: (t) => cachedOut.push(t), model: "local", contextWindow: 1000, viewportRows: 20, viewportCols: 50 });
+    cachedApp.render();
+    for (const ch of "hi\r") cachedApp.feed(ch);
+    await new Promise((r) => setTimeout(r, 120));
+    cachedOut.length = 0;
+    cachedApp.render();
+    expect(new Set(cachedOut.join("").match(rgbSgr) ?? []).size).toBeLessThanOrEqual(2);
+    releaseCached();
+    await settle(cachedAgent);
   });
 });
 

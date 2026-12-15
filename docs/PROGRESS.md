@@ -1438,17 +1438,17 @@ Deferred, for whenever an Anthropic model is actually needed:
   the menu or switching to an alternate screen with a virtual scrollback buffer).
 
 ## feat/psychedelic-rules: flowing psychedelic input bars while the model reads the prompt
-- Added `src/tui/rule-glow.ts` (126 lines): `RuleGlowState` tracks `request_start` → `first_token`
-  (or `retry`/`run_end`) with a smooth 350 ms bloom-in and a 700 ms tide-dissolve fade back to
-  amanita red `rgb(232, 36, 36)`. Two interfering truecolor HSL waves drift in counter-motion across
-  the top rule (including `──` connectors between labels) and the bottom rule, settling back to
-  plain `ANSI.amanita` with zero repaint overhead once idle or streaming.
+- Added `src/tui/rule-glow.ts` (128 lines): `RuleGlowState` tracks active prompt prefill
+  (`prefill` with `done < total` → `done >= total` / `first_token` / deltas / `retry` / `run_end`)
+  with a smooth 320 ms bloom-in and a 600 ms tide-dissolve fade back to amanita red `rgb(232, 36, 36)`.
+  Two interfering truecolor HSL waves drift in counter-motion across the top rule (including `──`
+  connectors between labels) and the bottom rule, settling back to plain `ANSI.amanita` with zero
+  repaint overhead once idle, cached, thinking, or streaming.
 - Wired into `src/tui/run-view.ts`, `src/tui/view.ts`, and `src/tui/app.ts`; also fixed `labelledRule`
   connector spacing for three simultaneous labels.
 - Tests: `src/testing/tui/rule-glow.test.ts` (3 tests: bloom/active/fade-out/reset transitions,
   multi-colour width/independence, `liveRegion` label widths) + app integration test in
-  `src/testing/tui/app.test.ts`. `bun run check` green (631 tests, 0 warnings); binary rebuilt and
-  installed at `~/.local/bin/kinoko`.
+  `src/testing/tui/app.test.ts` (prefill blooms, thinking fades back to red, cached turn stays red).
+  `bun run check` green (631 tests, 0 warnings); binary rebuilt and installed at `~/.local/bin/kinoko`.
 - Assumptions: branched off `feat/tui-batch` so the testable binary keeps the validated TUI fixes;
-  triggers on every `request_start` (local and cloud) so every prefill / vision-read phase gets live
-  feedback.
+  gated strictly on `prefill` (`prompt_progress`) so only real prompt-reading phases light up.

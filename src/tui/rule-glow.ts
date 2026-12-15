@@ -1,6 +1,6 @@
-// Psychedelic input rules while the model is reading the prompt (request_start -> first_token):
+// Psychedelic input rules while the engine is reading the prompt (prefill -> first_token):
 // both red bars bloom into a flowing multi-harmonic spectrum and dissolve smoothly back to
-// amanita red once the first token arrives. Pure colour math; the frame comes from the clock.
+// amanita red once reading ends. Pure colour math; the frame comes from the clock.
 
 import { ANSI, ESC } from "./style.ts";
 
@@ -11,9 +11,9 @@ export interface RuleGlow {
 }
 
 const AMANITA = [232, 36, 36] as const;
-/** Smooth bloom into colour when a request starts, and smooth dissolve back to red when it finishes. */
-export const FADE_IN_MS = 350;
-export const FADE_OUT_MS = 700;
+/** Smooth bloom into colour when prompt reading starts, and smooth dissolve back to red when it finishes. */
+export const FADE_IN_MS = 320;
+export const FADE_OUT_MS = 600;
 const SPEED = 1.7;
 
 const smoothstep = (t: number): number => t * t * (3 - 2 * t);
