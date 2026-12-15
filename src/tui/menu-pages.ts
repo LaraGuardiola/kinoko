@@ -149,7 +149,7 @@ const KEYS: Array<[string, string]> = [
   ["@", "Reference a file: lists the directory as you type; arrows, Tab or Enter to complete"],
   ["Click a block", "Expand or collapse it (tool output, a code block); 📋 copies code"],
   ["Click 📋", "Copy the code block (the mouse is kinoko's)"],
-  ["Shift + wheel / drag", "The terminal's: scroll the history, select text"],
+  ["Wheel / Shift + drag", "Scroll the history (foot) / select text (the terminal's)"],
 ];
 
 /** /help: one table for the keys, one for the menu (built from ROOT, so it cannot fall behind). */

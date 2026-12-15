@@ -73,6 +73,7 @@ an `AbortSignal`, nothing blocks the event loop, and the keyboard always wins:
 | `Alt+C` | — | cancel the queued messages: they go back into the editor |
 | `Ctrl-V` | paste the clipboard image as `[Image #N]` | same |
 | Click a block | expand or collapse it (tool output, a code block); click `📋` to copy code | same |
+| Wheel | scroll the transcript history without Shift (foot); `Shift+drag` selects text | same |
 | `@` | reference a file: lists the directory as you type (Tab/Enter completes) | same |
 | `↑` / `↓` at the start or end of the text, or `Ctrl-P` / `Ctrl-N` | previous / next message you sent, earlier runs too (`~/.kinoko/history.jsonl`) | same |
 | `Shift+Enter` / `Ctrl-J` | newline inside the editor | same |
@@ -93,6 +94,10 @@ Images: `Ctrl-V` reads the clipboard (`wl-paste` on Wayland, `xclip` on X11), an
 dropping a PNG, JPEG, GIF or WebP file path attaches that file. Each shows in the input as
 `[Image #N]`; on Enter, the images whose placeholders are still in the text go with the message
 (up to 3.75 MB each). The model must take images: a text-only engine answers with an error.
+
+When the model reads an image, the transcript shows a preview of it: the picture itself on a Sixel
+terminal (foot), coloured half-blocks elsewhere. Sixel is drawn at preview size; the rest of the
+block still folds on click.
 
 ## Modes
 

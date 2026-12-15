@@ -1403,3 +1403,29 @@ Deferred, for whenever an Anthropic model is actually needed:
 - Omarchy local panel: mushroom icon is now transparent and larger; verified with a screenshot.
 - NOT done: icon and SAVED section live in the cloned user plugin, not in Omarchy's stock plugin, so
   another machine gets the Kinoko record but not the custom mark/section without that clone.
+
+## fix/tui-batch: compact note, copy mark, image previews, wheel scroll
+- Four small branches, merged here for one testable build: `fix/compaction-note-10s`,
+  `feat/copy-icon-double`, `feat/show-read-images`, `fix/wheel-scroll`.
+- The compacted note (`compacted · N messages kept as they were`) is now a timed marker: cream for
+  10 s, then gone by itself (Marker carries an expiry and the TUI's render tick clears it).
+- Code panels and formulas use a double-width `📋` copy mark instead of the tiny `⧉`; clickable
+  cells and label width math follow its two columns (tests updated).
+- When a tool returns images (the `read` tool on a PNG/JPEG/GIF/WebP, or any vision tool), the TUI
+  prints a preview below the tool block, live and on resume: `AgentEvent.tool_output` and
+  `ReplayBlock` carry the images, `run-view`/`replay` queue preparation behind the block (so later
+  output never overtakes it). Bun.Image decodes and resizes (no runtime dependency); our tiny PNG
+  decoder feeds either a Sixel encoder (216-colour cube + 40 greys, RLE bands) or coloured
+  half-blocks. Foot's DA1 answer enables Sixel; its rendering scale on this 1.25-scaled display
+  (0.625) sizes the reserved rows; other terminals fall back to half-blocks. Renderer gained
+  `printImage`, cursor save/restore, history/redraw support for pictures.
+- Normal wheel scrolling no longer needs Shift on foot: wheel up/down sends SD/SU (`CSI 3T`/`CSI
+  3S`) to move foot's native scrollback by three lines; other terminals keep their own view and the
+  old Shift behaviour. Foot is detected from its DA1 capability response.
+- Tests: marker timed note; copy mark width and clicks; image decoder/encoders, renderer picture
+  rows/redraw, replay images, loop `tool_output.images`, app fallback half-blocks and Sixel; wheel
+  escapes gated on foot. `bun run check` green (627 tests).
+- NOT done: normal wheel scrollback is foot-specific (no portable escape for other terminals);
+  Sixel row sizing assumes foot's fractional-scale behaviour observed here (other scales may leave
+  a blank row or tighten); pictures print as their own block below the tool output, not inside its
+  fold; resumed sessions draw them once their block is printed.
