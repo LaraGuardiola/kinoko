@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.1
+
+Image previews in the terminal, a quiet compaction note, and psychedelic input bars while reading your prompt.
+
+### Terminal TUI
+- **Image previews**: when the model reads a picture (PNG, JPEG, GIF or WebP), the TUI prints a
+  preview right below the tool block — live and on session resume. Sixel terminals (`foot`, `xterm`…)
+  render the picture itself with an adaptive 256-colour median-cut palette, Floyd-Steinberg
+  dithering, and exact cell-size queries (`CSI 16 t`); other terminals fall back to truecolor
+  half-blocks.
+- **Psychedelic reading bars**: after submitting a prompt, both input rules bloom smoothly into a
+  flowing multi-colour wave while the model reads the initial prompt, then dissolve back to amanita
+  red as soon as the first token arrives (staying calm red across subsequent tool rounds).
+- **Timed compaction note**: the `compacted · N messages kept as they were` marker stays cream for
+  10 seconds and clears on its own.
+
+### Fixes
+- Fixed a scrollback queue bug that could stall the event loop when multiple image reads (or a
+  resumed session with pictures) queued prints while an image was still decoding.
+- Fixed top-rule label spacing when three rule labels (extension, jobs, thinking) show together.
+
 ## 0.5.0
 
 Kinoko in Omarchy's Agents panel, and what running locally saves.
