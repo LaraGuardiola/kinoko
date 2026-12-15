@@ -1424,6 +1424,15 @@ Deferred, for whenever an Anthropic model is actually needed:
   - Removed `\x1b7...\x1b8` + `"\r\n".repeat(rows)` in `Renderer.printImage` and `#redraw` (which broke
     when a picture scrolled the bottom of the screen), letting Sixel advance the cursor naturally and
     calling `requestPosition()` to keep `#top` synced; also fixed `#remember` history eviction for images.
-- `bun run check` green (626 tests, 0 warnings); binary rebuilt and installed at `~/.local/bin/kinoko`.
+- Fixed a critical event-loop freeze in `src/tui/scrollback.ts`: while `#deferred` was draining an async
+  image preview, any subsequent `Scrollback.print(...)` (e.g. a second `read` image call in the same
+  turn, or following messages on session `replay`) queued `() => this.print(...)` instead of
+  `() => this.#printNow(...)`. Because `#deferred` stayed set while draining, the queued callback
+  re-enqueued itself on every microtask tick forever, pinning Bun at 100% CPU and freezing all TUI output
+  and stdin. Now calls `#printNow` directly (still honoring `#held` for `/shell`), resolves `gap` at
+  print time, and is covered by a multi-image + replay regression test.
+- Raised Sixel preview bounds to 900×540 / 22 rows (still capped by transcript width) so widescreen
+  screenshots use more of the window cleanly.
+- `bun run check` green (627 tests, 0 warnings); binary rebuilt and installed at `~/.local/bin/kinoko`.
 - NOT done: normal wheel scrolling without `Shift` (would require either disabling mouse clicks outside
   the menu or switching to an alternate screen with a virtual scrollback buffer).

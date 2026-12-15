@@ -22,10 +22,10 @@ export type PreparedImage =
   | { kind: "blocks"; lines: string[]; rows: number };
 
 const BG = [26, 28, 40] as const;
-/** Largest image we draw in Sixel pixels: a crisp preview, not a full-window picture. */
-const SIXEL_MAX_WIDTH = 560;
-const SIXEL_MAX_HEIGHT = 420;
-const SIXEL_MAX_ROWS = 16;
+/** Largest image we draw in Sixel pixels: a crisp preview, bounded by the transcript width too. */
+const SIXEL_MAX_WIDTH = 900;
+const SIXEL_MAX_HEIGHT = 540;
+const SIXEL_MAX_ROWS = 22;
 /** Largest half-block grid, in cells (1 pixel each across, 2 down). */
 const BLOCK_MAX_COLS = 72;
 const BLOCK_MAX_ROWS = 20;

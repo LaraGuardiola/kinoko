@@ -47,28 +47,33 @@ export class Scrollback {
 
   /** Sends one finished piece to the scrollback. `gap` defaults to the usual blank row between
    *  blocks; `render` draws it again at another width (a resize). */
-  print(kind: BlockKind, text: string, gap = this.#printedAny, key?: string, render?: (width: number) => string): void {
+  print(kind: BlockKind, text: string, gap?: boolean, key?: string, render?: (width: number) => string): void {
     if (text === "") return;
     if (this.#held) {
       this.#held.push(() => this.print(kind, text, gap, key, render));
       return;
     }
     if (this.#deferred) {
-      this.#deferred.push(() => this.print(kind, text, gap, key, render));
+      this.#deferred.push(() => this.#printNow(kind, text, gap, key, render));
       return;
     }
     this.#printNow(kind, text, gap, key, render);
   }
 
-  #printNow(kind: BlockKind, text: string, gap: boolean, key?: string, render?: (width: number) => string): void {
+  #printNow(kind: BlockKind, text: string, gap: boolean | undefined, key?: string, render?: (width: number) => string): void {
+    if (this.#held) {
+      this.#held.push(() => this.#printNow(kind, text, gap, key, render));
+      return;
+    }
+    const spaced = gap ?? this.#printedAny;
     this.#renderer.update(this.#state());
-    const source = render && ((w: number): string => (gap ? `\n${render(w)}` : render(w)));
-    this.#renderer.printAbove(gap ? `\n${text}` : text, key, source);
+    const source = render && ((w: number): string => (spaced ? `\n${render(w)}` : render(w)));
+    this.#renderer.printAbove(spaced ? `\n${text}` : text, key, source);
     this.#printedAny = true;
   }
 
   /** A prepared picture, above the live region. Queued behind other blocks when something waits. */
-  printImage(prepared: PreparedImage, gap = this.#printedAny): void {
+  printImage(prepared: PreparedImage, gap?: boolean): void {
     if (this.#held) {
       this.#held.push(() => this.printImage(prepared, gap));
       return;
@@ -81,10 +86,15 @@ export class Scrollback {
   }
 
   /** Prints a picture now, bypassing the deferred queue (a deferred action drawing its result). */
-  printImageNow(prepared: PreparedImage, gap = this.#printedAny): void {
+  printImageNow(prepared: PreparedImage, gap?: boolean): void {
+    if (this.#held) {
+      this.#held.push(() => this.printImageNow(prepared, gap));
+      return;
+    }
+    const spaced = gap ?? this.#printedAny;
     this.#renderer.update(this.#state());
-    if (prepared.kind === "sixel") this.#renderer.printImage(prepared.escape, prepared.rows, gap);
-    else this.#renderer.printAbove(`${gap ? "\n" : ""}${prepared.lines.join("\n")}`);
+    if (prepared.kind === "sixel") this.#renderer.printImage(prepared.escape, prepared.rows, spaced);
+    else this.#renderer.printAbove(`${spaced ? "\n" : ""}${prepared.lines.join("\n")}`);
     this.#printedAny = true;
   }
 
