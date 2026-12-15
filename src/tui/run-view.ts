@@ -11,6 +11,8 @@ import type { Message } from "../types.ts";
 import { answeredNote } from "./approval.ts";
 import type { ApprovalView } from "./approval.ts";
 import type { Marker } from "./marker.ts";
+import { RuleGlowState } from "./rule-glow.ts";
+import type { RuleGlow } from "./rule-glow.ts";
 import type { Scrollback } from "./scrollback.ts";
 import type { SidePanel } from "./side.ts";
 import { TODO_TOOL } from "./todos.ts";
@@ -58,6 +60,7 @@ export class RunView {
   #expanded = new Map<string, boolean>(); // a block's fold after a click: true = whole
   #compacting: CompactProgress | undefined; // a summary on its way: the note animates
   #retrying = false; // the marker says a retry is coming: the next reply's first token clears it
+  #ruleGlow = new RuleGlowState(); // psychedelic bars while the model reads the prompt
   #tokens: Tokens = { context: 0, input: 0, cacheRead: 0, output: 0 };
   #cost = 0;
 
@@ -116,6 +119,7 @@ export class RunView {
     this.#cost = 0;
     this.#queued = [];
     this.#expanded.clear();
+    this.#ruleGlow.reset();
   }
 
   /** A resumed conversation: how full its context was, and its totals so far. */
@@ -140,6 +144,11 @@ export class RunView {
   /** How lit the live call's bullet is now (it fades in and out until the result), if one is live. */
   pulse(): number | undefined {
     return this.#tool || this.#calls.length > 0 ? pulseLevel(Date.now()) : undefined;
+  }
+
+  /** Current psychedelic rule frame while the model reads the prompt (or fades back to red). */
+  ruleGlow(): RuleGlow | undefined {
+    return this.#ruleGlow.frame();
   }
 
   /** What the user (or kinoko, or the phone) said to the model, into the transcript in its place. */
@@ -176,6 +185,8 @@ export class RunView {
         // A request starts afresh: calls left from the last reply (an unknown tool's) are gone.
         this.#calls = [];
         this.#written = false;
+        this.#ruleGlow.start();
+        render();
         return;
       case "tool_pending": {
         // The text before the call is final; the call itself shows at once, its bullet pulsing.
@@ -238,6 +249,7 @@ export class RunView {
         scrollback.closeBlock();
         this.#calls = [];
         this.#thinkingSeen = false;
+        this.#ruleGlow.stop();
         marker.warn(`${e.error} · retry ${e.attempt}/${e.of} in ${Math.round(e.inMs / 1000)}s`);
         this.#retrying = true;
         render();
@@ -245,6 +257,8 @@ export class RunView {
       case "first_token":
         if (this.#retrying) marker.clear();
         this.#retrying = false;
+        this.#ruleGlow.stop();
+        render();
         return;
       case "approval_request":
         this.#approval = { id: e.id, call: e.call, reason: e.reason };
@@ -324,6 +338,7 @@ export class RunView {
     this.#opts.refreshPlace();
     this.#refreshSide();
     this.#running = false;
+    this.#ruleGlow.stop();
     this.#calls = [];
     this.#queued = [];
     scrollback.closeBlock();

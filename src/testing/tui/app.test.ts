@@ -16,7 +16,7 @@ import { Agent } from "../../loop.ts";
 import { Extensions } from "../../ext.ts";
 import { Jobs } from "../../jobs.ts";
 import { Session } from "../../session.ts";
-import type { Image, ProviderRequest, StreamEvent, Tool } from "../../types.ts";
+import type { Image, Provider, ProviderRequest, StreamEvent, Tool } from "../../types.ts";
 
 const ROOT = `${process.cwd()}/.tmp-tui-test-${process.pid}`;
 
@@ -2179,6 +2179,41 @@ describe("/profile", () => {
 
 /** The widths of the rows on a tool's green band, in what was written. */
 const band = (chunk: string): number[] => chunk.split("\r\n").filter((row) => row.includes(STYLE.bgOk)).map((row) => visibleLength(row.replace(ANSI, "")));
+
+describe("psychedelic reading rules in the app", () => {
+  test("bars bloom with colours while waiting for the first token and fade back to amanita red after", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const provider: Provider = {
+      async *stream() {
+        await gate;
+        yield { type: "text", delta: "ready" };
+        yield { type: "done", stop: "end" };
+      },
+    };
+    const agent = new Agent({ provider, model: "local", system: "", tools: [], maxTurns: 5, maxCost: 10 });
+    const out: string[] = [];
+    const app = new App({ agent, write: (t) => out.push(t), model: "local", contextWindow: 1000, viewportRows: 20, viewportCols: 50 });
+    app.render();
+    for (const ch of "hi\r") app.feed(ch);
+    // Let the bloom progress while the provider has not yielded its first token yet.
+    await new Promise((r) => setTimeout(r, 120));
+    out.length = 0;
+    app.render();
+    const readingFrame = out.join("");
+    const rgbSgr = new RegExp(`${String.fromCharCode(27)}\\[38;2;\\d+;\\d+;\\d+m`, "g");
+    const colours = new Set(readingFrame.match(rgbSgr) ?? []);
+    expect(colours.size).toBeGreaterThan(8);
+    // Release the first token, finish the run, and wait past the fade-out back to amanita red.
+    release();
+    await settle(agent);
+    await new Promise((r) => setTimeout(r, 760));
+    out.length = 0;
+    app.render();
+    const settled = out.join("");
+    expect(settled).toContain(`${STYLE.amanita}${"─".repeat(48)}${STYLE.reset}`);
+  });
+});
 
 describe("a resize redraws the transcript at the new width", () => {
   test("a tool's band and a reply printed wide are drawn again narrower, and wide again when it widens", async () => {

@@ -7,6 +7,8 @@
 // the editor and the status line.
 
 import { fenceOpener, isClosing, mathOpener, renderMarkdown } from "./markdown.ts";
+import { ruleSegment } from "./rule-glow.ts";
+import type { RuleGlow } from "./rule-glow.ts";
 import { ANSI, clipAnsi, visibleLength, wrapAnsi, wrapWords } from "./style.ts";
 import { pulseDot, toolHead } from "./tools.ts";
 import { modelName } from "../prompt.ts";
@@ -94,6 +96,8 @@ export interface RegionInput {
   jobs?: string;
   /** What an extension says it is doing ("● listening"), leftmost of the rule's labels. */
   extension?: string;
+  /** Psychedelic bar colours while the model reads the prompt (and fading back to red). */
+  ruleGlow?: RuleGlow;
   /** The slash menu's rows, between the rule under the editor and the place line. */
   menu?: string[];
   /** Columns for the rows above the input's rule (the streamed text), when a side column takes the rest. */
@@ -237,9 +241,9 @@ export function liveRegion(input: RegionInput): Region {
   // cursor stays hidden).
   const editor = input.editorLines.map((line, i) => (i === input.editorRow ? withCursor(line, input.editorCol) : line));
   const ruleWidth = Math.max(1, (input.viewportCols ?? 80) - 2);
-  const rule = `${ANSI.amanita}${"─".repeat(ruleWidth)}${ANSI.reset}`;
+  const rule = ruleSegment(0, ruleWidth, input.ruleGlow, true);
   // A blank row keeps the transcript off the input.
-  let head = ["", labelledRule(ruleWidth, input.thinking, input.jobs, input.extension)];
+  let head = ["", labelledRule(ruleWidth, input.thinking, input.jobs, input.extension, input.ruleGlow)];
   let foot = [rule, ...(input.menu ?? []), ...(input.place ? [placeRow(input.place)] : []), input.status];
 
   const viewport = input.viewportRows;
@@ -272,18 +276,28 @@ export function liveRegion(input: RegionInput): Region {
 
 /** The path in amanita's cream stem, the branch in its red cap. */
 /** The rule above the editor, with `label` near its right end: "──────── LOW · 2048 ──". */
-function labelledRule(width: number, label: string | undefined, jobs?: string, extension?: string): string {
+function labelledRule(width: number, label: string | undefined, jobs?: string, extension?: string, glow?: RuleGlow): string {
   const own = label ? `${ANSI.bold}${ANSI.cream}${label}${ANSI.reset}` : "";
   // The background jobs, left of the thinking level: orange, like the menu's names.
   const job = jobs ? `${JOBS_COLOR}${jobs}${ANSI.reset}` : "";
   // An extension's word, leftmost: cream, its leading dot red (a microphone open).
   const ext = extension ? `${ANSI.cream}${extension.replace(/^●/, `${ANSI.amanita}●${ANSI.cream}`)}${ANSI.reset}` : "";
   const labels = [ext, job, own].filter((l) => l !== "");
-  const used = labels.reduce((n, l) => n + visibleLength(l) + 2, 0) + (labels.length > 1 ? 2 : 0) + 2;
+  const used = labels.reduce((n, l) => n + visibleLength(l) + 2, 0) + Math.max(0, labels.length - 1) * 2 + 2;
   const left = width - used;
-  if (labels.length === 0 || left < 4) return `${ANSI.amanita}${"─".repeat(width)}${ANSI.reset}`;
-  const between = `${ANSI.amanita}──${ANSI.reset}`;
-  return `${ANSI.amanita}${"─".repeat(left)}${ANSI.reset} ${labels.join(` ${between} `)} ${between}`;
+  if (labels.length === 0 || left < 4) return ruleSegment(0, width, glow, false);
+  let out = ruleSegment(0, left, glow, false);
+  let col = left;
+  for (const [i, item] of labels.entries()) {
+    if (i > 0) {
+      out += ` ${ruleSegment(col + 1, 2, glow, false)}`;
+      col += 3;
+    }
+    out += ` ${item}`;
+    col += 1 + visibleLength(item);
+  }
+  out += ` ${ruleSegment(col + 1, 2, glow, false)}`;
+  return out;
 }
 
 /** The background jobs' label on the rule above the input. */
