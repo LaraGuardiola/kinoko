@@ -88,7 +88,7 @@ describe("markdown: code blocks", () => {
     for (const row of pane) expect(visibleLength(row)).toBe(40);
     // A padding row, then the full language name top right and the copy mark, two columns in from the edge.
     expect(strip(pane[0] ?? "").trim()).toBe("");
-    expect(strip(pane[1] ?? "")).toMatch(/ {20,}TypeScript ⧉ $/);
+    expect(strip(pane[1] ?? "")).toMatch(/ {20,}TypeScript 📋 $/);
     expect(strip(pane[2] ?? "")).toStartWith("  const a = 1;");
     expect(strip(pane[3] ?? "")).toStartWith("  function f()");
     // The panel background is never cut mid-row by a full reset.
@@ -209,18 +209,18 @@ describe("markdown: fences an extension draws", () => {
     const block = (source: string): string[] => (seen.push(source), [`BLOCK<${source}>`]);
     setFenceRenderers((lang) => (lang === "math" ? block : lang === "math-inline" ? inlineMath : undefined));
     try {
-      // A formula as LaTeX sets it: centred, no code panel; the Math label and its ⧉ above, on the right.
+      // A formula as LaTeX sets it: centred, no code panel; the Math label and its 📋 above, on the right.
       const [labelRow, formulaRow] = strip(renderMarkdown("$$x^2$$", { width: 40 })).split("\n");
-      expect(labelRow).toBe(`${" ".repeat(33)}Math ⧉`);
+      expect(labelRow).toBe(`${" ".repeat(32)}Math 📋`);
       expect(formulaRow).toBe(`${" ".repeat(15)}BLOCK<x^2>`);
-      // A click on that ⧉ copies the TeX: the rows under it are the formula's.
+      // A click on that 📋 copies the TeX: the rows under it are the formula's.
       expect(copyFor([formulaRow!])).toBe("x^2");
       expect(strip(renderMarkdown("$$\n\\frac{a}{b}\n$$", { width: 40 }))).toContain("BLOCK<\\frac{a}{b}>");
       expect(strip(renderMarkdown("\\[\na = b\n\\]", { width: 40 }))).toContain("BLOCK<a = b>");
       expect(strip(renderMarkdown("$$\nx = 1", { width: 40 }))).not.toContain("BLOCK"); // still streaming
       expect(seen).toEqual(["x^2", "\\frac{a}{b}", "a = b"]);
       // A math fence is a formula too: its label is the first row (a panel has a padding row above it).
-      expect(strip(renderMarkdown("```math\nx\n```", { width: 40 })).split("\n")[0]).toContain("Math ⧉");
+      expect(strip(renderMarkdown("```math\nx\n```", { width: 40 })).split("\n")[0]).toContain("Math 📋");
       expect(copyFor([`${" ".repeat(15)}BLOCK<x>`])).toBe("x");
       expect(strip(renderMarkdown("area $\\pi r^2$ and \\(e^x\\)"))).toBe("area m<\\pi r^2> and m<e^x>");
       expect(strip(renderMarkdown("costs $5 and $10 today"))).toBe("costs $5 and $10 today");

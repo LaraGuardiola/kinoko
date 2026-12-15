@@ -80,7 +80,7 @@ export class App {
   #scrollback: Scrollback;
   #viewportRows: number | undefined;
   #viewportCols: number | undefined;
-  // The mouse is kinoko's: a click on a code block's ⧉ copies it, and while the menu is open clicks
+  // The mouse is kinoko's: a click on a code block's 📋 copies it, and while the menu is open clicks
   // pick, hovering selects and the wheel moves through it. With Shift held the terminal has it
   // (scrolling the history, selecting text). undefined: not told to the terminal yet.
   #mouse: boolean | undefined;
@@ -503,7 +503,7 @@ export class App {
     this.#renderer.suspend();
     const code = await this.#handOver(command).catch(() => -1);
     this.#renderer.resume();
-    // The shell turned the mouse off: clicks and hovers (⧉, the jobs label, folding) are kinoko's again.
+    // The shell turned the mouse off: clicks and hovers (📋, the jobs label, folding) are kinoko's again.
     this.#mouse = false;
     this.#write("\x1b[?1003h\x1b[?1006h");
     this.#scrollback.release();
@@ -649,7 +649,7 @@ export class App {
     return true;
   }
 
-  /** A click on printed content: the jobs label, a block's fold, or a code block's ⧉ copy. */
+  /** A click on printed content: the jobs label, a block's fold, or a code block's 📋 copy. */
   #clickBlock(x: number, y: number): void {
     if (this.#clickJobs(x, y)) return;
     if (this.#clickCopy(x, y)) {
@@ -665,7 +665,7 @@ export class App {
     if (this.#clickCodeFold(y)) this.#renderer.redraw();
   }
 
-  /** A click on a code block's ⧉ (or the cell either side of it) copies it. */
+  /** A click on a code block's 📋 (or the cell either side of it) copies it. */
   #clickCopy(x: number, y: number): boolean {
     const row = this.#renderer.rowAt(y);
     if (row === undefined) return false;
@@ -680,7 +680,7 @@ export class App {
     return true;
   }
 
-  /** A click on a code panel (outside its ⧉): fold it, or open it again. */
+  /** A click on a code panel (outside its 📋): fold it, or open it again. */
   #clickCodeFold(y: number): boolean {
     const row = this.#renderer.rowAt(y);
     if (row === undefined || !isCodeRow(row)) return false;

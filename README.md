@@ -72,7 +72,7 @@ an `AbortSignal`, nothing blocks the event loop, and the keyboard always wins:
 | `Alt+X` | — | send the waiting steer **now**: cuts the reply being written, thinking included, or stops the tools running (the rest of the batch does not run) |
 | `Alt+C` | — | cancel the queued messages: they go back into the editor |
 | `Ctrl-V` | paste the clipboard image as `[Image #N]` | same |
-| Click a block | expand or collapse it (tool output, a code block); click `⧉` to copy code | same |
+| Click a block | expand or collapse it (tool output, a code block); click `📋` to copy code | same |
 | `@` | reference a file: lists the directory as you type (Tab/Enter completes) | same |
 | `↑` / `↓` at the start or end of the text, or `Ctrl-P` / `Ctrl-N` | previous / next message you sent, earlier runs too (`~/.kinoko/history.jsonl`) | same |
 | `Shift+Enter` / `Ctrl-J` | newline inside the editor | same |
@@ -253,7 +253,7 @@ images there, in a user message right after the results).
 transcript: rows at most `width` wide, or undefined to show the source. It is called once the fence
 is closed, its drawing kept while the reply streams; one that throws or draws too wide shows the source.
 Two names are for math, which models write outside fences: `math` gets the TeX of a `$$…$$` or
-`\[…\]` block (drawn centred, with a Math ⧉ label to copy it), `math-inline` that of `$…$` or
+`\[…\]` block (drawn centred, with a Math 📋 label to copy it), `math-inline` that of `$…$` or
 `\(…\)` inside a line (kept when it answers one row). A `$` opens only before a non-space and closes
 after one, not before a digit, so "$5 and $10" stays text; `\$` is a dollar sign.
 
