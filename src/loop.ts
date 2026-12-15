@@ -582,15 +582,16 @@ export class Agent {
       const output = typeof answer === "string" ? answer : answer.text;
       const diff = typeof answer === "string" ? undefined : answer.diff;
       const code = typeof answer === "string" ? undefined : answer.code;
+      const images = typeof answer === "string" ? undefined : answer.images;
       const result = { name: tc.name, output: output, signal: signal };
       this.#ext?.emit("tool_result", result);
-      this.#emit({ type: "tool_output", call: tc, output: result.output, ...(diff === undefined ? {} : { diff }), ...(code === undefined ? {} : { code }) });
+      this.#emit({ type: "tool_output", call: tc, output: result.output, ...(diff === undefined ? {} : { diff }), ...(code === undefined ? {} : { code }), ...(images === undefined || images.length === 0 ? {} : { images }) });
       this.#emit({ type: "tool_end", call: tc });
       const message: Message = { id: crypto.randomUUID(), role: "tool", content: result.output, toolCallId: tc.id };
       if (diff !== undefined) message.diff = diff;
       if (code !== undefined) message.code = code;
       // Images (a vision tool's) go with the result: each provider carries them its own way.
-      if (typeof answer !== "string" && answer.images !== undefined && answer.images.length > 0) message.images = answer.images;
+      if (images !== undefined && images.length > 0) message.images = images;
       return message;
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);

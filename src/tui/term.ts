@@ -37,13 +37,15 @@ export type KeyName =
   | "ctrl-space" // left to extensions (registerKey): the voice extension's
   | "size-report" // the terminal answering SIZE_QUERY: its window or the screen, in pixels
   | "cursor-report" // the terminal answering a position request (CSI 6 n): where the cursor is
+  | "device-attributes" // the terminal's DA1 answer (CSI ? ... c): its capabilities
   | "unknown";
 
 export interface Key {
   name: KeyName;
   char?: string; // for "char" and "paste"
-  size?: { of: "window" | "screen"; width: number; height: number }; // for "size-report"
+  size?: { of: "window" | "screen" | "cell"; width: number; height: number }; // for "size-report"
   at?: { row: number; col: number }; // for "cursor-report", 1-based
+  attributes?: number[]; // for "device-attributes": the DA1 numbers
   mouse?: { x: number; y: number; button: number; press: boolean; wheel?: "up" | "down"; move?: boolean }; // for "mouse", 1-based
   alt?: boolean;
   ctrl?: boolean;
@@ -244,6 +246,10 @@ function csi(s: string): null | { key: Key; length: number } {
     return { key: { name: "mouse", mouse: { x, y, button: button & 3, press: final === "M" && !move, ...(wheel ? { wheel } : {}), ...(move ? { move } : {}) } }, length: length };
   }
   if (final === "t") return { key: sizeReport(params), length: length };
+  if (final === "c" && params.startsWith("?")) {
+    const attributes = params.slice(1).split(";").filter((p) => p !== "").map(Number).filter((n) => Number.isFinite(n));
+    return { key: { name: "device-attributes", attributes: attributes }, length: length };
+  }
   // A position answer, `CSI row;col R` (kinoko never reads F3, whose modified form looks the same).
   if (final === "R") {
     const [row, col] = params.split(";").map(Number);
@@ -266,16 +272,17 @@ function csi(s: string): null | { key: Key; length: number } {
 }
 
 /**
- * Asks the terminal for its window and the screen, in pixels (XTWINOPS 14;2 and 15: foot, xterm,
- * kitty...). The answers come back on stdin as `CSI 4;h;w t` and `CSI 5;h;w t`; terminals that do
- * not know them stay silent.
+ * Asks the terminal for its window, screen and cell size, in pixels (XTWINOPS 14;2, 15 and 16:
+ * foot, xterm, kitty...). The answers come back on stdin as `CSI 4;h;w t`, `CSI 5;h;w t` and
+ * `CSI 6;h;w t`; terminals that do not know them stay silent.
  */
-export const SIZE_QUERY = "\x1b[14;2t\x1b[15t";
+export const SIZE_QUERY = "\x1b[14;2t\x1b[15t\x1b[16t";
 
 function sizeReport(params: string): Key {
   const [kind, height, width] = params.split(";").map(Number);
-  if ((kind !== 4 && kind !== 5) || !height || !width) return { name: "unknown" };
-  return { name: "size-report", size: { of: kind === 4 ? "window" : "screen", width, height } };
+  if ((kind !== 4 && kind !== 5 && kind !== 6) || !height || !width) return { name: "unknown" };
+  const of = kind === 4 ? "window" : kind === 5 ? "screen" : "cell";
+  return { name: "size-report", size: { of, width, height } };
 }
 
 /**
@@ -356,7 +363,7 @@ export class Term {
     process.stdin.on("data", this.#onData);
     process.stdout.on("resize", this.#onResize);
     // Bracketed paste on; kitty keyboard protocol level 1 (terminals without it ignore the push).
-    this.write(`\x1b[?2004h\x1b[>1u${SIZE_QUERY}`);
+    this.write(`\x1b[?2004h\x1b[>1u\x1b[c${SIZE_QUERY}`);
   }
 
   stop(): void {

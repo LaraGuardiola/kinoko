@@ -1223,6 +1223,12 @@ function tick(): Promise<void> {
   return new Promise((r) => setTimeout(r, 20));
 }
 
+/** Waits for an asynchronous drawing (a picture preview) to appear, up to ~400ms. */
+async function waitFor(check: () => boolean): Promise<void> {
+  // oxlint-disable-next-line no-await-in-loop -- polling is the point
+  for (let i = 0; i < 40 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
+}
+
 describe("pasted images", () => {
   const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7]);
   const shot: Image = { mime: "image/png", data: Buffer.from(PNG).toString("base64") };
@@ -1265,6 +1271,87 @@ describe("pasted images", () => {
     const sent = h.calls()[0]!.messages.at(-1)!;
     expect(sent.content).toBe("[Image #1] missing.png");
     expect(sent.images).toEqual([shot]);
+  });
+});
+
+describe("a picture the model reads", () => {
+  // 2x2 PNG (red, green / blue, yellow), small enough for a fast preview.
+  const B64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFUlEQVR4nAXBAQEAAACAEP9PF0JQGR7vBPykAXTzAAAAAElFTkSuQmCC";
+  const shot: Image = { mime: "image/png", data: B64 };
+  const viewTool: Tool = { name: "view", description: "", schema: {}, run: async () => ({ text: "read image shot.png", images: [shot] }) };
+  const turns: StreamEvent[][] = [
+    [{ type: "tool_call", call: { id: "v", name: "view", args: {} } }, { type: "done", stop: "tool_use" }],
+    [{ type: "text", delta: "nice" }, { type: "done", stop: "end" }],
+  ];
+  test("without Sixel it is drawn as coloured half blocks below the tool's block", async () => {
+    const h = await harness(turns, { tools: [viewTool], viewportRows: 20, viewportCols: 60 });
+    h.press("look\r");
+    await settle(h.agent);
+    await waitFor(() => h.out.join("").includes("▀"));
+    expect(h.out.join("")).toContain("\x1b[38;2;255;0;0m");
+    expect(h.out.join("")).toContain("▀");
+  });
+
+  test("on a Sixel terminal it sends the picture itself, sized in rows", async () => {
+    const h = await harness(turns, { tools: [viewTool], viewportRows: 20, viewportCols: 60 });
+    h.app.handleKey({ name: "device-attributes", attributes: [62, 4, 22, 28, 52] });
+    h.app.handleKey({ name: "size-report", size: { of: "cell", width: 11, height: 22 } });
+    h.press("look\r");
+    await settle(h.agent);
+    await waitFor(() => h.out.join("").includes("\x1bP0;1q"));
+    expect(h.out.join("")).toContain('\x1bP0;1q"1;1;2;2');
+    expect(h.out.join("")).toContain("$");
+  });
+
+  test("several image reads in one turn and a resumed session print in order without stalling", async () => {
+    const multiTool: Tool = {
+      name: "read",
+      description: "",
+      schema: {},
+      run: async (args) => ({ text: `read image ${String(args.path)}`, images: [shot] }),
+    };
+    const multiTurns: StreamEvent[][] = [
+      [
+        { type: "tool_call", call: { id: "v1", name: "read", args: { path: "a.png" } } },
+        { type: "tool_call", call: { id: "v2", name: "read", args: { path: "b.png" } } },
+        { type: "tool_call", call: { id: "v3", name: "read", args: { path: "c.png" } } },
+        { type: "done", stop: "tool_use" },
+      ],
+      [{ type: "text", delta: "all three look sharp" }, { type: "done", stop: "end" }],
+    ];
+    const h = await harness(multiTurns, { tools: [multiTool], viewportRows: 20, viewportCols: 60 });
+    h.app.handleKey({ name: "device-attributes", attributes: [62, 4, 22, 28, 52] });
+    h.app.handleKey({ name: "size-report", size: { of: "cell", width: 11, height: 22 } });
+    h.press("check shots\r");
+    await settle(h.agent);
+    await waitFor(() => h.out.join("").includes("all three look sharp"));
+    const joined = h.out.join("");
+    const a = joined.indexOf("a.png");
+    const b = joined.indexOf("b.png");
+    const c = joined.indexOf("c.png");
+    const reply = joined.indexOf("all three look sharp");
+    expect(a).toBeGreaterThan(-1);
+    expect(b).toBeGreaterThan(a);
+    expect(c).toBeGreaterThan(b);
+    expect(reply).toBeGreaterThan(c);
+    expect(joined.split("\x1bP0;1q").length - 1).toBe(3);
+
+    // Resuming a session with a picture followed by more messages must not stall either.
+    const r = await harness([], { viewportRows: 20, viewportCols: 60 });
+    r.app.handleKey({ name: "device-attributes", attributes: [62, 4, 22, 28, 52] });
+    r.app.replay(
+      [
+        { id: "m1", role: "user", content: "show me" },
+        { id: "m2", role: "assistant", content: "", toolCalls: [{ id: "t1", name: "read", args: { path: "a.png" } }] },
+        { id: "m3", role: "tool", toolCallId: "t1", content: "read image a.png", images: [shot] },
+        { id: "m4", role: "assistant", content: "after resume" },
+      ],
+      "resumed",
+    );
+    await waitFor(() => r.out.join("").includes("after resume"));
+    const replayed = r.out.join("");
+    expect(replayed.indexOf("\x1bP0;1q")).toBeGreaterThan(replayed.indexOf("a.png"));
+    expect(replayed.indexOf("after resume")).toBeGreaterThan(replayed.indexOf("\x1bP0;1q"));
   });
 });
 

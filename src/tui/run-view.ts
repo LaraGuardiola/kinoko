@@ -4,6 +4,8 @@
 // and, when the run ends, why it ended.
 
 import type { CompactProgress } from "../compact.ts";
+import { prepareImage } from "./image-display.ts";
+import type { ImageTarget } from "./image-display.ts";
 import type { AgentEvent, RunResult } from "../agent-events.ts";
 import type { Message } from "../types.ts";
 import { answeredNote } from "./approval.ts";
@@ -38,6 +40,8 @@ export interface RunViewOptions {
   giveBack: (text: string) => void;
   /** The line under the editor (cwd and branch): a tool may have changed it. */
   refreshPlace: () => void;
+  /** Where a picture returned by a tool is drawn: terminal capabilities, room and cell size. */
+  image: () => ImageTarget;
   render: () => void;
 }
 
@@ -200,6 +204,7 @@ export class RunView {
           this.#tool.aborted = e.output === ABORTED;
           if (e.diff !== undefined) this.#tool.diff = e.diff;
           if (e.code !== undefined) this.#tool.code = e.code;
+          if (e.images !== undefined && e.images.length > 0) this.#tool.images = e.images;
         }
         return;
       case "tool_end":
@@ -225,7 +230,7 @@ export class RunView {
         return;
       case "compacted":
         this.#compacting = undefined;
-        if (e.keep >= 0) marker.inform(`compacted · ${e.keep} message${e.keep === 1 ? "" : "s"} kept as they were`);
+        if (e.keep >= 0) marker.inform(`compacted · ${e.keep} message${e.keep === 1 ? "" : "s"} kept as they were`, 10_000);
         render();
         return;
       case "retry":
@@ -298,7 +303,20 @@ export class RunView {
     // The source reads the fold on every draw: a click redraws the printed blocks too. Its key
     // says which block a click lands on.
     const key = tool.id === undefined ? undefined : `tool:${tool.id}`;
+    const images = tool.images;
     scrollback.print("tool", toolBlock(tool, this.fullFor(tool.id), this.#opts.printColumns()), undefined, key, (w) => toolBlock(tool, this.fullFor(tool.id), w + 2));
+    if (images === undefined || images.length === 0) return;
+    scrollback.defer(async () => {
+      for (const image of images) {
+        try {
+          // oxlint-disable-next-line no-await-in-loop -- pictures must print in their order
+          const prepared = await prepareImage(image, this.#opts.image());
+          scrollback.printImageNow(prepared, scrollback.printedAny);
+        } catch {
+          // A picture that cannot be decoded is skipped; the tool's text still says what happened.
+        }
+      }
+    });
   }
 
   #finishRun(reason: RunResult["reason"], dropped: string[] | undefined, detail?: string): void {

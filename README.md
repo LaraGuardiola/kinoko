@@ -94,6 +94,10 @@ dropping a PNG, JPEG, GIF or WebP file path attaches that file. Each shows in th
 `[Image #N]`; on Enter, the images whose placeholders are still in the text go with the message
 (up to 3.75 MB each). The model must take images: a text-only engine answers with an error.
 
+When the model reads an image, the transcript shows a preview of it: the picture itself on a Sixel
+terminal (foot), coloured half-blocks elsewhere. Sixel is drawn at preview size; the rest of the
+block still folds on click.
+
 ## Modes
 
 - **`kinoko`** (no arguments) — the interactive one. Raw ANSI, no alternate screen, so your terminal scrollback

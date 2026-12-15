@@ -353,3 +353,29 @@ describe("a new width redraws the screen from what was printed", () => {
     expect(screen.split(` ${"█".repeat(30)}\r\n`).length - 1).toBeLessThan(10); // the screen's rows only
   });
 });
+describe("pictures printed above the region", () => {
+  test("printImage prints the sixel naturally, resyncs position when top is known, and redraws at a new width", () => {
+    let cols = 60;
+    const out: string[] = [];
+    const renderer = new Renderer({ write: (t) => out.push(t), columns: () => cols, rows: () => 15, now: () => 1000 });
+    renderer.update({ lines: [">"], row: 0, col: 2 });
+    renderer.flush();
+    renderer.printAbove("read picture");
+    renderer.printImage("\x1bP0;1qFAKE\x1b\\", 3, true);
+    const printed = out.at(-1)!;
+    expect(printed).toContain("\r\n \x1bP0;1qFAKE\x1b\\\r");
+    expect(printed).not.toContain("\x1b7");
+    renderer.position(9); // the region starts on row 9, after the text and the picture
+    out.length = 0;
+    renderer.printImage("\x1bP0;1qSECOND\x1b\\", 2, false);
+    expect(out.join("")).toContain("\x1b[6n"); // resyncs #top with the terminal's true row
+    renderer.position(11);
+    renderer.printAbove("after picture");
+    expect(renderer.rowAt(11)).toBe(" after picture");
+    cols = 40;
+    renderer.update({ lines: [">"], row: 0, col: 2 });
+    renderer.flush();
+    expect(out.at(-1)).toContain(" \x1bP0;1qFAKE\x1b\\\r");
+    expect(out.at(-1)).toContain("after picture");
+  });
+});

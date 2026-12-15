@@ -1403,3 +1403,36 @@ Deferred, for whenever an Anthropic model is actually needed:
 - Omarchy local panel: mushroom icon is now transparent and larger; verified with a screenshot.
 - NOT done: icon and SAVED section live in the cloned user plugin, not in Omarchy's stock plugin, so
   another machine gets the Kinoko record but not the custom mark/section without that clone.
+
+## fix/tui-batch: compact note, copy mark, image previews, wheel scroll (cleanup pass)
+- Kept the 10 s timed compacted marker (`fix/compaction-note-10s`).
+- Reverted `feat/copy-icon-double` (`📋` → `⧉`): terminals cannot scale a single-cell glyph up in place,
+  and an emoji looked out of place.
+- Reverted `fix/wheel-scroll`: sending `CSI 3T`/`CSI 3S` (SD/SU) shifts the screen buffer instead of
+  moving scrollback, desyncing the renderer and duplicating streamed output. Without an alternate
+  screen + virtual scrollback, mouse tracking for clicks/copying leaves wheel scrolling on `Shift + wheel`.
+- Fixed `feat/show-read-images` Sixel previews (split encoder into `src/tui/sixel.ts`, 228 lines;
+  `src/tui/image-display.ts`, 187 lines):
+  - Added the missing `$` (graphics carriage return) between colours in each 6-row Sixel band — without
+    it, every colour shifted horizontally by `width`, turning images monochrome and stretched wide.
+  - Replaced the grey-biased 6×6×6+40-grey fixed palette with an adaptive 256-colour median-cut palette
+    (range-midpoint splits) + Floyd-Steinberg dithering, transparent 0-bits (`P2=1`), trimmed trailing
+    empty columns, and no trailing `-` after the final band. Verified via independent Sixel decode
+    round-trip against ImageMagick (RMSE 0.032, exact 560×350 proportions, JPEG/WebP/GIF/PNG8 tested).
+  - Queried exact terminal cell pixel size via `CSI 16 t` (`SIZE_QUERY`), dropped the hardcoded `0.625`
+    foot scale fudge factor, and accounted for cell aspect ratio in the half-block fallback.
+  - Removed `\x1b7...\x1b8` + `"\r\n".repeat(rows)` in `Renderer.printImage` and `#redraw` (which broke
+    when a picture scrolled the bottom of the screen), letting Sixel advance the cursor naturally and
+    calling `requestPosition()` to keep `#top` synced; also fixed `#remember` history eviction for images.
+- Fixed a critical event-loop freeze in `src/tui/scrollback.ts`: while `#deferred` was draining an async
+  image preview, any subsequent `Scrollback.print(...)` (e.g. a second `read` image call in the same
+  turn, or following messages on session `replay`) queued `() => this.print(...)` instead of
+  `() => this.#printNow(...)`. Because `#deferred` stayed set while draining, the queued callback
+  re-enqueued itself on every microtask tick forever, pinning Bun at 100% CPU and freezing all TUI output
+  and stdin. Now calls `#printNow` directly (still honoring `#held` for `/shell`), resolves `gap` at
+  print time, and is covered by a multi-image + replay regression test.
+- Raised Sixel preview bounds to 900×540 / 22 rows (still capped by transcript width) so widescreen
+  screenshots use more of the window cleanly.
+- `bun run check` green (627 tests, 0 warnings); binary rebuilt and installed at `~/.local/bin/kinoko`.
+- NOT done: normal wheel scrolling without `Shift` (would require either disabling mouse clicks outside
+  the menu or switching to an alternate screen with a virtual scrollback buffer).

@@ -35,6 +35,8 @@ import { ExtensionsMenu } from "./extensions-menu.ts";
 import type { Apply } from "./extensions-menu.ts";
 import { FilePicker } from "./files.ts";
 import { ImageRegistry, clipboardImage } from "./images.ts";
+import { prepareImage } from "./image-display.ts";
+import type { ImageTarget } from "./image-display.ts";
 import { jobsLabel } from "./jobs-view.ts";
 import { actionFor } from "./keys.ts";
 import { Marker } from "./marker.ts";
@@ -113,6 +115,10 @@ export class App {
   #extStatus: string | undefined;
   /** The engine's own tokens/s, from its /metrics (only local endpoints are asked). */
   #backend: BackendStats | undefined;
+  /** The terminal's pixel metrics and whether it supports Sixel (from its reports). */
+  #windowPixels: { width: number; height: number } | undefined;
+  #cellPixels: { width: number; height: number } | undefined;
+  #sixel = false;
 
   constructor(opts: AppOptions) {
     this.#agent = opts.agent;
@@ -150,6 +156,7 @@ export class App {
       sideOn: () => this.#sideOn,
       giveBack: (text) => this.#input.takeBack([text]),
       refreshPlace: () => this.#refreshPlace(),
+      image: () => this.#imageTarget(),
       render,
     });
     this.#agent.on((e) => this.#run.onEvent(e));
@@ -310,11 +317,41 @@ export class App {
   /** A resumed session: its conversation goes to the scrollback, and the context counter is back. */
   replay(messages: Message[], note: string): void {
     this.#scrollback.print("system", note);
-    for (const block of replayBlocks(messages, this.#printCols, (id) => this.#run.fullFor(id))) this.#scrollback.print(block.kind, block.text, undefined, block.key, block.render && ((w) => block.render!(w + 2)));
+    for (const block of replayBlocks(messages, this.#printCols, (id) => this.#run.fullFor(id))) {
+      this.#scrollback.print(block.kind, block.text, undefined, block.key, block.render && ((w) => block.render!(w + 2)));
+      if (block.images !== undefined && block.images.length > 0) this.#deferImages(block.images);
+    }
     this.#images.startAfter(messages.reduce((n, m) => n + (m.images?.length ?? 0), 0));
     this.#side.history(messages);
     this.#run.count(messages);
     this.render();
+  }
+
+  /** A picture from a resumed session's tool result: prepared and printed behind its block. */
+  #deferImages(images: Message["images"]): void {
+    if (images === undefined) return;
+    this.#scrollback.defer(async () => {
+      for (const image of images) {
+        try {
+          // oxlint-disable-next-line no-await-in-loop -- pictures must print in their order
+          const prepared = await prepareImage(image, this.#imageTarget());
+          this.#scrollback.printImageNow(prepared, this.#scrollback.printedAny);
+        } catch {
+          // skip a picture that cannot be decoded
+        }
+      }
+    });
+  }
+
+  /** How a picture is drawn: terminal capabilities, room in the transcript, and cell size. */
+  #imageTarget(): ImageTarget {
+    const termCols = this.#viewportCols ?? 80;
+    const termRows = (this.#viewportRows ?? 23) + 1;
+    const cell = this.#cellPixels;
+    const px = this.#windowPixels;
+    const cellWidth = cell ? cell.width : px ? Math.max(4, px.width / termCols) : 10;
+    const cellHeight = cell ? cell.height : px ? Math.max(6, px.height / termRows) : 20;
+    return { cols: this.#printCols ?? termCols, sixel: this.#sixel, cellWidth, cellHeight };
   }
 
   /** Prints the startup panel above the region; what follows it is spaced like any other block. */
@@ -407,8 +444,16 @@ export class App {
   handleKey(key: Key): void {
     if (this.#scrollback.held) return; // the shell has the keyboard (a stray SIGINT included)
     // The terminal answering the size query: the side panel may come or go.
-    if (key.name === "size-report" || key.name === "cursor-report") {
-      if (key.size) this.#side.size(key.size);
+    if (key.name === "size-report" || key.name === "cursor-report" || key.name === "device-attributes") {
+      if (key.size) {
+        const { of, width, height } = key.size;
+        if (of === "cell") this.#cellPixels = { width, height };
+        else {
+          this.#side.size({ of, width });
+          if (of === "window") this.#windowPixels = { width, height };
+        }
+      }
+      if (key.attributes !== undefined) this.#sixel = key.attributes.includes(4);
       if (key.at) this.#renderer.position(key.at.row);
       this.#renderer.update(this.#state());
       this.#renderer.flush();
