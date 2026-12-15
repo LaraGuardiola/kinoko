@@ -2181,63 +2181,49 @@ describe("/profile", () => {
 const band = (chunk: string): number[] => chunk.split("\r\n").filter((row) => row.includes(STYLE.bgOk)).map((row) => visibleLength(row.replace(ANSI, "")));
 
 describe("psychedelic reading rules in the app", () => {
-  test("bars bloom only during prompt prefill (never while thinking) and fade back to amanita red", async () => {
-    let releasePrefill!: () => void;
-    let releaseThinking!: () => void;
-    const prefillGate = new Promise<void>((r) => (releasePrefill = r));
-    const thinkGate = new Promise<void>((r) => (releaseThinking = r));
+  test("bars bloom only while reading the initial prompt, fade back to red on first token, and stay red on later tool rounds", async () => {
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const firstGate = new Promise<void>((r) => (releaseFirst = r));
+    const secondGate = new Promise<void>((r) => (releaseSecond = r));
+    let turn = 0;
+    const echoTool: Tool = { name: "echo", description: "", schema: {}, run: async () => "ok" };
     const provider: Provider = {
       async *stream() {
-        yield { type: "progress", done: 1000, total: 10000 };
-        await prefillGate;
-        yield { type: "thinking", delta: "let me think..." };
-        await thinkGate;
-        yield { type: "text", delta: "ready" };
-        yield { type: "done", stop: "end" };
+        turn++;
+        if (turn === 1) {
+          await firstGate;
+          yield { type: "thinking", delta: "planning..." };
+          yield { type: "tool_call", call: { id: "t1", name: "echo", args: {} } };
+          yield { type: "done", stop: "tool_use" };
+        } else {
+          await secondGate;
+          yield { type: "text", delta: "all done" };
+          yield { type: "done", stop: "end" };
+        }
       },
     };
-    const agent = new Agent({ provider, model: "local", system: "", tools: [], maxTurns: 5, maxCost: 10 });
+    const agent = new Agent({ provider, model: "local", system: "", tools: [echoTool], maxTurns: 5, maxCost: 10 });
     const out: string[] = [];
     const app = new App({ agent, write: (t) => out.push(t), model: "local", contextWindow: 1000, viewportRows: 20, viewportCols: 50 });
     app.render();
     for (const ch of "hi\r") app.feed(ch);
-    // While prefill progress is active, the bars bloom into multiple truecolor shades.
-    await new Promise((r) => setTimeout(r, 120));
+    // Turn 1 before first token: bars bloom into multiple truecolor shades.
+    await new Promise((r) => setTimeout(r, 140));
     out.length = 0;
     app.render();
     const rgbSgr = new RegExp(`${String.fromCharCode(27)}\\[38;2;\\d+;\\d+;\\d+m`, "g");
     expect(new Set(out.join("").match(rgbSgr) ?? []).size).toBeGreaterThan(8);
-    // Once thinking starts, the bars dissolve back to amanita red even while still thinking.
-    releasePrefill();
-    await new Promise((r) => setTimeout(r, 660));
+    // Once turn 1 yields its first token and moves to turn 2 (waiting on secondGate), the bars fade
+    // back to amanita red and do NOT re-trigger for turn 2.
+    releaseFirst();
+    await new Promise((r) => setTimeout(r, 680));
     out.length = 0;
     app.render();
     expect(out.join("")).toContain(`${STYLE.amanita}${"─".repeat(48)}${STYLE.reset}`);
-    releaseThinking();
+    expect(new Set(out.join("").match(rgbSgr) ?? []).size).toBeLessThanOrEqual(2);
+    releaseSecond();
     await settle(agent);
-
-    // A turn with no prefill (cached prompt -> straight to thinking) stays plain red throughout.
-    let releaseCached!: () => void;
-    const cachedGate = new Promise<void>((r) => (releaseCached = r));
-    const cachedProvider: Provider = {
-      async *stream() {
-        await cachedGate;
-        yield { type: "thinking", delta: "thinking..." };
-        yield { type: "text", delta: "done" };
-        yield { type: "done", stop: "end" };
-      },
-    };
-    const cachedAgent = new Agent({ provider: cachedProvider, model: "local", system: "", tools: [], maxTurns: 5, maxCost: 10 });
-    const cachedOut: string[] = [];
-    const cachedApp = new App({ agent: cachedAgent, write: (t) => cachedOut.push(t), model: "local", contextWindow: 1000, viewportRows: 20, viewportCols: 50 });
-    cachedApp.render();
-    for (const ch of "hi\r") cachedApp.feed(ch);
-    await new Promise((r) => setTimeout(r, 120));
-    cachedOut.length = 0;
-    cachedApp.render();
-    expect(new Set(cachedOut.join("").match(rgbSgr) ?? []).size).toBeLessThanOrEqual(2);
-    releaseCached();
-    await settle(cachedAgent);
   });
 });
 

@@ -1,6 +1,6 @@
-// Psychedelic input rules while the engine is reading the prompt (prefill -> first_token):
-// both red bars bloom into a flowing multi-harmonic spectrum and dissolve smoothly back to
-// amanita red once reading ends. Pure colour math; the frame comes from the clock.
+// Psychedelic input rules while the model reads the initial prompt of a run (before its first
+// output token): both red bars bloom into a flowing multi-harmonic spectrum and dissolve smoothly
+// back to amanita red once work begins. Pure colour math; the frame comes from the clock.
 
 import { ANSI, ESC } from "./style.ts";
 
