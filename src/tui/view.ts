@@ -10,6 +10,7 @@ import { fenceOpener, isClosing, mathOpener, renderMarkdown } from "./markdown.t
 import { ANSI, clipAnsi, visibleLength, wrapAnsi, wrapWords } from "./style.ts";
 import { pulseDot, toolHead } from "./tools.ts";
 import { modelName } from "../prompt.ts";
+import type { Image } from "../types.ts";
 
 export { wrapAnsi } from "./style.ts";
 
@@ -30,6 +31,8 @@ export interface ToolView {
   diff?: string;
   /** A finished write's content: drawn as a code panel, folded until a click. */
   code?: string;
+  /** Pictures a tool returned (the read tool's image): shown below the block. */
+  images?: Image[];
 }
 
 export interface QueuedView {

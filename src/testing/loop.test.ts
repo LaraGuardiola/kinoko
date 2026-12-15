@@ -1,5 +1,6 @@
 import { expect, test, describe } from "bun:test";
 import { Agent } from "../loop";
+import type { AgentEvent } from "../agent-events.ts";
 import type { Message, StreamEvent, Tool, Provider as RealProvider } from "../types";
 
 describe("Agent loop with abort, steer and follow-up", () => {
@@ -296,10 +297,14 @@ describe("Agent loop with abort, steer and follow-up", () => {
       },
     } as unknown as RealProvider;
     const agent = new Agent({ provider, model: "t", system: "", tools: [view], maxTurns: 10, maxCost: 100 });
+    const events: AgentEvent[] = [];
+    agent.on((e) => events.push(e));
     await agent.prompt("what is it?");
     const result = agent.messages.find((m: Message) => m.role === "tool");
     expect(result?.content).toBe("a cat, 640×480");
     expect(result?.images).toEqual([shot]);
+    const output = events.find((e) => e.type === "tool_output");
+    expect(output?.type === "tool_output" ? output.images : undefined).toEqual([shot]);
   });
 
   test("a system prompt per model: after setModel the next request carries the new model's prompt", async () => {

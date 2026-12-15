@@ -1223,6 +1223,12 @@ function tick(): Promise<void> {
   return new Promise((r) => setTimeout(r, 20));
 }
 
+/** Waits for an asynchronous drawing (a picture preview) to appear, up to ~400ms. */
+async function waitFor(check: () => boolean): Promise<void> {
+  // oxlint-disable-next-line no-await-in-loop -- polling is the point
+  for (let i = 0; i < 40 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
+}
+
 describe("pasted images", () => {
   const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7]);
   const shot: Image = { mime: "image/png", data: Buffer.from(PNG).toString("base64") };
@@ -1265,6 +1271,36 @@ describe("pasted images", () => {
     const sent = h.calls()[0]!.messages.at(-1)!;
     expect(sent.content).toBe("[Image #1] missing.png");
     expect(sent.images).toEqual([shot]);
+  });
+});
+
+describe("a picture the model reads", () => {
+  // 2x2 PNG (red, green / blue, yellow), small enough for a fast preview.
+  const B64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFUlEQVR4nAXBAQEAAACAEP9PF0JQGR7vBPykAXTzAAAAAElFTkSuQmCC";
+  const shot: Image = { mime: "image/png", data: B64 };
+  const viewTool: Tool = { name: "view", description: "", schema: {}, run: async () => ({ text: "read image shot.png", images: [shot] }) };
+  const turns: StreamEvent[][] = [
+    [{ type: "tool_call", call: { id: "v", name: "view", args: {} } }, { type: "done", stop: "tool_use" }],
+    [{ type: "text", delta: "nice" }, { type: "done", stop: "end" }],
+  ];
+  test("without Sixel it is drawn as coloured half blocks below the tool's block", async () => {
+    const h = await harness(turns, { tools: [viewTool], viewportRows: 20, viewportCols: 60 });
+    h.press("look\r");
+    await settle(h.agent);
+    await waitFor(() => h.out.join("").includes("▀"));
+    expect(h.out.join("")).toContain("\x1b[38;2;255;0;0m");
+    expect(h.out.join("")).toContain("▀");
+  });
+
+  test("on a Sixel terminal it sends the picture itself, sized in rows", async () => {
+    const h = await harness(turns, { tools: [viewTool], viewportRows: 20, viewportCols: 60 });
+    h.app.handleKey({ name: "device-attributes", attributes: [62, 4, 22, 28, 52] });
+    h.app.handleKey({ name: "size-report", size: { of: "window", width: 1000, height: 700 } });
+    h.press("look\r");
+    await settle(h.agent);
+    await waitFor(() => h.out.join("").includes("\x1bPq"));
+    expect(h.out.join("")).toContain('\x1bPq"1;1;');
+    expect(h.out.join("")).toContain("\x1b8");
   });
 });
 

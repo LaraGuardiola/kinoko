@@ -84,4 +84,14 @@ describe("replaying a resumed session", () => {
     expect(strip(tool!.text)).toContain("-old");
     expect(strip(tool!.text)).toContain("+new");
   });
+
+  test("a tool's image is carried with its block for the transcript to draw", () => {
+    const shot = { mime: "image/png", data: "SU1H" };
+    const messages: Message[] = [
+      { id: "a", role: "assistant", content: "", toolCalls: [{ id: "r", name: "read", args: { path: "shot.png" } }] },
+      { id: "t", role: "tool", toolCallId: "r", content: "read image shot.png", images: [shot] },
+    ];
+    const tool = replayBlocks(messages, 60).find((b) => b.kind === "tool");
+    expect(tool?.images).toEqual([shot]);
+  });
 });

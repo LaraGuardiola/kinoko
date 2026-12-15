@@ -353,3 +353,25 @@ describe("a new width redraws the screen from what was printed", () => {
     expect(screen.split(` ${"█".repeat(30)}\r\n`).length - 1).toBeLessThan(10); // the screen's rows only
   });
 });
+describe("pictures printed above the region", () => {
+  test("printImage saves and restores the cursor, moves down its rows, and redraws at a new width", () => {
+    let cols = 60;
+    const out: string[] = [];
+    const renderer = new Renderer({ write: (t) => out.push(t), columns: () => cols, rows: () => 11, now: () => 1000 });
+    renderer.update({ lines: [">"], row: 0, col: 2 });
+    renderer.flush();
+    renderer.printAbove("read picture");
+    renderer.printImage("\x1bPqFAKE\x1b\\", 3, true);
+    const printed = out.at(-1)!;
+    expect(printed).toContain("\x1b7\x1bPqFAKE\x1b\\\x1b8\r\n\r\n\r\n");
+    expect(printed).toContain("\r\n\r\n\r\n"); // the blank gap plus three rows
+    renderer.position(9); // the region starts on row 9, after the text and the picture
+    renderer.printAbove("after picture");
+    expect(renderer.rowAt(9)).toBe(" after picture");
+    cols = 40;
+    renderer.update({ lines: [">"], row: 0, col: 2 });
+    renderer.flush();
+    expect(out.at(-1)).toContain("\x1b7\x1bPqFAKE\x1b\\\x1b8");
+    expect(out.at(-1)).toContain("after picture");
+  });
+});
