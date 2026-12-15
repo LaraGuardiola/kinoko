@@ -1639,6 +1639,24 @@ describe("the mouse in the menu", () => {
   });
 });
 
+describe("normal wheel scrolling", () => {
+  test("on foot the wheel scrolls the native scrollback with SD/SU; other terminals keep theirs", async () => {
+    const h = await harness([], { viewportRows: 20, viewportCols: 60 });
+    h.out.length = 0;
+    const wheel = (direction: "up" | "down"): void =>
+      h.app.handleKey({ name: "mouse", mouse: { x: 1, y: 1, button: direction === "up" ? 64 : 65, press: true, wheel: direction } });
+    wheel("up");
+    expect(h.out.join("")).not.toContain("\x1b[3T"); // unknown terminal: no escape guesses
+    h.app.handleKey({ name: "device-attributes", attributes: [62, 4, 22, 28, 52] });
+    h.out.length = 0;
+    wheel("up");
+    expect(h.out.join("")).toContain("\x1b[3T");
+    h.out.length = 0;
+    wheel("down");
+    expect(h.out.join("")).toContain("\x1b[3S");
+  });
+});
+
 describe("a click on a code block's mark", () => {
   test("copies that block (OSC 52); a click anywhere else copies nothing", async () => {
     // No clipboard tool: the test must not write to this machine's clipboard.

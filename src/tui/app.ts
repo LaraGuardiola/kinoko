@@ -118,6 +118,7 @@ export class App {
   /** The terminal's window size in pixels and whether it supports Sixel (from its reports). */
   #windowPixels: { width: number; height: number } | undefined;
   #sixel = false;
+  /** The terminal is foot: its SU/SD escapes scroll the native scrollback view. */
   #foot = false;
 
   constructor(opts: AppOptions) {
@@ -459,7 +460,8 @@ export class App {
     }
     if (key.name === "mouse") {
       if (this.#mouse) this.#slash.mouse(key);
-      else if (key.mouse?.press && key.mouse.button === 0 && key.mouse.wheel === undefined) this.#clickBlock(key.mouse.x, key.mouse.y);
+      else if (key.mouse?.wheel !== undefined) this.#scrollHistory(key.mouse.wheel);
+      else if (key.mouse?.press && key.mouse.button === 0) this.#clickBlock(key.mouse.x, key.mouse.y);
       return;
     }
     // An approval waiting takes its keys first (Esc denies it); ctrl-c still aborts the run.
@@ -690,6 +692,12 @@ export class App {
     this.#editor.clear();
     this.#pages.openJobs();
     return true;
+  }
+
+  /** Normal wheel scroll: foot scrolls its native scrollback with SD/SU (CSI T/S), 3 lines a notch. */
+  #scrollHistory(wheel: "up" | "down"): void {
+    if (!this.#foot) return; // other terminals keep their own scrollback; Shift still lets them scroll it
+    this.#write(wheel === "up" ? "\x1b[3T" : "\x1b[3S");
   }
 
   /** A click on printed content: the jobs label, a block's fold, or a code block's 📋 copy. */
