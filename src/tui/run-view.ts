@@ -225,7 +225,7 @@ export class RunView {
         return;
       case "compacted":
         this.#compacting = undefined;
-        if (e.keep >= 0) marker.inform(`compacted · ${e.keep} message${e.keep === 1 ? "" : "s"} kept as they were`);
+        if (e.keep >= 0) marker.inform(`compacted · ${e.keep} message${e.keep === 1 ? "" : "s"} kept as they were`, 10_000);
         render();
         return;
       case "retry":
