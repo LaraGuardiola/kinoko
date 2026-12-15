@@ -38,6 +38,7 @@ import { userHome } from "./home.ts";
 import { shell, userShellArgv } from "./shell.ts";
 import { VERSION } from "./version.ts";
 import { queueOmarchyUsage } from "./omarchy.ts";
+import { installOmarchyIcon } from "./omarchy-icon.ts";
 
 /** Text to stdout, everything else (thinking, tool activity, timing) to stderr. */
 function print(agent: Agent): void {
@@ -76,6 +77,19 @@ function print(agent: Agent): void {
 // `kinoko --version`: what is installed, and nothing else.
 if (process.argv[2] === "--version" || process.argv[2] === "-v") {
   process.stdout.write(`kinoko ${VERSION}\n`);
+  process.exit(0);
+}
+
+// `kinoko --install-omarchy-icon`: place the mushroom icon in Omarchy's Agents plugin (used by install.sh).
+if (process.argv[2] === "--install-omarchy-icon") {
+  const result = await installOmarchyIcon({ allowClone: true });
+  if (result.installed.length > 0) {
+    process.stdout.write(`Installed Omarchy Agents icon to ${result.installed.join(", ")}\n`);
+  } else if (result.unchanged.length > 0) {
+    process.stdout.write(`Omarchy Agents icon already up to date (${result.unchanged.join(", ")})\n`);
+  } else if (result.note) {
+    process.stderr.write(`kinoko: ${result.note}\n`);
+  }
   process.exit(0);
 }
 

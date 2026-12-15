@@ -1460,3 +1460,27 @@ Deferred, for whenever an Anthropic model is actually needed:
   initial prompt. Version 0.5.1 in `package.json` and `CHANGELOG.md`; `bun run check` green (631
   tests); rebuilt and reinstalled `~/.local/bin/kinoko`.
 - NOT done: no protocol version change (none needed); the release workflow builds the five binaries.
+
+## feat/omarchy-icon: bundle and install the Omarchy Agents mushroom icon
+- Added `assets/kinoko.svg` (the transparent, tightly cropped mushroom mark from the Omarchy plugin)
+  and `src/svg.d.ts`, imported as text into `src/omarchy-icon.ts` so the compiled `kinoko` binary
+  carries the SVG directly with no extra release asset or download.
+- `src/omarchy-icon.ts` (`installOmarchyIcon`): when Omarchy is present for the user, places
+  `assets/kinoko.svg` atomically (skipping writes when already identical) into every user plugin
+  cloned from `omarchy.agents` (and into a writable stock `omarchy.agents` dir if any). With
+  `allowClone: true` (install time), if no user clone exists yet and stock `omarchy.agents` is
+  read-only, runs `omarchy plugin clone omarchy.agents` asynchronously (with timeout and
+  AbortSignal) before writing the icon, returning a non-fatal note if cloning cannot run (e.g.
+  headless).
+- Wired `kinoko --install-omarchy-icon` in `src/main.ts`, called on Linux from `install.sh` (with
+  `|| true` so installs never fail), and wired non-cloning icon sync into `publishOmarchyUsage` in
+  `src/omarchy.ts` so local rebuilds/startups keep existing clones up to date too.
+- Tests: `src/testing/omarchy-icon.test.ts` (7 tests) + publish sync test in
+  `src/testing/omarchy.test.ts`. `bun run check` green (639 tests, 0 warnings); binary rebuilt,
+  reinstalled at `~/.local/bin/kinoko`, and `install.sh` verified end-to-end against a local HTTP
+  server.
+- NOT done: no Omarchy panel UI changes (such as the SAVED ONLINE API section), only the icon asset
+  and its placement.
+- Assumptions: on a fresh Omarchy install with only the root-owned stock `omarchy.agents`, cloning
+  it via `omarchy plugin clone omarchy.agents` during `install.sh` is the sanctioned user-writable
+  way to display `assets/kinoko.svg` without requiring `sudo`.

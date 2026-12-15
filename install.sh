@@ -70,6 +70,9 @@ mkdir -p "$DIR"
 chmod 755 "$tmp/kinoko"
 mv -f "$tmp/kinoko" "$DIR/kinoko"
 echo "Installed $("$DIR/kinoko" --version) to $DIR/kinoko"
+if [ "$os" = linux ]; then
+  "$DIR/kinoko" --install-omarchy-icon || true
+fi
 
 case ":$PATH:" in
   *":$DIR:"*)
