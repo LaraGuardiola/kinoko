@@ -18,7 +18,7 @@ export const ROOT: MenuItem[] = [
   { name: "profile", description: "Switch profile: Amanita, Shiitake, Psilocybe, Morchella, Cordyceps, Mycena" },
   { name: "jobs", description: "Background shells: what runs, its window, stop one" },
   { name: "shell", description: "Your shell, here: run anything (sudo too), exit comes back" },
-  { name: "copy", description: "Copy a code block from the replies (or click its ⧉)" },
+  { name: "copy", description: "Copy a code block from the replies (or click its 📋)" },
   { name: "new", description: "Start a new session: empty context, same model" },
   { name: "clear", description: "Clear the screen (the context stays)" },
   { name: "compact", description: "Summarize the history now" },
@@ -147,8 +147,8 @@ const KEYS: Array<[string, string]> = [
   ["/", "Open the menu below; type to narrow it, arrows and Enter to choose"],
   ["!command", "Run it in your shell, here (sudo asks as usual); its output stays above"],
   ["@", "Reference a file: lists the directory as you type; arrows, Tab or Enter to complete"],
-  ["Click a block", "Expand or collapse it (tool output, a code block); ⧉ copies code"],
-  ["Click ⧉", "Copy the code block (the mouse is kinoko's)"],
+  ["Click a block", "Expand or collapse it (tool output, a code block); 📋 copies code"],
+  ["Click 📋", "Copy the code block (the mouse is kinoko's)"],
   ["Shift + wheel / drag", "The terminal's: scroll the history, select text"],
 ];
 

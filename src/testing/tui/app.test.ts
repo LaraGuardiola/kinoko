@@ -1620,8 +1620,8 @@ describe("a click on a code block's mark", () => {
       const copied = (): string[] => h.out.filter((s) => s.startsWith("\x1b]52;c;")).map((s) => Buffer.from(s.slice(7, -1), "base64").toString());
       const click = (x: number, y: number): void => h.app.handleKey({ name: "mouse", mouse: { x, y, button: 0, press: true } });
       for (let y = 1; y <= 30; y++) for (let x = 1; x <= 60; x++) click(x, y);
-      // Each mark has three cells that take a click (it and one either side): both blocks, three times.
-      expect(copied().toSorted()).toEqual([...Array(3).fill("const a = 1;"), ...Array(3).fill("ls -la")].toSorted());
+      // Each double-wide mark takes four cells of clicks (both its cells and one either side): both blocks, four times.
+      expect(copied().toSorted()).toEqual([...Array(4).fill("const a = 1;"), ...Array(4).fill("ls -la")].toSorted());
       // The note only informs: cream, no inverse background.
       h.app.render();
       await new Promise((resolve) => setTimeout(resolve, 40));
