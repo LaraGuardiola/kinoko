@@ -14,8 +14,8 @@ const ESC = "\x1b[";
 const RESET = `${ESC}0m`;
 const PANEL = `${ESC}48;2;36;38;52m`;
 const LABEL = `${ESC}3m${ESC}38;2;150;156;182m`;
-/** The copy mark after the language: a click on it copies the block (the phone app's: a tap). Double width. */
-export const COPY = "📋";
+/** The copy mark after the language: a click on it copies the block (the phone app's: a tap). */
+export const COPY = "⧉";
 
 /**
  * The blocks drawn lately, for a click on a mark: each one's code and the text of its first rows
@@ -279,7 +279,7 @@ export function drawnBlock(drawn: string[], opts: { lang: string; width: number;
 const FORMULA = `${ESC}38;2;238;222;186m`; // cream, like kinoko's own text accents
 
 /** A display formula as LaTeX sets it: centred on the text in cream, no panel; the Math label and
- *  its 📋 above it on the right, so a click (or /copy) copies the TeX. */
+ *  its ⧉ above it on the right, so a click (or /copy) copies the TeX. */
 export function formulaBlock(drawn: string[], opts: { width: number; code: string }): string[] {
   const w = Math.max(...drawn.map(visibleLength));
   const left = " ".repeat(Math.max(2, Math.floor((opts.width - w) / 2)));
@@ -289,13 +289,12 @@ export function formulaBlock(drawn: string[], opts: { width: number; code: strin
   return rows;
 }
 
-/** The language's name in the top-right corner, then 📋: /copy copies the block. A padding row above
+/** The language's name in the top-right corner, then ⧉: /copy copies the block. A padding row above
  *  it keeps it off the pane's top edge. */
 function label(lang: string, inner: number): string {
   const name = languageName(lang);
   const named = name === "" ? " " : `${LABEL}${name}${RESET} `;
-  const used = visibleLength(name) + 1 + visibleLength(COPY);
-  return `${" ".repeat(Math.max(0, inner - used))}${named}${MARK}${COPY}${RESET}`;
+  return `${" ".repeat(Math.max(0, inner - name.length - 2))}${named}${MARK}${COPY}${RESET}`;
 }
 
 /**

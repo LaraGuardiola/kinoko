@@ -1,22 +1,20 @@
 // Pictures in the terminal: when the model reads an image, the TUI draws a preview of it.
-// Terminals that support Sixel (foot, xterm, ...) get the picture itself, encoded here from the
-// resized pixels; the others get coloured upper-half blocks, which work anywhere with truecolor.
-// Decoding and resizing use Bun.Image; the PNG it produces is decoded here so no runtime
-// dependency is added.
+// Terminals that support Sixel (foot, xterm, ...) get the picture itself (see sixel.ts);
+// the others get coloured upper-half blocks, which work anywhere with truecolor. Decoding and
+// resizing use Bun.Image; the PNG it produces is decoded here so no runtime dependency is added.
 
 import { inflateSync } from "node:zlib";
 import type { Image } from "../types.ts";
+import { encodeSixel } from "./sixel.ts";
 
 export interface ImageTarget {
   /** Columns the transcript has room for. */
   cols: number;
   /** Sixel is available on this terminal. */
   sixel: boolean;
-  /** Approximate size of one character cell, in terminal pixels (for Sixel sizing). */
+  /** Size of one character cell, in terminal pixels (from CSI 16 t or window size). */
   cellWidth: number;
   cellHeight: number;
-  /** Rendered terminal pixels per Sixel pixel (foot draws them small; others 1:1). */
-  sixelScale: number;
 }
 
 export type PreparedImage =
@@ -24,10 +22,10 @@ export type PreparedImage =
   | { kind: "blocks"; lines: string[]; rows: number };
 
 const BG = [26, 28, 40] as const;
-/** Largest image we draw in Sixel pixels: a preview, not a window-sized picture. */
-const SIXEL_MAX_WIDTH = 400;
-const SIXEL_MAX_HEIGHT = 360;
-const SIXEL_MAX_ROWS = 14;
+/** Largest image we draw in Sixel pixels: a crisp preview, not a full-window picture. */
+const SIXEL_MAX_WIDTH = 560;
+const SIXEL_MAX_HEIGHT = 420;
+const SIXEL_MAX_ROWS = 16;
 /** Largest half-block grid, in cells (1 pixel each across, 2 down). */
 const BLOCK_MAX_COLS = 72;
 const BLOCK_MAX_ROWS = 20;
@@ -143,87 +141,16 @@ export function halfBlocks(width: number, height: number, data: Uint8Array): str
   return lines;
 }
 
-const CUBE = [0, 51, 102, 153, 204, 255];
-const GRAYS = Array.from({ length: 40 }, (_, i) => Math.round((i / 39) * 255));
-const PERCENT = (v: number): number => Math.round((v * 100) / 255);
-
-/** 0..255 palette colour: 216-colour RGB cube, then 40 greys. */
-function paletteColor(index: number): [number, number, number] {
-  if (index < 216) return [CUBE[Math.floor(index / 36)]!, CUBE[Math.floor(index / 6) % 6]!, CUBE[index % 6]!];
-  const g = GRAYS[index - 216]!;
-  return [g, g, g];
-}
-
-/** The palette index closest to an RGB pixel (cube or grey, whichever is nearer). */
-function quantize(r: number, g: number, b: number): number {
-  const cr = CUBE[Math.round(r / 51)]!;
-  const cg = CUBE[Math.round(g / 51)]!;
-  const cb = CUBE[Math.round(b / 51)]!;
-  const cube = Math.round(r / 51) * 36 + Math.round(g / 51) * 6 + Math.round(b / 51);
-  const glow = Math.round(((r * 0.299 + g * 0.587 + b * 0.114) / 255) * 39);
-  const gray = GRAYS[glow]!;
-  const ce = (r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2;
-  const ge = (r - gray) ** 2 + (g - gray) ** 2 + (b - gray) ** 2;
-  return ge < ce ? 216 + glow : cube;
-}
-
-/** Sixel run-length encoding of a band's bits for one colour. */
-function sixelBits(bits: string): string {
-  let out = "";
-  for (let i = 0; i < bits.length; ) {
-    let j = i + 1;
-    while (j < bits.length && bits[j] === bits[i]) j++;
-    const run = j - i;
-    const ch = bits[i]!;
-    if (run >= 4) {
-      for (let left = run; left > 0; left -= 255) out += `!${Math.min(255, left)}${ch}`;
-    } else {
-      out += ch.repeat(run);
-    }
-    i = j;
-  }
-  return out;
-}
-
-/** Encode RGBA pixels as a Sixel escape sequence (palette 216 cube + 40 greys). */
+/** Encode RGBA pixels as a Sixel escape sequence (adaptive 256-colour palette + dithering). */
 export function sixel(width: number, height: number, data: Uint8Array): string {
-  const pixels = new Uint8Array(width * height);
-  const used = new Set<number>();
+  const flat = new Uint8Array(width * height * 3);
   for (let i = 0; i < width * height; i++) {
     const [r, g, b] = rgb(data, i * 4);
-    const index = quantize(r, g, b);
-    pixels[i] = index;
-    used.add(index);
+    flat[i * 3] = r;
+    flat[i * 3 + 1] = g;
+    flat[i * 3 + 2] = b;
   }
-  let out = `\x1bPq"1;1;${width};${height}`;
-  for (const index of used) {
-    const [r, g, b] = paletteColor(index);
-    out += `#${index};2;${PERCENT(r)};${PERCENT(g)};${PERCENT(b)}`;
-  }
-  for (let y = 0; y < height; y += 6) {
-    const band = new Map<number, string[]>();
-    for (let x = 0; x < width; x++) {
-      const bitsByColor = new Map<number, number[]>();
-      for (let dy = 0; dy < 6; dy++) {
-        const yy = y + dy;
-        if (yy >= height) break;
-        const index = pixels[yy * width + x]!;
-        let bits = bitsByColor.get(index);
-        if (bits === undefined) bitsByColor.set(index, (bits = []));
-        bits.push(dy);
-      }
-      for (const [index, ys] of bitsByColor) {
-        let chars = band.get(index);
-        if (chars === undefined) band.set(index, (chars = Array.from({ length: width }, () => "?")));
-        let value = 0;
-        for (const dy of ys) value |= 1 << dy;
-        chars[x] = String.fromCharCode(63 + value);
-      }
-    }
-    for (const [index, chars] of band) out += `#${index}${sixelBits(chars.join(""))}`;
-    out += "-";
-  }
-  return `${out}\x1b\\`;
+  return encodeSixel(width, height, flat);
 }
 
 /** Decode, resize and prepare one attached picture for the terminal. */
@@ -231,22 +158,28 @@ export async function prepareImage(image: Image, target: ImageTarget): Promise<P
   const source = new Bun.Image(Buffer.from(image.data, "base64"));
   const meta = await source.metadata();
   const maxCols = Math.max(8, target.cols - 2);
-  let maxW: number;
-  let maxH: number;
+  let width: number;
+  let height: number;
   if (target.sixel) {
-    maxW = Math.max(32, Math.min(SIXEL_MAX_WIDTH, Math.floor(maxCols * target.cellWidth)));
-    maxH = Math.max(32, Math.min(SIXEL_MAX_HEIGHT, Math.floor((SIXEL_MAX_ROWS * target.cellHeight) / target.sixelScale)));
+    const maxW = Math.max(32, Math.min(SIXEL_MAX_WIDTH, Math.floor(maxCols * target.cellWidth)));
+    const maxH = Math.max(32, Math.min(SIXEL_MAX_HEIGHT, Math.floor(SIXEL_MAX_ROWS * target.cellHeight)));
+    const scale = Math.min(1, maxW / meta.width, maxH / meta.height);
+    width = Math.max(1, Math.round(meta.width * scale));
+    height = Math.max(1, Math.round(meta.height * scale));
   } else {
-    maxW = Math.max(8, Math.min(BLOCK_MAX_COLS, maxCols));
-    maxH = Math.max(4, BLOCK_MAX_ROWS * 2);
+    const maxW = Math.max(8, Math.min(BLOCK_MAX_COLS, maxCols));
+    const maxH = Math.max(4, BLOCK_MAX_ROWS * 2);
+    // Half blocks pack 1x2 pixels per cell; adjust for fonts whose cells are not exactly 1:2.
+    const pixelAspect = Math.min(2, Math.max(0.5, (2 * target.cellWidth) / target.cellHeight));
+    const effW = meta.width / pixelAspect;
+    const scale = Math.min(1, maxW / effW, maxH / meta.height);
+    width = Math.max(1, Math.round(effW * scale));
+    height = Math.max(1, Math.round(meta.height * scale));
   }
-  const scale = Math.min(1, maxW / meta.width, maxH / meta.height);
-  const width = Math.max(1, Math.round(meta.width * scale));
-  const height = Math.max(1, Math.round(meta.height * scale));
   const png = await source.resize(width, height).png().bytes();
   const decoded = decodePng(png);
   if (target.sixel) {
-    const rows = Math.max(1, Math.ceil((decoded.height * target.sixelScale) / target.cellHeight));
+    const rows = Math.max(1, Math.ceil(decoded.height / target.cellHeight));
     return { kind: "sixel", escape: sixel(decoded.width, decoded.height, decoded.data), rows };
   }
   const lines = halfBlocks(decoded.width, decoded.height, decoded.data);

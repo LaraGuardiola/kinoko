@@ -1295,12 +1295,12 @@ describe("a picture the model reads", () => {
   test("on a Sixel terminal it sends the picture itself, sized in rows", async () => {
     const h = await harness(turns, { tools: [viewTool], viewportRows: 20, viewportCols: 60 });
     h.app.handleKey({ name: "device-attributes", attributes: [62, 4, 22, 28, 52] });
-    h.app.handleKey({ name: "size-report", size: { of: "window", width: 1000, height: 700 } });
+    h.app.handleKey({ name: "size-report", size: { of: "cell", width: 11, height: 22 } });
     h.press("look\r");
     await settle(h.agent);
-    await waitFor(() => h.out.join("").includes("\x1bPq"));
-    expect(h.out.join("")).toContain('\x1bPq"1;1;');
-    expect(h.out.join("")).toContain("\x1b8");
+    await waitFor(() => h.out.join("").includes("\x1bP0;1q"));
+    expect(h.out.join("")).toContain('\x1bP0;1q"1;1;2;2');
+    expect(h.out.join("")).toContain("$");
   });
 });
 
@@ -1639,24 +1639,6 @@ describe("the mouse in the menu", () => {
   });
 });
 
-describe("normal wheel scrolling", () => {
-  test("on foot the wheel scrolls the native scrollback with SD/SU; other terminals keep theirs", async () => {
-    const h = await harness([], { viewportRows: 20, viewportCols: 60 });
-    h.out.length = 0;
-    const wheel = (direction: "up" | "down"): void =>
-      h.app.handleKey({ name: "mouse", mouse: { x: 1, y: 1, button: direction === "up" ? 64 : 65, press: true, wheel: direction } });
-    wheel("up");
-    expect(h.out.join("")).not.toContain("\x1b[3T"); // unknown terminal: no escape guesses
-    h.app.handleKey({ name: "device-attributes", attributes: [62, 4, 22, 28, 52] });
-    h.out.length = 0;
-    wheel("up");
-    expect(h.out.join("")).toContain("\x1b[3T");
-    h.out.length = 0;
-    wheel("down");
-    expect(h.out.join("")).toContain("\x1b[3S");
-  });
-});
-
 describe("a click on a code block's mark", () => {
   test("copies that block (OSC 52); a click anywhere else copies nothing", async () => {
     // No clipboard tool: the test must not write to this machine's clipboard.
@@ -1674,8 +1656,8 @@ describe("a click on a code block's mark", () => {
       const copied = (): string[] => h.out.filter((s) => s.startsWith("\x1b]52;c;")).map((s) => Buffer.from(s.slice(7, -1), "base64").toString());
       const click = (x: number, y: number): void => h.app.handleKey({ name: "mouse", mouse: { x, y, button: 0, press: true } });
       for (let y = 1; y <= 30; y++) for (let x = 1; x <= 60; x++) click(x, y);
-      // Each double-wide mark takes four cells of clicks (both its cells and one either side): both blocks, four times.
-      expect(copied().toSorted()).toEqual([...Array(4).fill("const a = 1;"), ...Array(4).fill("ls -la")].toSorted());
+      // Each mark has three cells that take a click (it and one either side): both blocks, three times.
+      expect(copied().toSorted()).toEqual([...Array(3).fill("const a = 1;"), ...Array(3).fill("ls -la")].toSorted());
       // The note only informs: cream, no inverse background.
       h.app.render();
       await new Promise((resolve) => setTimeout(resolve, 40));

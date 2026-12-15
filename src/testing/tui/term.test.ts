@@ -106,10 +106,11 @@ describe("tui key parser", () => {
     expect(names("\x1b[116;5u")).toEqual(["ctrl-t"]);
     expect(names("\x1b[118;5u")).toEqual(["ctrl-v"]);
     expect(names("\x16")).toEqual(["ctrl-v"]);
-    // The terminal's size answers (SIZE_QUERY): window and screen in pixels; others are not keys.
-    expect(parse("\x1b[4;814;1502t\x1b[5;1080;1920t")).toEqual([
+    // The terminal's size answers (SIZE_QUERY): window, screen and cell in pixels; others are not keys.
+    expect(parse("\x1b[4;814;1502t\x1b[5;1080;1920t\x1b[6;22;11t")).toEqual([
       { name: "size-report", size: { of: "window", width: 1502, height: 814 } },
       { name: "size-report", size: { of: "screen", width: 1920, height: 1080 } },
+      { name: "size-report", size: { of: "cell", width: 11, height: 22 } },
     ]);
     // The terminal's DA1 answer: its capability numbers (Sixel is 4).
     expect(parse("\x1b[?62;4;22;28;52c")).toEqual([{ name: "device-attributes", attributes: [62, 4, 22, 28, 52] }]);

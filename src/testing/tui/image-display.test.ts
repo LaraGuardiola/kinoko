@@ -25,31 +25,39 @@ describe("picture previews", () => {
     expect(lines[0]!.endsWith("\x1b[0m")).toBe(true);
   });
 
-  test("sixel: raster size, percentage colours, six-row bands and the string terminator", () => {
+  test("sixel: raster size, percentage colours, carriage returns between colours in a band, and ST", () => {
     const png = decodePng(PNG);
     const out = sixel(png.width, png.height, png.data);
-    expect(out).toStartWith('\x1bPq"1;1;2;2');
-    expect(out).toContain("#180;2;100;0;0"); // red in the 6x6x6 cube
-    expect(out).toContain("#30;2;0;100;0"); // green
-    expect(out).toContain("#5;2;0;0;100"); // blue
-    expect(out).toEndWith("-\x1b\\");
+    expect(out).toStartWith('\x1bP0;1q"1;1;2;2');
+    expect(out).toContain(";2;100;0;0"); // red
+    expect(out).toContain(";2;0;100;0"); // green
+    expect(out).toContain(";2;0;0;100"); // blue
+    expect(out).toContain(";2;100;100;0"); // yellow
+    // Four colours in the same 6-row band must be separated by three `$` carriage returns so they overlap.
+    const body = out.slice(out.indexOf("2;2") + 3, -2);
+    expect(body.split("$")).toHaveLength(4);
+    expect(out).toEndWith("\x1b\\");
     // A solid 10x1 strip is one run of the top bit: '@' repeated ten times.
     const solid = new Uint8Array(10 * 4);
     for (let i = 0; i < 10; i++) solid.set([255, 0, 0, 255], i * 4);
     expect(sixel(10, 1, solid)).toContain("!10@");
+    // Multiple bands (12 rows = 2 bands) are joined by `-`.
+    const tall = new Uint8Array(2 * 12 * 4);
+    for (let i = 0; i < 24; i++) tall.set([0, 128, 255, 255], i * 4);
+    expect(sixel(2, 12, tall)).toContain("-");
   });
 
   test("prepareImage: a Sixel escape sized in rows, or coloured half blocks", async () => {
-    const blocks = await prepareImage(image, { cols: 60, sixel: false, cellWidth: 8, cellHeight: 16, sixelScale: 1 });
+    const blocks = await prepareImage(image, { cols: 60, sixel: false, cellWidth: 8, cellHeight: 16 });
     expect(blocks.kind).toBe("blocks");
     if (blocks.kind === "blocks") {
       expect(blocks.lines).toHaveLength(1);
       expect(blocks.rows).toBe(1);
     }
-    const six = await prepareImage(image, { cols: 60, sixel: true, cellWidth: 16, cellHeight: 16, sixelScale: 1 });
+    const six = await prepareImage(image, { cols: 60, sixel: true, cellWidth: 16, cellHeight: 16 });
     expect(six.kind).toBe("sixel");
     if (six.kind === "sixel") {
-      expect(six.escape).toStartWith('\x1bPq"1;1;');
+      expect(six.escape).toStartWith('\x1bP0;1q"1;1;2;2');
       expect(six.rows).toBe(1);
     }
   });

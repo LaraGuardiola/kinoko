@@ -193,20 +193,22 @@ export class Renderer {
 
   /**
    * Prints a finished picture above the live region. `escape` draws it (a Sixel sequence) and
-   * `rows` rows of screen it takes, plus one blank row before it when `gap`. The cursor is saved
-   * and restored around the escape and then moved down explicitly, so the terminal's own picture
-   * cursor movement never changes our row count.
+   * `rows` is the estimated row count for history bookkeeping, plus one blank row before it when
+   * `gap`. Sixel advances the cursor to the next line itself (scrolling naturally near the bottom),
+   * and when `#top` is known we ask the terminal for the exact cursor row afterwards.
    */
   printImage(escape: string, rows: number, gap: boolean): void {
     const taken = rows + (gap ? 1 : 0);
     const entry: Printed = { lines: [], source: undefined, row: this.#rowsOut, rows: taken, image: { escape, rows, gap } };
     this.#remember(entry);
     this.#keepPrinted(Array.from({ length: taken }, () => ""));
-    const out = `${SYNC_START}${this.#eraseSide()}${this.#moveToTop()}${CLEAR_BELOW}${gap ? "\r\n" : ""} \x1b7${escape}\x1b8${"\r\n".repeat(rows)}`;
+    const out = `${SYNC_START}${this.#eraseSide()}${this.#moveToTop()}${CLEAR_BELOW}${gap ? "\r\n" : ""} ${escape}\r`;
+    const hadTop = this.#top !== undefined;
     if (this.#top !== undefined) this.#top += taken;
     this.#drawn = [];
     this.#cursorRow = 0;
     this.#write(`${out}${this.#paint()}${SYNC_END}`);
+    if (hadTop) this.requestPosition();
   }
 
   /** Wipes the screen and the terminal's scrollback (/clear): the region starts again on the top row. */
@@ -319,7 +321,7 @@ export class Renderer {
     while (lines > HISTORY && this.#history.length > 1) {
       const gone = this.#history.shift()!;
       this.#whole = false;
-      lines -= gone.lines.length;
+      lines -= gone.lines.length + (gone.image ? gone.image.rows + (gone.image.gap ? 1 : 0) : 0);
       for (const [k, e] of this.#blocks) if (e === gone) this.#blocks.delete(k);
     }
   }
@@ -411,7 +413,7 @@ export class Renderer {
           body += "\r\n";
           this.#printed.push("");
         }
-        body += ` \x1b7${piece.escape}\x1b8${"\r\n".repeat(piece.rows)}`;
+        body += ` ${piece.escape}\r`;
         this.#printed.push(...Array.from({ length: piece.rows }, () => ""));
       }
     }

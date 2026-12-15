@@ -82,7 +82,7 @@ export class App {
   #scrollback: Scrollback;
   #viewportRows: number | undefined;
   #viewportCols: number | undefined;
-  // The mouse is kinoko's: a click on a code block's 📋 copies it, and while the menu is open clicks
+  // The mouse is kinoko's: a click on a code block's ⧉ copies it, and while the menu is open clicks
   // pick, hovering selects and the wheel moves through it. With Shift held the terminal has it
   // (scrolling the history, selecting text). undefined: not told to the terminal yet.
   #mouse: boolean | undefined;
@@ -115,11 +115,10 @@ export class App {
   #extStatus: string | undefined;
   /** The engine's own tokens/s, from its /metrics (only local endpoints are asked). */
   #backend: BackendStats | undefined;
-  /** The terminal's window size in pixels and whether it supports Sixel (from its reports). */
+  /** The terminal's pixel metrics and whether it supports Sixel (from its reports). */
   #windowPixels: { width: number; height: number } | undefined;
+  #cellPixels: { width: number; height: number } | undefined;
   #sixel = false;
-  /** The terminal is foot: its SU/SD escapes scroll the native scrollback view. */
-  #foot = false;
 
   constructor(opts: AppOptions) {
     this.#agent = opts.agent;
@@ -348,10 +347,11 @@ export class App {
   #imageTarget(): ImageTarget {
     const termCols = this.#viewportCols ?? 80;
     const termRows = (this.#viewportRows ?? 23) + 1;
+    const cell = this.#cellPixels;
     const px = this.#windowPixels;
-    const cellWidth = px ? Math.max(4, (px.width / termCols) * 0.95) : 10;
-    const cellHeight = px ? Math.max(6, (px.height / termRows) * 0.95) : 16;
-    return { cols: this.#printCols ?? termCols, sixel: this.#sixel, cellWidth, cellHeight, sixelScale: this.#foot ? 0.625 : 1 };
+    const cellWidth = cell ? cell.width : px ? Math.max(4, px.width / termCols) : 10;
+    const cellHeight = cell ? cell.height : px ? Math.max(6, px.height / termRows) : 20;
+    return { cols: this.#printCols ?? termCols, sixel: this.#sixel, cellWidth, cellHeight };
   }
 
   /** Prints the startup panel above the region; what follows it is spaced like any other block. */
@@ -446,13 +446,14 @@ export class App {
     // The terminal answering the size query: the side panel may come or go.
     if (key.name === "size-report" || key.name === "cursor-report" || key.name === "device-attributes") {
       if (key.size) {
-        this.#side.size(key.size);
-        if (key.size.of === "window") this.#windowPixels = { width: key.size.width, height: key.size.height };
+        const { of, width, height } = key.size;
+        if (of === "cell") this.#cellPixels = { width, height };
+        else {
+          this.#side.size({ of, width });
+          if (of === "window") this.#windowPixels = { width, height };
+        }
       }
-      if (key.attributes !== undefined) {
-        this.#sixel = key.attributes.includes(4);
-        this.#foot = key.attributes.includes(4) && key.attributes.includes(28) && key.attributes.includes(52);
-      }
+      if (key.attributes !== undefined) this.#sixel = key.attributes.includes(4);
       if (key.at) this.#renderer.position(key.at.row);
       this.#renderer.update(this.#state());
       this.#renderer.flush();
@@ -460,8 +461,7 @@ export class App {
     }
     if (key.name === "mouse") {
       if (this.#mouse) this.#slash.mouse(key);
-      else if (key.mouse?.wheel !== undefined) this.#scrollHistory(key.mouse.wheel);
-      else if (key.mouse?.press && key.mouse.button === 0) this.#clickBlock(key.mouse.x, key.mouse.y);
+      else if (key.mouse?.press && key.mouse.button === 0 && key.mouse.wheel === undefined) this.#clickBlock(key.mouse.x, key.mouse.y);
       return;
     }
     // An approval waiting takes its keys first (Esc denies it); ctrl-c still aborts the run.
@@ -548,7 +548,7 @@ export class App {
     this.#renderer.suspend();
     const code = await this.#handOver(command).catch(() => -1);
     this.#renderer.resume();
-    // The shell turned the mouse off: clicks and hovers (📋, the jobs label, folding) are kinoko's again.
+    // The shell turned the mouse off: clicks and hovers (⧉, the jobs label, folding) are kinoko's again.
     this.#mouse = false;
     this.#write("\x1b[?1003h\x1b[?1006h");
     this.#scrollback.release();
@@ -694,13 +694,7 @@ export class App {
     return true;
   }
 
-  /** Normal wheel scroll: foot scrolls its native scrollback with SD/SU (CSI T/S), 3 lines a notch. */
-  #scrollHistory(wheel: "up" | "down"): void {
-    if (!this.#foot) return; // other terminals keep their own scrollback; Shift still lets them scroll it
-    this.#write(wheel === "up" ? "\x1b[3T" : "\x1b[3S");
-  }
-
-  /** A click on printed content: the jobs label, a block's fold, or a code block's 📋 copy. */
+  /** A click on printed content: the jobs label, a block's fold, or a code block's ⧉ copy. */
   #clickBlock(x: number, y: number): void {
     if (this.#clickJobs(x, y)) return;
     if (this.#clickCopy(x, y)) {
@@ -716,7 +710,7 @@ export class App {
     if (this.#clickCodeFold(y)) this.#renderer.redraw();
   }
 
-  /** A click on a code block's 📋 (or the cell either side of it) copies it. */
+  /** A click on a code block's ⧉ (or the cell either side of it) copies it. */
   #clickCopy(x: number, y: number): boolean {
     const row = this.#renderer.rowAt(y);
     if (row === undefined) return false;
@@ -731,7 +725,7 @@ export class App {
     return true;
   }
 
-  /** A click on a code panel (outside its 📋): fold it, or open it again. */
+  /** A click on a code panel (outside its ⧉): fold it, or open it again. */
   #clickCodeFold(y: number): boolean {
     const row = this.#renderer.rowAt(y);
     if (row === undefined || !isCodeRow(row)) return false;
