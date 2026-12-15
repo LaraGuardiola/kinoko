@@ -1452,3 +1452,11 @@ Deferred, for whenever an Anthropic model is actually needed:
   round stays plain red). `bun run check` green (631 tests, 0 warnings); binary rebuilt and
   installed at `~/.local/bin/kinoko`.
 - Assumptions: branched off `feat/tui-batch` so the testable binary keeps the validated TUI fixes.
+
+## Release 0.5.1
+- Cut `feat/tui-batch` and `feat/psychedelic-rules`: terminal image previews (Sixel with adaptive
+  256-colour median-cut + Floyd-Steinberg dithering, `CSI 16 t` cell sizing, truecolor half-block
+  fallback), 10 s timed compaction note, and flowing psychedelic input bars while reading the
+  initial prompt. Version 0.5.1 in `package.json` and `CHANGELOG.md`; `bun run check` green (631
+  tests); rebuilt and reinstalled `~/.local/bin/kinoko`.
+- NOT done: no protocol version change (none needed); the release workflow builds the five binaries.
