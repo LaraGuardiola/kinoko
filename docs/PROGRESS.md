@@ -1484,3 +1484,20 @@ Deferred, for whenever an Anthropic model is actually needed:
 - Assumptions: on a fresh Omarchy install with only the root-owned stock `omarchy.agents`, cloning
   it via `omarchy plugin clone omarchy.agents` during `install.sh` is the sanctioned user-writable
   way to display `assets/kinoko.svg` without requiring `sudo`.
+
+## feat/persist-thinking: remember the user's thinking level across restarts
+- `src/config.ts`: added `loadSavedThinking` / `saveThinking` storing the chosen thinking profile
+  name (`off | low | medium | high | extreme`) in `~/.kinoko/thinking.json`.
+- `src/tui/thinking-level.ts`, `src/tui/app-options.ts`, `src/tui/app.ts`, `src/main.ts`: picking
+  a thinking level from `/thinking` (TUI or phone/RPC) persists it to `~/.kinoko/thinking.json`.
+  On startup (TUI and RPC), explicit CLI flags (`--reasoning-effort` / `--thinking-budget`) still
+  win; otherwise the saved preference overrides the active profile's default, falling back to the
+  active profile only when no saved preference exists yet.
+- `src/profiles.ts`: `applyProfile` writes `profile.thinking` into `~/.kinoko/thinking.json` when
+  present, so applying or reapplying a profile resets thinking to that profile's default; profiles
+  without `thinking` leave the saved preference untouched.
+- Tests: `src/testing/config.test.ts`, `src/testing/profiles.test.ts`,
+  `src/testing/tui/thinking-level.test.ts`.
+- NOT done: `print` mode intentionally ignores `thinking.json` (stays driven by config and CLI flags).
+- Assumptions: storing the thinking profile name (rather than raw `reasoningEffort` in `config.json`)
+  preserves `high` vs `extreme` and adapts budgets automatically across local and cloud endpoints.

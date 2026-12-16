@@ -15,6 +15,8 @@ export interface ThinkingLevelOptions {
   budgets: boolean;
   /** Says what was switched (the marker above the editor). */
   told: (note: string) => void;
+  /** Keeps the chosen profile name across restarts (~/.kinoko/thinking.json). */
+  save?: (name: string) => void;
 }
 
 export class ThinkingLevel {
@@ -56,6 +58,7 @@ export class ThinkingLevel {
     this.#opts.agent().setThinking(level.effort, budgets ? level.budget : undefined);
     this.#name = level.name;
     this.#label = profileLabel(level, budgets);
+    this.#opts.save?.(level.name);
     const note = `thinking: ${this.#label} from the next request`;
     this.#opts.told(note);
     return note;

@@ -30,6 +30,8 @@ export interface AppOptions {
   thinking?: string;
   /** The thinking profile in effect at start (THINKING's name), when the config matches one. */
   thinkingProfile?: string;
+  /** Keeps the thinking profile name across restarts (~/.kinoko/thinking.json). */
+  saveThinking?: (name: string) => void;
   /** The engine takes a thinking token budget (Strata's reasoning_budget_tokens): profiles send it. */
   budgets?: boolean;
   /** Switching endpoints and adding models; without it the models page lists the engine's own only. */
