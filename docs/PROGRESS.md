@@ -1501,3 +1501,20 @@ Deferred, for whenever an Anthropic model is actually needed:
 - NOT done: `print` mode intentionally ignores `thinking.json` (stays driven by config and CLI flags).
 - Assumptions: storing the thinking profile name (rather than raw `reasoningEffort` in `config.json`)
   preserves `high` vs `extreme` and adapts budgets automatically across local and cloud endpoints.
+
+## fix/context-window: read live context window from local endpoints at startup and on default save
+- `src/providers/openai-compat.ts`: `windowOf` now also reads `max_model_len`, `context_length`,
+  `max_context_length`, and `limit.context` in addition to `meta.n_ctx` and llama.cpp router args
+  (still ignoring `n_ctx_train`).
+- `src/main.ts`: on startup against a local OpenAI-compatible server (when `--context-window` was
+  not explicitly passed on the CLI), queries `listModels` (1.5 s timeout) and uses the server's
+  actual runtime `contextWindow` (e.g. `262,144` instead of falling back to the `128,000` default
+  when `config.json` omits `contextWindow` or the server restarted with a different `n_ctx`).
+- `src/tui/model-switch.ts`: pressing `D` in `/models` (`#makeDefault`) resolves the model's
+  `contextWindow` via `host.discover` before writing `~/.kinoko/config.json` when the entry lacked
+  one, and updates the live status bar if it is the active model.
+- Tests: `src/testing/providers/openai-compat.test.ts` (new fields).
+- NOT done: remote (non-local) endpoints are not probed synchronously at startup so startup never
+  blocks on the network.
+- Assumptions: for local servers (`isLocal`), the live endpoint's reported `n_ctx` is authoritative
+  over `config.json` unless `--context-window` was explicitly passed on the command line.

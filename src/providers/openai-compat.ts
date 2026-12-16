@@ -285,20 +285,32 @@ export interface Served {
 interface ListedModel {
   id?: unknown;
   meta?: { n_ctx?: unknown };
+  max_model_len?: unknown;
+  context_length?: unknown;
+  max_context_length?: unknown;
+  limit?: { context?: unknown };
   status?: { args?: unknown };
 }
 
 const positive = (n: unknown): number | undefined => (typeof n === "number" && n > 0 ? n : undefined);
 
 /**
- * The window a model runs with, wherever its server puts it: Strata in `meta.n_ctx`; llama.cpp's
- * router in the launch args (`--ctx-size N` / `-c N`). Never `n_ctx_train`: that is what the model
- * was trained on, not what the server allocated, and trusting it would let the prompt overflow.
+ * The window a model runs with, wherever its server puts it: Strata/Basalt in `meta.n_ctx` (or
+ * `max_model_len` / `context_length` / `max_context_length` / `limit.context`); llama.cpp's router
+ * in the launch args (`--ctx-size N` / `-c N`). Never `n_ctx_train`: that is what the model was
+ * trained on, not what the server allocated, and trusting it would let the prompt overflow.
  */
 function windowOf(m: ListedModel): number | undefined {
   const args = Array.isArray(m.status?.args) ? (m.status.args as unknown[]) : [];
   const at = args.findIndex((a) => a === "--ctx-size" || a === "-c");
-  return positive(m.meta?.n_ctx) ?? (at >= 0 ? positive(Number(args[at + 1])) : undefined);
+  return (
+    positive(m.meta?.n_ctx) ??
+    positive(m.max_model_len) ??
+    positive(m.context_length) ??
+    positive(m.max_context_length) ??
+    positive(m.limit?.context) ??
+    (at >= 0 ? positive(Number(args[at + 1])) : undefined)
+  );
 }
 
 /** What an OpenAI-compatible endpoint serves (`GET /models`); empty when it will not say. */

@@ -225,7 +225,15 @@ const connect = (entry: SavedModel): Provider =>
 const start = resumeModel(session.model, [configured, ...saved]) ?? configured;
 // The engine takes a thinking budget: a configured one says so, and local engines (llama.cpp, Strata) do.
 const budgets = config.thinkingBudget !== undefined || isLocal(start.baseUrl);
-const startWindow = start.contextWindow ?? config.contextWindow;
+// A local server's live /v1/models (or /props) knows the real allocated n_ctx (e.g. 262,144 instead
+// of the 128k default when config.json omitted contextWindow or the server restarted larger/smaller).
+let liveWindow: number | undefined;
+if (!noModel && start.provider !== "anthropic" && flags.contextWindow === undefined && isLocal(start.baseUrl)) {
+  const listed = await listModels(start.baseUrl, start.apiKey, AbortSignal.timeout(1_500)).catch(() => []);
+  liveWindow = listed.find((s) => s.id === start.model)?.contextWindow;
+  if (liveWindow && start === configured) configured.contextWindow = liveWindow;
+}
+const startWindow = liveWindow ?? start.contextWindow ?? config.contextWindow;
 // Background jobs (bash background: true): when one ends the agent is told, woken when idle.
 // Print mode ends with its run, so it has none.
 const jobs =

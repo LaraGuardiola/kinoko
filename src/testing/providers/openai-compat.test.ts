@@ -321,6 +321,7 @@ describe("openai-compat: truncation, thinking and effort", () => {
 describe("listModels: each model's context window, wherever the server puts it", () => {
   const lists: Record<string, unknown> = {
     strata: { data: [{ id: "coder", meta: { n_ctx: 122880 } }] },
+    vllm: { data: [{ id: "qwen", max_model_len: 262144 }, { id: "alt", context_length: 131072 }, { id: "lim", limit: { context: 65536 } }] },
     router: { data: [{ id: "small", status: { args: ["--port", "0", "--ctx-size", "65536"] } }, { id: "c", status: { args: ["-c", "4096"] } }] },
     single: { data: [{ id: "one", meta: { n_ctx_train: 262144 } }] }, // training size: never the window
   };
@@ -336,8 +337,13 @@ describe("listModels: each model's context window, wherever the server puts it",
   });
   const at = (style: string): Promise<unknown> => listModels(`http://localhost:${windows.port}/${style}/v1`, "", AbortSignal.timeout(5000));
 
-  test("Strata's meta.n_ctx, llama.cpp router launch args, a single llama.cpp server's /props", async () => {
+  test("Strata's meta.n_ctx, vLLM/Basalt max_model_len/context_length/limit.context, llama.cpp router launch args, /props", async () => {
     expect(await at("strata")).toEqual([{ id: "coder", contextWindow: 122880 }]);
+    expect(await at("vllm")).toEqual([
+      { id: "qwen", contextWindow: 262144 },
+      { id: "alt", contextWindow: 131072 },
+      { id: "lim", contextWindow: 65536 },
+    ]);
     expect(await at("router")).toEqual([{ id: "small", contextWindow: 65536 }, { id: "c", contextWindow: 4096 }]);
     expect(await at("single")).toEqual([{ id: "one", contextWindow: 32768 }]);
     windows.stop(true);
