@@ -189,10 +189,19 @@ export class ModelSwitch {
 
   /** Makes a model the default for new sessions (config.json); the page stays open, redrawn. */
   #makeDefault(entry: SavedModel, redraw: () => ListPage): void {
-    const { menu, marker } = this.#opts;
+    const { menu, marker, host } = this.#opts;
     const page = menu.page;
-    void this.#opts.host
-      ?.setDefault?.(entry)
+    if (!host?.setDefault) return;
+    const withWindow = async (): Promise<SavedModel> => {
+      if (entry.contextWindow || entry.baseUrl === "") return entry;
+      const served = await host.discover(entry.baseUrl, entry.apiKey, AbortSignal.timeout(5_000)).catch(() => [] as Served[]);
+      const window = served.find((s) => s.id === entry.model)?.contextWindow;
+      if (!window) return entry;
+      if (this.#model === entry.model && this.#endpoint === entry.baseUrl) this.#useWindow(window);
+      return { ...entry, contextWindow: window };
+    };
+    void withWindow()
+      .then((resolved) => host.setDefault!(resolved))
       .then((saved) => {
         this.#saved = saved;
         if (page) menu.swap(page, redraw()); // the same model stays selected
