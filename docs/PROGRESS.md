@@ -1518,3 +1518,10 @@ Deferred, for whenever an Anthropic model is actually needed:
   blocks on the network.
 - Assumptions: for local servers (`isLocal`), the live endpoint's reported `n_ctx` is authoritative
   over `config.json` unless `--context-window` was explicitly passed on the command line.
+
+## Release 0.5.2
+- Cut `release/v0.5.2` on `main`: bundles `feat/omarchy-icon`, `feat/persist-thinking`, and
+  `fix/context-window`. Version `0.5.2` in `package.json`, new `CHANGELOG.md` section,
+  `bun run check` green (641 tests, 0 warnings), rebuilt and reinstalled `~/.local/bin/kinoko`,
+  tagged `v0.5.2` and pushed to `origin`.
+- NOT done: no protocol version change needed.
