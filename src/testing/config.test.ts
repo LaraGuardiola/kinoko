@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { resumeModel, thinkingLabel } from "../config.ts";
+import { loadSavedThinking, resumeModel, saveThinking, thinkingLabel } from "../config.ts";
 
 test("the thinking label: level, budget when one is set, OFF without one", () => {
   expect(thinkingLabel("low", 2048)).toBe("LOW · 2048");
@@ -45,5 +45,25 @@ test("label names the configured provider; a non-string is dropped; retries is r
     process.chdir(cwd);
     process.env.HOME = home;
     (await import("node:fs")).rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("saved thinking preference: absent until written, persists and overwrites, bad JSON ignored", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "kinoko-thinking-"));
+  try {
+    expect(await loadSavedThinking(dir)).toBeUndefined();
+    await saveThinking("low", dir);
+    expect(await loadSavedThinking(dir)).toBe("low");
+    await saveThinking("off", dir);
+    expect(await loadSavedThinking(dir)).toBe("off");
+    await Bun.write(join(dir, ".kinoko", "thinking.json"), "{broken");
+    expect(await loadSavedThinking(dir)).toBeUndefined();
+    await Bun.write(join(dir, ".kinoko", "thinking.json"), JSON.stringify({ name: "" }));
+    expect(await loadSavedThinking(dir)).toBeUndefined();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

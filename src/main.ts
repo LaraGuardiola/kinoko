@@ -1,4 +1,4 @@
-import { DEFAULTS, loadConfig, loadSavedModels, removeModel, resumeModel, saveModel, setDefaultModel, thinkingLabel } from "./config.ts";
+import { DEFAULTS, loadConfig, loadSavedModels, loadSavedThinking, removeModel, resumeModel, saveModel, saveThinking, setDefaultModel, thinkingLabel } from "./config.ts";
 import type { SavedModel } from "./config.ts";
 import type { Provider } from "./types.ts";
 import { isLocal, listModels, openaiCompat } from "./providers/openai-compat.ts";
@@ -280,9 +280,13 @@ if (previous) await restoreTracker(agent.messages, cwd);
 
 const startedAt = Date.now();
 
-// The profile chosen last (/profile): its thinking level and how approvals go, from the start.
+// The profile chosen last (/profile), and the thinking level the user last picked (/thinking).
+// Explicit CLI flags win for this run; otherwise the saved thinking preference stands until the
+// user picks another level or applies (or reapplies) a profile.
 const startProfile = mode === "print" ? undefined : await activeProfile(userHome());
-const startThinking = THINKING.find((p) => p.name === startProfile?.thinking);
+const explicitThinking = flags.reasoningEffort !== undefined || flags.thinkingBudget !== undefined;
+const savedThinking = mode === "print" || explicitThinking ? undefined : await loadSavedThinking(userHome());
+const startThinking = explicitThinking ? undefined : THINKING.find((p) => p.name === (savedThinking ?? startProfile?.thinking));
 if (startThinking) agent.setThinking(startThinking.effort, budgets ? startThinking.budget : undefined);
 if (startProfile?.approvals === "auto") agent.setAutoApprove(true);
 /** The panel's profile line: which, and whether it asks. */
@@ -317,6 +321,7 @@ if (tui) {
     contextWindow: startWindow,
     thinking: startThinking ? profileLabel(startThinking, budgets) : thinkingLabel(config.reasoningEffort, config.thinkingBudget),
     thinkingProfile: startThinking?.name ?? THINKING.find((p) => p.effort === config.reasoningEffort && (!config.thinkingBudget || p.budget === config.thinkingBudget))?.name,
+    saveThinking: (name) => void saveThinking(name, userHome()).catch(() => undefined),
     budgets,
     models: {
       endpoint: start.baseUrl,
@@ -437,11 +442,12 @@ if (tui) {
     },
     thinking: {
       current: () => profile,
-      set: (name) => {
+      set: async (name) => {
         const chosen = THINKING.find((p) => p.name === name);
         if (chosen === undefined) return `no thinking profile ${name}`;
         agent.setThinking(chosen.effort, budgets ? chosen.budget : undefined);
         profile = chosen.name;
+        await saveThinking(chosen.name, userHome()).catch(() => undefined);
         return `thinking: ${chosen.name} from the next request`;
       },
     },

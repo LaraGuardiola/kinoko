@@ -5,6 +5,7 @@
 
 import { join } from "node:path";
 import type { CommandHost } from "./commands.ts";
+import { saveThinking } from "./config.ts";
 
 export interface Profile {
   name: string;
@@ -137,7 +138,10 @@ export async function applyProfile(host: CommandHost, home: string, profile: Pro
     const names = new Set(entries.map((e) => e.name));
     if (profile[kind] !== "*") for (const name of profile[kind]) if (!names.has(name)) missing.push(name);
   }
-  if (profile.thinking) host.thinking?.set(profile.thinking);
+  if (profile.thinking) {
+    await saveThinking(profile.thinking, home);
+    await host.thinking?.set(profile.thinking);
+  }
   host.agent.setAutoApprove(profile.approvals === "auto");
   const changed = [done.installed && `${done.installed} installed`, done.on && `${done.on} on`, done.off && `${done.off} off`].filter(Boolean).join(", ") || "nothing to switch";
   const extra = [profile.thinking && `thinking ${profile.thinking}`, profile.approvals === "auto" ? "nothing asked" : undefined, missing.length > 0 ? `not found: ${missing.join(", ")}` : undefined].filter(Boolean);

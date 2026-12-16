@@ -214,6 +214,25 @@ export async function setDefaultModel(entry: SavedModel, home = userHome()): Pro
   if (process.platform !== "win32") await chmod(path, 0o600); // the mode above only applies to a new file
 }
 
+/** The thinking profile the user last picked (/thinking or /profile): ~/.kinoko/thinking.json. */
+function thinkingFile(home: string): string {
+  return `${home}/.kinoko/thinking.json`;
+}
+
+export async function loadSavedThinking(home = userHome()): Promise<string | undefined> {
+  try {
+    const name = ((await Bun.file(thinkingFile(home)).json()) as { name?: unknown }).name;
+    return typeof name === "string" && name !== "" ? name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function saveThinking(name: string, home = userHome()): Promise<void> {
+  await mkdir(`${home}/.kinoko`, { recursive: true });
+  await writeFile(thinkingFile(home), `${JSON.stringify({ name })}\n`);
+}
+
 /**
  * The entry a resumed session starts with: the model it last switched to, with the key and provider
  * of a known entry at that endpoint (the configured one first). Undefined when the session never

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { Catalog, Entry } from "../catalog.ts";
 import { runCommand } from "../commands.ts";
 import type { CommandHost } from "../commands.ts";
+import { loadSavedThinking, saveThinking } from "../config.ts";
 import { Agent } from "../loop.ts";
 import { PROFILES, activeProfile, applyProfile, currentProfile, readProfiles } from "../profiles.ts";
 import type { Profile } from "../profiles.ts";
@@ -88,6 +89,19 @@ describe("profiles", () => {
     expect(h.host.agent.autoApprove).toBe(false);
     expect(note).toBe("Test: 2 installed, 1 on, 2 off; thinking medium; not found: nowhere");
     expect(await currentProfile(home)).toBe("t");
+    expect(await loadSavedThinking(home)).toBe("medium");
+
+    // User overrides thinking; reapplying the same profile restores the profile's default.
+    await saveThinking("off", home);
+    expect(await loadSavedThinking(home)).toBe("off");
+    await applyProfile(h.host, home, profile, AbortSignal.timeout(5000));
+    expect(await loadSavedThinking(home)).toBe("medium");
+
+    // A profile with no thinking default keeps the user's saved thinking untouched.
+    await saveThinking("low", home);
+    const noThink: Profile = { name: "nt", title: "NoThink", description: "", extensions: [], skills: [] };
+    await applyProfile(h.host, home, noThink, AbortSignal.timeout(5000));
+    expect(await loadSavedThinking(home)).toBe("low");
   });
 
   test("Amanita: everything in the catalogs on but plan-mode, nothing asked", async () => {

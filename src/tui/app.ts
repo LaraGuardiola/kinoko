@@ -166,6 +166,7 @@ export class App {
       name: opts.thinkingProfile,
       budgets: opts.budgets ?? false,
       told: (note) => this.#marker.inform(note),
+      save: opts.saveThinking,
     });
     this.#models = new ModelSwitch({
       agent: () => this.#agent,

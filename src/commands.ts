@@ -49,7 +49,7 @@ export interface CommandHost {
   catalogs?: { extensions?: Catalog; skills?: Catalog };
   apply?: (kind: "extensions" | "skills", name: string, change: Change) => Promise<string>;
   newSession?: () => Promise<void>;
-  thinking?: { current: () => string | undefined; set: (name: string) => string };
+  thinking?: { current: () => string | undefined; set: (name: string) => string | Promise<string> };
   /** The models to switch to (the current one marked); the agent's provider's when not given. */
   models?: { list: (signal: AbortSignal) => Promise<CommandItem[]>; set: (name: string) => string };
   /** /clear: the TUI's screen; a client wipes its own view either way. */
@@ -96,7 +96,7 @@ export async function runCommand(host: CommandHost, name: string, arg: string, s
     }
     case "thinking": {
       if (host.thinking === undefined) break;
-      const note = arg.trim() === "" ? undefined : host.thinking.set(arg.trim());
+      const note = arg.trim() === "" ? undefined : await host.thinking.set(arg.trim());
       if (note !== undefined) host.told?.(note);
       const current = host.thinking.current();
       return { title: "Thinking", text: note, items: THINKING.map((p) => ({ name: p.name, description: p.description, current: p.name === current })) };
