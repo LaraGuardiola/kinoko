@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.2
+
+Persistent thinking preferences across restarts, live context-window discovery for local engines, and the bundled Omarchy Agents mushroom icon.
+
+### Behavior & Local Engines
+- **Persistent thinking level**: picking a level in `/thinking` (from the TUI or the phone app) is
+  saved to `~/.kinoko/thinking.json` and restored on restart instead of resetting to the active
+  profile's default. Applying or reapplying a profile resets thinking to that profile's default;
+  explicit CLI flags (`--reasoning-effort`, `--thinking-budget`) still win for that run.
+- **Live context window**: on startup against a local OpenAI-compatible server (Strata, Basalt,
+  llama.cpp, vLLM…), Kinoko reads the server's actual allocated `n_ctx` (`meta.n_ctx`,
+  `max_model_len`, `context_length`, `max_context_length`, `limit.context`, `/props`) instead of
+  falling back to the `128,000` default when `config.json` omits `contextWindow`. Pressing `D` in
+  `/models` also resolves and saves `contextWindow` into `config.json`.
+
+### Omarchy
+- **Bundled mushroom icon**: `assets/kinoko.svg` is embedded in the binary and synced into Omarchy's
+  Agents panel (`kinoko --install-omarchy-icon` during `install.sh` and automatically on startup).
+
 ## 0.5.1
 
 Image previews in the terminal, a quiet compaction note, and psychedelic input bars while reading your prompt.
