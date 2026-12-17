@@ -28,7 +28,7 @@ export function platformsLabel(platforms: string[]): string {
 
 /** An extension folder's systems (package.json "os"); undefined: everywhere, or no package.json. */
 export async function extensionPlatforms(folder: string): Promise<string[] | undefined> {
-  const pkg = (await Bun.file(join(folder, "package.json"))
+  const pkg = (await Kino.file(join(folder, "package.json"))
     .json()
     .catch(() => ({}))) as { os?: unknown };
   return platformsOf(pkg.os);

@@ -32,7 +32,7 @@ export class Tracker {
 export const tracker = new Tracker();
 
 export function hashOf(content: string): string {
-  return Bun.hash(content).toString(36);
+  return Kino.hash(content).toString(36);
 }
 
 /** Records what the model has now seen (or written) of a file. */
@@ -52,7 +52,7 @@ export async function checkRead(path: string, text?: string): Promise<string | n
   const st = await stat(path).catch(() => null);
   if (!st) return "ERROR: file disappeared since you read it — read it again";
   if (st.mtimeMs === seen.mtimeMs && st.size === seen.size) return null;
-  if (hashOf(text ?? (await Bun.file(path).text())) !== seen.hash) {
+  if (hashOf(text ?? (await Kino.file(path).text())) !== seen.hash) {
     return "ERROR: file changed on disk since you read it — read it again before changing it";
   }
   tracker.record(path, { mtimeMs: st.mtimeMs, size: st.size, hash: seen.hash });

@@ -25,7 +25,7 @@ async function readRun(args: Record<string, unknown>, ctx: ToolContext): Promise
   const path = args.path;
   if (typeof path !== "string") return "ERROR: read: path must be a string";
   const abs = resolve(ctx.cwd, path);
-  const file = Bun.file(abs);
+  const file = Kino.file(abs);
   if (!await file.exists()) return `ERROR: file not found: ${path}`;
   const head = new Uint8Array(await file.slice(0, 12).arrayBuffer());
   if (sniffMime(head) !== undefined) {

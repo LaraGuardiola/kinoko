@@ -8,7 +8,6 @@ import { chmodSync, mkdirSync, unlinkSync } from "node:fs";
 import { isPipe } from "./link.ts";
 import { dirname, join } from "node:path";
 import { stat } from "node:fs/promises";
-import type { Server, ServerWebSocket } from "bun";
 import type { AgentEvent } from "../agent-events.ts";
 import type { Image } from "../types.ts";
 import { withoutImageBytes } from "../inspect.ts";
@@ -77,12 +76,12 @@ type Incoming = {
   what?: string; // inspect: request, system or tools
 };
 
-export function serve(opts: ServeOptions): { server: Server<Socket>; lan?: Server<Socket>; agents: Agents; watch: (listener: Watcher) => () => void; announce: (msg: object) => void; stop: () => void } {
-  const sockets = new Set<ServerWebSocket<Socket>>();
+export function serve(opts: ServeOptions): { server: KinoServer<Socket>; lan?: KinoServer<Socket>; agents: Agents; watch: (listener: Watcher) => () => void; announce: (msg: object) => void; stop: () => void } {
+  const sockets = new Set<KinoServerWebSocket<Socket>>();
   // Every agent's events, attached or not: the Telegram bridge listens here.
   const watchers = new Set<Watcher>();
   const log = opts.log ?? (() => undefined);
-  const send = (ws: ServerWebSocket<Socket>, msg: object): void => void ws.send(JSON.stringify(msg));
+  const send = (ws: KinoServerWebSocket<Socket>, msg: object): void => void ws.send(JSON.stringify(msg));
   const broadcast = (msg: object): void => {
     for (const ws of sockets) send(ws, msg);
   };
@@ -101,7 +100,7 @@ export function serve(opts: ServeOptions): { server: Server<Socket>; lan?: Serve
   // A burst of wrong pairing codes (Funnel puts the server on the internet) is slowed down.
   let failures: number[] = [];
 
-  async function handle(ws: ServerWebSocket<Socket>, msg: Incoming): Promise<void> {
+  async function handle(ws: KinoServerWebSocket<Socket>, msg: Incoming): Promise<void> {
     const ok = (extra: object = {}): void => send(ws, { type: "ok", id: msg.id, ...extra });
     const fail = (detail: string): void => send(ws, { type: "error", id: msg.id, detail });
     const agent = msg.agent ?? "";
@@ -185,8 +184,8 @@ export function serve(opts: ServeOptions): { server: Server<Socket>; lan?: Serve
   const lan = opts.lan ? { urls: opts.lan.urls, fingerprint: opts.lan.identity.fingerprint } : undefined;
 
   // The same hub on each address it listens on: here (Tailscale brings the phone in), and the LAN.
-  const listen = (where: { hostname: string; port: number; tls?: { cert: string; key: string } }): Server<Socket> =>
-    Bun.serve<Socket>({
+  const listen = (where: { hostname: string; port: number; tls?: { cert: string; key: string } }): KinoServer<Socket> =>
+    Kino.serve<Socket>({
       ...where,
       // Kinoko Lab: a page anyone may load (it holds nothing); it pairs like any device to see agents.
       // Bun bundles it (TypeScript and CSS) once, and into the binary on `bun build --compile`.
@@ -253,7 +252,7 @@ export function serve(opts: ServeOptions): { server: Server<Socket>; lan?: Serve
     });
 
   const server = listen({ hostname: opts.host ?? "127.0.0.1", port: opts.port });
-  let lanServer: Server<Socket> | undefined;
+  let lanServer: KinoServer<Socket> | undefined;
   if (opts.lan) {
     try {
       lanServer = listen({ hostname: opts.lan.host ?? "0.0.0.0", port: opts.lan.port, tls: { cert: opts.lan.identity.cert, key: opts.lan.identity.key } });
@@ -311,7 +310,7 @@ function listenForTerminals(path: string, agents: Agents, log: (line: string) =>
       // none
     }
   }
-  const listener = Bun.listen<Link>({
+  const listener = Kino.listen<Link>({
     unix: path,
     socket: {
       open(socket) {

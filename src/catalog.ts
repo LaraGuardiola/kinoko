@@ -52,8 +52,8 @@ export const SKILLS: Kind = {
   entry: "SKILL.md",
   repo: "https://github.com/LaraGuardiola/kinoko-skills.git",
   shared: ".agents/skills",
-  describe: async (folder) => frontmatter(await Bun.file(join(folder, "SKILL.md")).text().catch(() => "")).description ?? "",
-  platforms: async (folder) => platformsOf(frontmatter(await Bun.file(join(folder, "SKILL.md")).text().catch(() => "")).platforms),
+  describe: async (folder) => frontmatter(await Kino.file(join(folder, "SKILL.md")).text().catch(() => "")).description ?? "",
+  platforms: async (folder) => platformsOf(frontmatter(await Kino.file(join(folder, "SKILL.md")).text().catch(() => "")).platforms),
 };
 
 export interface Entry {
@@ -101,7 +101,7 @@ const NAME = /^[a-z0-9][a-z0-9_-]*$/i;
 
 export const spawnRun: Run = async (cmd, cwd, signal) => {
   try {
-    const proc = Bun.spawn(cmd, { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+    const proc = Kino.spawn(cmd, { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
     const kill = (): void => proc.kill();
     signal.addEventListener("abort", kill, { once: true });
     const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
@@ -113,12 +113,12 @@ export const spawnRun: Run = async (cmd, cwd, signal) => {
 };
 
 async function exists(path: string): Promise<boolean> {
-  return Bun.file(path).exists();
+  return Kino.file(path).exists();
 }
 
 async function json(path: string): Promise<Record<string, unknown>> {
   try {
-    const value: unknown = await Bun.file(path).json();
+    const value: unknown = await Kino.file(path).json();
     return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
   } catch {
     return {};

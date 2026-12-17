@@ -96,8 +96,8 @@ if (process.argv[2] === "--install-omarchy-icon") {
 // `kinoko serve ...`: the hub for the phone app, a program of its own (it runs agents as children).
 if (process.argv[2] === "serve") {
   const { runServe } = await import("./serve/main.ts");
-  // Children run this same kinoko: the compiled binary itself, or bun with this file.
-  const command = Bun.main.endsWith(".ts") ? [process.execPath, Bun.main] : [process.execPath];
+  // Children run this same kinoko: the compiled binary itself, or kino with this file.
+  const command = Kino.main.endsWith(".ts") ? [process.execPath, "run", Kino.main] : [process.execPath];
   await runServe(process.argv.slice(3), { command, version: VERSION });
   process.exit(process.exitCode ?? 0);
 }
@@ -183,8 +183,8 @@ if (previous && !tui) process.stderr.write(`[resumed ${session.meta.id}]\n`);
 // date is the session's own: a session resumed the next day keeps its prompt, and the engine's cache.
 const context = await discoverContext(cwd);
 let skills = await discoverSkills(cwd); // read again by /new
-/** The OS and the bash tool's shell, for the prompt: what commands work here. */
-const systemLine = (): string => `${{ linux: "Linux", darwin: "macOS", win32: "Windows" }[process.platform as string] ?? process.platform}; the bash tool runs ${shell().name}`;
+/** The OS, JS runtime and the bash tool's shell, for the prompt: what commands work here. */
+const systemLine = (): string => `${{ linux: "Linux", darwin: "macOS", win32: "Windows" }[process.platform as string] ?? process.platform}; runtime: Kino ${Kino.version}; the bash tool runs ${shell().name}`;
 
 // The prompt names the model, so a switch from the models menu gets its own (the engine's cache is
 // lost on a switch anyway); for one model it stays byte-stable.
@@ -390,7 +390,7 @@ if (tui) {
       const size = `${term.cols}x${term.rows}`;
       term.stop();
       try {
-        const child = Bun.spawn(userShellArgv(command), { cwd, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+        const child = Kino.spawn(userShellArgv(command), { cwd, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
         return await child.exited;
       } finally {
         term.start();
@@ -517,11 +517,11 @@ async function applyExtension(name: string, change: Change): Promise<string> {
 async function applySkill(name: string, change: Change): Promise<string> {
   const installed = join(userHome(), ".kinoko", "skills", name, "SKILL.md");
   const sharedPath = join(userHome(), ".agents", "skills", name, "SKILL.md");
-  const path = (await Bun.file(installed).exists()) ? installed : sharedPath;
+  const path = (await Kino.file(installed).exists()) ? installed : sharedPath;
   if (change === "remove" || change === "disable") {
     agent.note(`The skill ${name} was ${change === "remove" ? "removed" : "switched off"}: do not use it.`);
   } else {
-    const meta = frontmatter(await Bun.file(path).text().catch(() => ""));
+    const meta = frontmatter(await Kino.file(path).text().catch(() => ""));
     agent.note(`A skill is now available (installed or updated), read its file when a task matches:\n<skill path="${path}" name="${meta.name ?? name}">${meta.description ?? ""}</skill>`);
   }
   return "the model hears of it with your next message";

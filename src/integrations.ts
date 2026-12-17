@@ -39,7 +39,7 @@ export function integrationsFile(home: string): string {
 
 export async function readIntegrations(home: string): Promise<Integrations> {
   try {
-    const data = (await Bun.file(integrationsFile(home)).json()) as Integrations;
+    const data = (await Kino.file(integrationsFile(home)).json()) as Integrations;
     const t = data.telegram;
     if (t === undefined || typeof t.token !== "string" || t.token === "") return {};
     return {
@@ -66,7 +66,7 @@ export async function writeIntegrations(home: string, all: Integrations): Promis
   const path = integrationsFile(home);
   await mkdir(join(home, ".kinoko"), { recursive: true });
   const tmp = `${path}.${process.pid}.${++writes}.tmp`;
-  await Bun.write(tmp, `${JSON.stringify(all, null, 2)}\n`);
+  await Kino.write(tmp, `${JSON.stringify(all, null, 2)}\n`);
   await chmod(tmp, 0o600);
   await rename(tmp, path);
 }

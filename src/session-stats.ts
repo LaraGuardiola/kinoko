@@ -82,7 +82,7 @@ export async function listSessions(dir: string): Promise<SessionSummary[]> {
     names.map(async (name) => {
       const path = join(dir, name);
       const session = await Session.load(path).catch(() => undefined);
-      return session && !session.empty ? summarize(session, Bun.file(path).lastModified) : undefined;
+      return session && !session.empty ? summarize(session, Kino.file(path).lastModified) : undefined;
     }),
   );
   return read.filter((s) => s !== undefined).toSorted((a, b) => b.updated - a.updated);

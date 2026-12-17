@@ -137,7 +137,7 @@ export class Session {
   }
 
   static async load(path: string): Promise<Session> {
-    const records = parseRecords(await Bun.file(path).text());
+    const records = parseRecords(await Kino.file(path).text());
     const first = records[0];
     if (!first || first.type !== "session") throw new Error(`not a kinoko session: ${path}`);
     const session = new Session(path, first.meta);

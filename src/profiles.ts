@@ -78,7 +78,7 @@ export const PROFILES: Profile[] = [
 export async function readProfiles(home: string): Promise<Profile[]> {
   const all = new Map(PROFILES.map((p) => [p.name, p]));
   try {
-    const data = (await Bun.file(join(home, ".kinoko", "profiles.json")).json()) as { profiles?: Partial<Profile>[] };
+    const data = (await Kino.file(join(home, ".kinoko", "profiles.json")).json()) as { profiles?: Partial<Profile>[] };
     for (const p of data.profiles ?? []) {
       if (typeof p.name !== "string" || !p.name) continue;
       const base = all.get(p.name);
@@ -92,7 +92,7 @@ export async function readProfiles(home: string): Promise<Profile[]> {
 
 export async function currentProfile(home: string): Promise<string | undefined> {
   try {
-    const name = ((await Bun.file(join(home, ".kinoko", "profile.json")).json()) as { name?: unknown }).name;
+    const name = ((await Kino.file(join(home, ".kinoko", "profile.json")).json()) as { name?: unknown }).name;
     return typeof name === "string" ? name : undefined;
   } catch {
     return undefined;
@@ -114,7 +114,7 @@ const wants = (list: string[] | "*", except: string[] | undefined, name: string)
  */
 export async function applyProfile(host: CommandHost, home: string, profile: Profile, signal: AbortSignal): Promise<string> {
   // Remembered first: what is switched next already shows it as the one in use.
-  await Bun.write(join(home, ".kinoko", "profile.json"), `${JSON.stringify({ name: profile.name })}\n`);
+  await Kino.write(join(home, ".kinoko", "profile.json"), `${JSON.stringify({ name: profile.name })}\n`);
   const done = { installed: 0, on: 0, off: 0 };
   const missing: string[] = [];
   for (const kind of ["extensions", "skills"] as const) {

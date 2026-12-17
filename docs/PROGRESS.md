@@ -1525,3 +1525,14 @@ Deferred, for whenever an Anthropic model is actually needed:
   `bun run check` green (641 tests, 0 warnings), rebuilt and reinstalled `~/.local/bin/kinoko`,
   tagged `v0.5.2` and pushed to `origin`.
 - NOT done: no protocol version change needed.
+
+
+## feat/kino-runtime: port Kinoko 100% natively to the Kino JavaScript runtime
+- `src/kino.d.ts`: added complete ambient TypeScript declarations for `Kino.*` (`Kino.file`, `Kino.write`, `Kino.spawn`, `Kino.serve`, `Kino.listen`, `Kino.connect`, `Kino.Image`, `Kino.Glob`, `Kino.CryptoHasher`, `Kino.hash`, `Kino.which`, `Kino.sleep`, `Kino.main`, `Kino.version`).
+- Ported all 39 production modules across `src/`, `src/tools/`, `src/tui/`, and `src/serve/` from `Bun.*` / `from "bun"` to native `Kino.*` APIs (zero `Bun` references in production code).
+- `src/main.ts`: `systemLine()` now reports `runtime: Kino ${Kino.version}` so the model knows its runtime without guessing, and `kinoko serve` spawns uncompiled `.ts` children via `[process.execPath, "run", Kino.main]`.
+- `package.json` & `AGENTS.md`: updated `start` (`kino run src/main.ts`) and `build` (`kino build --compile --outfile kinoko-out/kinoko src/main.ts`, pure Kino without `--compat-bun`).
+- `bunfig.toml` & `src/testing/kino-preload.ts`: minimal test-only preload mapping `Kino` to `Bun` so all 77 `bun:test` files continue to pass until `kino test` exists.
+- Verified: `bun run check` (`oxlint --deny-warnings`, `tsc --noEmit`, `tsc --noEmit -p src/serve/lab`, 641 tests / 0 failures / 0 warnings), compiled `kinoko-out/kinoko` natively with Kino in ~26 ms, verified live RPC and print modes, and installed `~/.local/bin/kinoko`.
+- NOT done: `src/testing/` still runs on `bun test` (no `kino test` runner yet); `Kino.serve` server-side TLS (`lan` HTTPS listener in `kinoko serve`) is not yet implemented in `kino-runtime` (Tailscale/localhost HTTP+WS and Unix socket terminal linking work natively).
+- Assumptions: keeping `src/testing/` on `bun test` via `bunfig.toml` preload preserves 100% of the existing 641-test suite while production code and compiled binary are 100% pure Kino.

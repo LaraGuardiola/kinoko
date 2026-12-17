@@ -22,7 +22,7 @@ export interface Project {
 
 /** The head of a session file: its meta line and the first user message, without reading it all. */
 async function head(path: string): Promise<{ id?: string; cwd?: string; title: string }> {
-  const file = Bun.file(path);
+  const file = Kino.file(path);
   const text = await file.slice(0, 64 * 1024).text().catch(() => "");
   let id: string | undefined;
   let cwd: string | undefined;

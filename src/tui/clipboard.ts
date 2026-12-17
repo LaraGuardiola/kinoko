@@ -11,7 +11,7 @@ export type Feed = (cmd: string[], input: string, signal: AbortSignal) => Promis
 
 const feed: Feed = async (cmd, input, signal) => {
   try {
-    const proc = Bun.spawn(cmd, { stdin: new Blob([input]), stdout: "ignore", stderr: "ignore", signal: signal });
+    const proc = Kino.spawn(cmd, { stdin: new Blob([input]), stdout: "ignore", stderr: "ignore", signal: signal });
     return (await proc.exited) === 0;
   } catch {
     return false;

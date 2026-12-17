@@ -5,7 +5,6 @@
 // starts later, or restarts, is found within a few seconds. KINOKO_LINK=0 keeps a terminal out.
 
 import { stat } from "node:fs/promises";
-import type { Socket } from "bun";
 import type { CommandHost } from "../commands.ts";
 import type { Agent } from "../loop.ts";
 import { Rpc } from "../rpc.ts";
@@ -28,7 +27,7 @@ export interface LinkOptions {
 export function linkToHub(opts: LinkOptions): () => void {
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let conn: Socket<undefined> | undefined;
+  let conn: KinoSocket<undefined> | undefined;
 
   const later = (): void => {
     if (stopped) return;
@@ -43,7 +42,7 @@ export function linkToHub(opts: LinkOptions): () => void {
     let rpc: Rpc | undefined;
     let buffer = "";
     try {
-      conn = await Bun.connect({
+      conn = await Kino.connect({
         unix: opts.socket,
         socket: {
           open(socket) {
@@ -88,7 +87,7 @@ export function linkToHub(opts: LinkOptions): () => void {
 /** Where the hub listens for this user's terminals: a Unix socket in ~/.kinoko (mode 600); on
  *  Windows, which has no socket files, a named pipe whose name comes from the home folder. */
 export function hubSocket(home: string, platform: NodeJS.Platform = process.platform): string {
-  return platform === "win32" ? `\\\\.\\pipe\\kinoko-serve-${Bun.hash(home.toLowerCase()).toString(36)}` : join(home, ".kinoko", "serve.sock");
+  return platform === "win32" ? `\\\\.\\pipe\\kinoko-serve-${Kino.hash(home.toLowerCase()).toString(36)}` : join(home, ".kinoko", "serve.sock");
 }
 
 /** A named pipe is no file: whether it is there is known by connecting. */
@@ -97,7 +96,7 @@ export const isPipe = (path: string): boolean => path.startsWith("\\\\.\\pipe\\"
 /** Whether a hub listens on `socket` (a connection opened and closed at once, never a hello). */
 export async function hubRunning(socket: string): Promise<boolean> {
   try {
-    const conn = await Bun.connect({ unix: socket, socket: { data: () => undefined } });
+    const conn = await Kino.connect({ unix: socket, socket: { data: () => undefined } });
     conn.end();
     return true;
   } catch {

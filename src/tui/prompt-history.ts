@@ -15,7 +15,7 @@ const historyFile = (home: string): string => `${home}/.kinoko/history.jsonl`;
 export async function loadPromptHistory(home: string): Promise<string[]> {
   let lines: string[];
   try {
-    lines = (await Bun.file(historyFile(home)).text()).split("\n").filter((line) => line !== "");
+    lines = (await Kino.file(historyFile(home)).text()).split("\n").filter((line) => line !== "");
   } catch {
     return [];
   }

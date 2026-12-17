@@ -62,7 +62,7 @@ interface Row {
 
 /** When a file last changed (0 when it is gone): read without blocking. */
 function mtimeMs(file: string): Promise<number> {
-  return Bun.file(file)
+  return Kino.file(file)
     .stat()
     .then((st) => st.mtimeMs)
     .catch(() => 0);
@@ -223,7 +223,7 @@ async function validate(args: SearchArgs, ctx: ToolContext): Promise<null | stri
   const raw = typeof args.path === "string" && args.path !== "" ? args.path : ".";
   // resolve() keeps absolute paths and `..` working, instead of gluing them onto the cwd.
   const path = resolve(ctx.cwd, raw);
-  const dir = await Bun.file(path)
+  const dir = await Kino.file(path)
     .stat()
     .then((st) => st.isDirectory())
     .catch(() => undefined);

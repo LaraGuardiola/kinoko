@@ -24,11 +24,11 @@ export async function gitBranch(cwd: string): Promise<string | undefined> {
 
 async function readHead(git: string): Promise<string | undefined> {
   let gitDir = git;
-  const dotGit = Bun.file(git);
+  const dotGit = Kino.file(git);
   // A worktree or submodule has a .git FILE pointing at the real directory.
   const pointer = await dotGit.text().catch(() => undefined);
   if (pointer?.startsWith("gitdir:")) gitDir = resolve(dirname(git), pointer.slice(7).trim());
-  const head = await Bun.file(`${gitDir}/HEAD`).text().catch(() => undefined);
+  const head = await Kino.file(`${gitDir}/HEAD`).text().catch(() => undefined);
   if (head === undefined) return undefined;
   const ref = head.trim();
   if (ref.startsWith("ref: ")) return ref.slice(5).replace(/^refs\/heads\//, "");

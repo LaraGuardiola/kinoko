@@ -56,7 +56,7 @@ function ago(ms: number | undefined): string {
 /** The running hub, if there is one: its state file names a live process. */
 async function running(): Promise<State | undefined> {
   try {
-    const state = (await Bun.file(STATE).json()) as State;
+    const state = (await Kino.file(STATE).json()) as State;
     process.kill(state.pid, 0);
     return state;
   } catch {
@@ -214,7 +214,7 @@ export async function runServe(argv: string[], opts: { command: string[]; versio
   if (lan) out(`  lan      ${bold(lan.url)}  ${dim("(this network, encrypted: no Tailscale needed here)")}`);
   // No tailnet: the local network is the address the app is given first.
   if (lan && !shared) url = lan.url;
-  await Bun.write(STATE, JSON.stringify({ pid: process.pid, port, url, funnel, ...(lan ? { lan } : {}) } satisfies State));
+  await Kino.write(STATE, JSON.stringify({ pid: process.pid, port, url, funnel, ...(lan ? { lan } : {}) } satisfies State));
 
   const paired = await devices.list();
   out(`  devices  ${paired.length === 0 ? "none yet" : paired.map((d) => `${d.name} (seen ${ago(d.seen)})`).join(", ")}`);

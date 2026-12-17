@@ -30,7 +30,7 @@ export function gitBash(which: Which, exists: (path: string) => boolean): string
   return undefined;
 }
 
-export function shellFor(platform: NodeJS.Platform = process.platform, which: Which = (p) => Bun.which(p), exists = (p: string) => Bun.file(p).size > 0): Shell {
+export function shellFor(platform: NodeJS.Platform = process.platform, which: Which = (p) => Kino.which(p), exists = (p: string) => Kino.file(p).size > 0): Shell {
   if (platform !== "win32") return { name: "sh (POSIX shell)", argv: (c) => ["sh", "-c", c], detached: true };
   const bash = gitBash(which, exists);
   if (bash) return { name: "bash (Git for Windows)", argv: (c) => [bash, "-c", c], detached: false };
@@ -58,7 +58,7 @@ export function userShellArgv(command: string, env: Record<string, string | unde
 export function killTree(pid: number, signal: NodeJS.Signals = "SIGKILL", platform: NodeJS.Platform = process.platform): void {
   if (platform === "win32") {
     try {
-      Bun.spawn(["taskkill", "/pid", String(pid), "/T", "/F"], { stdout: "ignore", stderr: "ignore", stdin: "ignore" });
+      Kino.spawn(["taskkill", "/pid", String(pid), "/T", "/F"], { stdout: "ignore", stderr: "ignore", stdin: "ignore" });
     } catch {
       // gone already, or no taskkill
     }

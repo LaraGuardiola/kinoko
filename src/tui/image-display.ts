@@ -1,7 +1,7 @@
 // Pictures in the terminal: when the model reads an image, the TUI draws a preview of it.
 // Terminals that support Sixel (foot, xterm, ...) get the picture itself (see sixel.ts);
 // the others get coloured upper-half blocks, which work anywhere with truecolor. Decoding and
-// resizing use Bun.Image; the PNG it produces is decoded here so no runtime dependency is added.
+// resizing use Kino.Image; the PNG it produces is decoded here so no runtime dependency is added.
 
 import { inflateSync } from "node:zlib";
 import type { Image } from "../types.ts";
@@ -155,7 +155,7 @@ export function sixel(width: number, height: number, data: Uint8Array): string {
 
 /** Decode, resize and prepare one attached picture for the terminal. */
 export async function prepareImage(image: Image, target: ImageTarget): Promise<PreparedImage> {
-  const source = new Bun.Image(Buffer.from(image.data, "base64"));
+  const source = new Kino.Image(Buffer.from(image.data, "base64"));
   const meta = await source.metadata();
   const maxCols = Math.max(8, target.cols - 2);
   let width: number;

@@ -4,7 +4,6 @@
 // stop a job: the jobs page does (Del twice), and so does quitting kinoko.
 
 import { closeSync, mkdirSync, openSync } from "node:fs";
-import type { FileSink } from "bun";
 import { join } from "node:path";
 import { groupAlive, killTree, leftNote, shell } from "./shell.ts";
 
@@ -31,7 +30,7 @@ const TAIL_CHARS = 64 * 1024;
 export class Jobs {
   #dir: string;
   #onEnd: (job: Job) => void;
-  #jobs: Array<{ job: Job; tail: string; out: FileSink; ended: Promise<void> }> = [];
+  #jobs: Array<{ job: Job; tail: string; out: KinoFileSink; ended: Promise<void> }> = [];
   #listeners = new Set<() => void>();
   #next = 1;
   #stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
@@ -46,9 +45,9 @@ export class Jobs {
     mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
     const id = this.#next++;
     const log = join(this.#dir, `${this.#stamp}-${id}.log`);
-    // The log is the user's alone (0600); Bun writes it through the descriptor, closed at the end.
+    // The log is the user's alone (0600); Kino writes it through the descriptor, closed at the end.
     const fd = openSync(log, "w", 0o600);
-    const out = Bun.file(fd).writer();
+    const out = Kino.file(fd).writer();
     const ended = Promise.withResolvers<void>();
     const job: Job = { id, command, cwd, pid: -1, started: Date.now(), state: "running", log };
     const entry = { job, tail: "", out, ended: ended.promise };
@@ -74,7 +73,7 @@ export class Jobs {
     let child;
     try {
       const sh = shell();
-      child = Bun.spawn(sh.argv(command), { detached: sh.detached, cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      child = Kino.spawn(sh.argv(command), { detached: sh.detached, cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     } catch (e) {
       take(`\n[could not start: ${e instanceof Error ? e.message : String(e)}]\n`);
       void finish(null);
@@ -92,7 +91,7 @@ export class Jobs {
     // waits a second at most for its pipes: on Windows something it started can hold them open.
     const proc = child;
     const output = Promise.all([read(proc.stdout), read(proc.stderr)]);
-    const drained = proc.exited.then(() => (job.state === "killed" ? Promise.race([output, Bun.sleep(1_000)]) : output));
+    const drained = proc.exited.then(() => (job.state === "killed" ? Promise.race([output, Kino.sleep(1_000)]) : output));
     void Promise.all([proc.exited, drained])
       .catch(() => undefined)
       .then(() => finish(proc.exitCode));

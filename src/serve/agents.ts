@@ -89,7 +89,7 @@ export function lineQueue(): { push: (line: string) => void; end: () => void; li
 }
 
 export const spawnChild: Spawn = (cmd, cwd) => {
-  const proc = Bun.spawn(cmd, { cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const proc = Kino.spawn(cmd, { cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   return {
     // An agent that died meanwhile has no reader: its pipe refuses (EPIPE), which must not take the
     // hub down. Its exit is handled where `exited` is.

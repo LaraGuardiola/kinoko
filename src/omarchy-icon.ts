@@ -84,10 +84,10 @@ async function writeAtomic(path: string, content: string): Promise<void> {
 
 async function defaultCloneAgents(home: string, signal?: AbortSignal): Promise<boolean> {
   if (signal?.aborted) return false;
-  const bin = Bun.which("omarchy");
+  const bin = Kino.which("omarchy");
   if (!bin) return false;
   try {
-    const proc = Bun.spawn([bin, "plugin", "clone", AGENTS_PLUGIN_ID], {
+    const proc = Kino.spawn([bin, "plugin", "clone", AGENTS_PLUGIN_ID], {
       stdin: "ignore",
       stdout: "ignore",
       stderr: "ignore",

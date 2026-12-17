@@ -26,7 +26,7 @@ interface Store {
 const PAIRING_MS = 10 * 60_000;
 
 function hash(value: string): string {
-  return new Bun.CryptoHasher("sha256").update(value).digest("hex");
+  return new Kino.CryptoHasher("sha256").update(value).digest("hex");
 }
 
 function same(a: string, b: string): boolean {
@@ -52,7 +52,7 @@ export class Devices {
 
   async #load(): Promise<Store> {
     try {
-      const data = (await Bun.file(this.#file).json()) as Partial<Store>;
+      const data = (await Kino.file(this.#file).json()) as Partial<Store>;
       return { devices: Array.isArray(data.devices) ? data.devices : [], pairing: Array.isArray(data.pairing) ? data.pairing : [] };
     } catch {
       return { devices: [], pairing: [] };
@@ -69,7 +69,7 @@ export class Devices {
   async #save(store: Store): Promise<void> {
     // Written beside and renamed: a crash mid-write never leaves a broken file of tokens.
     const tmp = `${this.#file}.${process.pid}.tmp`;
-    await Bun.write(tmp, `${JSON.stringify(store, null, 2)}\n`);
+    await Kino.write(tmp, `${JSON.stringify(store, null, 2)}\n`);
     await chmod(tmp, 0o600);
     await rename(tmp, this.#file);
   }

@@ -63,7 +63,7 @@ export async function restoreTracker(messages: Message[], cwd: string): Promise<
   let restored = 0;
   for (const [path, content] of known) {
     if (content === undefined) continue;
-    const file = Bun.file(path);
+    const file = Kino.file(path);
     // oxlint-disable-next-line no-await-in-loop -- a handful of small files, once, at resume
     const disk = await file.text().catch(() => undefined);
     if (disk === undefined || body(disk) !== body(content)) continue;

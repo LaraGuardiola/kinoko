@@ -24,7 +24,7 @@ export type Git = (args: string[], cwd: string, signal: AbortSignal) => Promise<
 /** Runs git; undefined when it fails (not a repository, no HEAD yet, no git at all). */
 export const runGit: Git = async (args, cwd, signal) => {
   try {
-    const proc = Bun.spawn(["git", "-c", "core.quotepath=off", ...args], { cwd, stdout: "pipe", stderr: "ignore", stdin: "ignore", signal });
+    const proc = Kino.spawn(["git", "-c", "core.quotepath=off", ...args], { cwd, stdout: "pipe", stderr: "ignore", stdin: "ignore", signal });
     const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
     return code === 0 ? out : undefined;
   } catch {
@@ -47,7 +47,7 @@ export function parseNumstat(out: string): FileChange[] {
 
 /** Lines of a new file; undefined for a binary or a huge one (counting it is not worth a stall). */
 async function linesOf(path: string): Promise<number | undefined> {
-  const file = Bun.file(path);
+  const file = Kino.file(path);
   if (file.size > 1_000_000) return undefined;
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (bytes.includes(0)) return undefined;

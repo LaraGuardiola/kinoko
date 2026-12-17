@@ -8,7 +8,7 @@ export type Run = (cmd: string[], signal: AbortSignal) => Promise<{ code: number
 
 export const runCommand: Run = async (cmd, signal) => {
   try {
-    const proc = Bun.spawn(cmd, { stdin: "ignore", stdout: "pipe", stderr: "pipe", signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) });
+    const proc = Kino.spawn(cmd, { stdin: "ignore", stdout: "pipe", stderr: "pipe", signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) });
     const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     return { code, out: code === 0 ? out : `${err}${out}`.trim() };
   } catch {

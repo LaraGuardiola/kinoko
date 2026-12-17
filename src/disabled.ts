@@ -14,7 +14,7 @@ function file(home: string): string {
 
 export async function readDisabled(home: string): Promise<Disabled> {
   try {
-    const data = (await Bun.file(file(home)).json()) as Partial<Disabled>;
+    const data = (await Kino.file(file(home)).json()) as Partial<Disabled>;
     return { extensions: Array.isArray(data.extensions) ? data.extensions : [], skills: Array.isArray(data.skills) ? data.skills : [] };
   } catch {
     return { extensions: [], skills: [] };
@@ -26,5 +26,5 @@ export async function setDisabled(home: string, kind: Toggleable, name: string, 
   const all = await readDisabled(home);
   const rest = all[kind].filter((n) => n !== name);
   all[kind] = off ? [...rest, name].toSorted() : rest;
-  await Bun.write(file(home), `${JSON.stringify(all, null, 2)}\n`);
+  await Kino.write(file(home), `${JSON.stringify(all, null, 2)}\n`);
 }

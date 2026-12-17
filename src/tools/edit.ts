@@ -154,7 +154,7 @@ async function editRun(args: Record<string, unknown>, ctx: ToolContext): Promise
   const path = args.path;
   if (typeof path !== "string") return "ERROR: edit: missing path (string)";
   const abs = resolve(ctx.cwd, path);
-  const file = Bun.file(abs);
+  const file = Kino.file(abs);
   if (!await file.exists()) return `ERROR: edit: file not found: ${path}`;
   const content = await file.text();
   if (fileIsBinary(content)) return `ERROR: edit refused: ${path} looks binary`;
@@ -213,7 +213,7 @@ async function editRun(args: Record<string, unknown>, ctx: ToolContext): Promise
     if (r === undefined) continue;
     out = out.slice(0, r.start) + r.repl + out.slice(r.end);
   }
-  await Bun.write(abs, out);
+  await Kino.write(abs, out);
   await remember(abs, out);
   return {
     text: `edited ${path}: ${ranges.length} edit(s) applied. The file now reads:\n${changed(out, ranges)}`,
