@@ -115,7 +115,8 @@ export class Session {
   #byId = new Map<string, Message>();
   #log: Message[] = []; // append order, the whole history
   #head: string | undefined;
-  #compaction: { summary: string; keepFrom: string } | undefined;
+  /** Every compaction record by summary message id, so `view()` can replay them in order. */
+  #compactionBySummary = new Map<string, string>();
   #model: SessionModel | undefined;
   #compactions = 0;
 
@@ -159,7 +160,6 @@ export class Session {
     const stored = summary.parentId ? summary : { ...summary, parentId: this.#log.at(-1)?.id };
     await this.#write({ type: "message", message: stored });
     await this.#write({ type: "compaction", summary: stored.id, keepFrom });
-    this.#compaction = { summary: stored.id, keepFrom };
     return stored;
   }
 
@@ -208,17 +208,29 @@ export class Session {
     return out.toReversed();
   }
 
-  /** What the model should see: the summary plus the verbatim tail after the last compaction. */
+  /** What the model should see: the summary plus the verbatim tail after the last compaction,
+   *  followed by everything appended afterwards. Replays each compaction along the active branch
+   *  so multiple compactions and a resumed conversation both land at the real end. */
   view(): Message[] {
-    const compaction = this.#compaction;
-    const head = this.activeBranch();
-    if (!compaction) return head;
-    const summary = this.#byId.get(compaction.summary);
-    const from = this.#log.findIndex((m) => m.id === compaction.keepFrom);
-    const to = this.#log.findIndex((m) => m.id === compaction.summary);
-    if (!summary || from < 0 || to < from) return head;
-    // The tail's replayed thinking and usage belong to the history before the summary (compact.ts).
-    return [summary, ...this.#log.slice(from, to).map(({ replay: _replay, usage: _usage, ...m }) => m)];
+    const branch = this.activeBranch();
+    if (this.#compactionBySummary.size === 0) return branch;
+    const view: Message[] = [];
+    for (const message of branch) {
+      const keepFrom = this.#compactionBySummary.get(message.id);
+      if (keepFrom === undefined) {
+        view.push(message);
+        continue;
+      }
+      const from = view.findIndex((m) => m.id === keepFrom);
+      if (from < 0) {
+        view.push(message);
+        continue;
+      }
+      // The tail's replayed thinking and usage belong to the history before the summary (compact.ts).
+      const tail = view.slice(from).map(({ replay: _replay, usage: _usage, ...m }) => m);
+      view.splice(0, view.length, message, ...tail);
+    }
+    return view;
   }
 
   /** One append per record: O_APPEND, so a resumed session can never rewrite earlier lines. */
@@ -235,7 +247,7 @@ export class Session {
     } else if (record.type === "head") {
       this.#head = record.id;
     } else if (record.type === "compaction") {
-      this.#compaction = { summary: record.summary, keepFrom: record.keepFrom };
+      this.#compactionBySummary.set(record.summary, record.keepFrom);
       this.#compactions++;
     } else if (record.type === "model") {
       const { type: _type, ...model } = record;

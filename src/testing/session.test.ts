@@ -218,6 +218,56 @@ describe("session log", () => {
     expect(JSON.parse(lines.at(-1)!).type).toBe("compaction");
   });
 
+  test("6b. messages appended after a compaction stay at the end when resumed", async () => {
+    const session = await Session.create({ cwd: CWD, model: "m", home: HOME });
+    for (const id of ["m1", "m2", "m3", "m4"]) {
+      // oxlint-disable-next-line no-await-in-loop -- appends must land in order
+      await session.append({ id, role: "user", content: `body ${id}` });
+    }
+    await session.markCompaction({ id: "s1", role: "user", content: "<compacted_summary>first" }, "m3");
+    await session.append({ id: "m5", role: "user", content: "after one" });
+    await session.append({ id: "m6", role: "assistant", content: "after two" });
+
+    const reloaded = await Session.load(session.path);
+    expect(reloaded.view().map((m) => m.id)).toEqual(["s1", "m3", "m4", "m5", "m6"]);
+    // The full log is still there and the resumed agent continues from the real end.
+    expect(reloaded.history.map((m) => m.id)).toEqual(["m1", "m2", "m3", "m4", "s1", "m5", "m6"]);
+    const next = agentWith(reloaded, { stream: async function* (): AsyncIterable<StreamEvent> {
+      yield { type: "text", delta: "resumed at the end" };
+      yield { type: "done", stop: "end" };
+    } });
+    expect(next.messages.at(-1)!.id).toBe("m6");
+  });
+
+  test("6c. multiple compactions replay in order and keep everything after the last one", async () => {
+    const session = await Session.create({ cwd: CWD, model: "m", home: HOME });
+    for (const id of ["a1", "a2", "a3", "a4", "a5", "a6"]) {
+      // oxlint-disable-next-line no-await-in-loop -- appends must land in order
+      await session.append({ id, role: "user", content: `body ${id}` });
+    }
+    // First compaction keeps a4..a6.
+    await session.markCompaction({ id: "c1", role: "user", content: "<compacted_summary>one" }, "a4");
+    await session.append({ id: "a7", role: "user", content: "body a7", usage: { input: 1, output: 2 } });
+    await session.append({ id: "a8", role: "assistant", content: "body a8" });
+
+    // Second compaction sees [c1, a4, a5, a6, a7, a8] and keeps a6..a8.
+    await session.markCompaction({ id: "c2", role: "user", content: "<compacted_summary>two" }, "a6");
+    await session.append({ id: "a9", role: "user", content: "body a9" });
+    await session.append({ id: "a10", role: "assistant", content: "body a10" });
+
+    const reloaded = await Session.load(session.path);
+    const view = reloaded.view();
+    expect(view.map((m) => m.id)).toEqual(["c2", "a6", "a7", "a8", "a9", "a10"]);
+    expect(view[0]!.content).toBe("<compacted_summary>two");
+    expect(view.at(-1)!.content).toBe("body a10");
+    // Usage from the old kept tail was stripped; newer messages keep theirs.
+    expect(view.find((m) => m.id === "a7")!.usage).toBeUndefined();
+    // Everything is still in the log, and forking before the compactions returns the raw branch.
+    expect(reloaded.activeBranch()).toHaveLength(11);
+    await reloaded.setHead("a3");
+    expect((await Session.load(session.path)).view().map((m) => m.id)).toEqual(["a1", "a2", "a3"]);
+  });
+
   test("7. --session finds an id, or a prefix only one session has, in this directory only", async () => {
     const cwd = join(HOME, "resume-here");
     const a = await Session.create({ cwd, model: "m", home: HOME });
