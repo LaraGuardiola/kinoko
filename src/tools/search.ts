@@ -7,6 +7,57 @@ import type { Backend, Hit, ScanNote, SearchQuery } from "./search-backends";
 const DEFAULT_MAX_TOKENS = 2000;
 const MAX_LINE = 160;
 
+async function symbolsText(path: string, pattern: string, maxTokens: number): Promise<string> {
+  const isKinoRuntime = typeof Reflect.get(globalThis, "__kino") === "object";
+  if (!isKinoRuntime) {
+    return "ERROR: search mode \"symbols\" requires Kino runtime (kino:code)";
+  }
+  const kinoCode = await import("kino:code");
+  const res = kinoCode.symbols(path);
+  const filterRe = pattern === "*" || pattern === "" ? null : smartRegex(pattern);
+  const out: string[] = [];
+  let used = 0;
+  let shownFiles = 0;
+  let shownSymbols = 0;
+  let truncated = false;
+
+  for (const f of res.files) {
+    const exportedSet = new Set(f.exports ?? []);
+    const entries: string[] = [];
+    const pushItems = (tag: string, list: string[] | undefined): void => {
+      if (!list) return;
+      for (const name of list) {
+        if (filterRe && !filterRe.test(name)) continue;
+        entries.push(`${exportedSet.has(name) ? "export " : ""}${tag} ${name}`);
+      }
+    };
+    pushItems("fn", f.functions);
+    pushItems("class", f.classes);
+    pushItems("interface", f.interfaces);
+    pushItems("type", f.types);
+    pushItems("enum", f.enums);
+    if (entries.length === 0) continue;
+
+    const block = `${f.file}\n  ${entries.join(", ")}`;
+    const cost = estimateTokens(block);
+    if (used + cost > maxTokens && out.length > 0) {
+      truncated = true;
+      break;
+    }
+    out.push(block);
+    used += cost;
+    shownFiles++;
+    shownSymbols += entries.length;
+  }
+
+  if (out.length === 0) {
+    return `[no symbols matching \`${pattern}\` across ${res.filesParsed} parsed files (${res.elapsedMs.toFixed(1)}ms)]`;
+  }
+  const tail = truncated ? " (truncated by max_tokens)" : "";
+  out.push(`[${shownSymbols} symbols across ${shownFiles}/${res.filesParsed} files in ${res.elapsedMs.toFixed(1)}ms${tail}]`);
+  return out.join("\n");
+}
+
 interface SearchArgs {
   pattern?: unknown;
   mode?: unknown;
@@ -62,7 +113,7 @@ interface Row {
 
 /** When a file last changed (0 when it is gone): read without blocking. */
 function mtimeMs(file: string): Promise<number> {
-  return Bun.file(file)
+  return Kino.file(file)
     .stat()
     .then((st) => st.mtimeMs)
     .catch(() => 0);
@@ -216,14 +267,14 @@ async function validate(args: SearchArgs, ctx: ToolContext): Promise<null | stri
   if (typeof pattern !== "string" || pattern === "") {
     return "ERROR: search: pattern must be a non-empty string";
   }
-  const mode = args.mode === "files" ? "files" : "content";
-  if (mode === "content" && smartRegex(pattern) === null) {
+  const mode = args.mode === "files" ? "files" : args.mode === "symbols" ? "symbols" : "content";
+  if ((mode === "content" || (mode === "symbols" && pattern !== "*")) && smartRegex(pattern) === null) {
     return `ERROR: search: invalid regex pattern ${JSON.stringify(pattern)}`;
   }
   const raw = typeof args.path === "string" && args.path !== "" ? args.path : ".";
   // resolve() keeps absolute paths and `..` working, instead of gluing them onto the cwd.
   const path = resolve(ctx.cwd, raw);
-  const dir = await Bun.file(path)
+  const dir = await Kino.file(path)
     .stat()
     .then((st) => st.isDirectory())
     .catch(() => undefined);
@@ -240,7 +291,17 @@ async function searchRun(args: SearchArgs, ctx: ToolContext): Promise<string> {
     return refused;
   }
   const raw = typeof args.path === "string" && args.path !== "" ? args.path : ".";
-  const query = queryOf(args, resolve(ctx.cwd, raw), ctx.signal);
+  const absPath = resolve(ctx.cwd, raw);
+  if (args.mode === "symbols") {
+    const pattern = typeof args.pattern === "string" ? args.pattern : "*";
+    const maxTokens = Math.max(64, numArg(args.max_tokens, DEFAULT_MAX_TOKENS));
+    try {
+      return await symbolsText(absPath, pattern, maxTokens);
+    } catch (e) {
+      return `ERROR: search failed: ${e instanceof Error ? e.message.split("\n")[0] ?? e.message : String(e)}`;
+    }
+  }
+  const query = queryOf(args, absPath, ctx.signal);
   const backend = await makeBackend();
   try {
     return query.mode === "files" ? await filesText(backend, query) : await contentText(backend, query);
@@ -252,12 +313,12 @@ async function searchRun(args: SearchArgs, ctx: ToolContext): Promise<string> {
 
 export const searchTool: Tool = {
   name: "search",
-  description: "Search file contents (mode content) or list files (mode files). One tool replaces grep+glob+find: smart-case, .gitignore-aware, token-budgeted with early kill. Returns path + `line: text` per hit, files ranked by match count then mtime.",
+  description: "Search file contents (mode content), list files (mode files), or extract a fast AST symbol map of functions/classes/interfaces/types (mode symbols, pattern '*' for all). Smart-case, .gitignore-aware, token-budgeted.",
   schema: {
     type: "object",
     properties: {
-      pattern: { type: "string", description: "regex pattern (in files mode it is a glob)" },
-      mode: { type: "string", enum: ["content", "files"] },
+      pattern: { type: "string", description: "regex pattern (in files mode a glob; in symbols mode '*' or symbol regex)" },
+      mode: { type: "string", enum: ["content", "files", "symbols"] },
       path: { type: "string", description: "dir/file to search (default: cwd)" },
       glob: { type: "string", description: "only match files against this glob" },
       context: { type: "number", description: "N context lines around each match" },

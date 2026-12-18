@@ -13,7 +13,7 @@ export async function budget(output: string, opts: { maxTokens: number; id: stri
   const half = Math.floor(maxChars / 2);
   const head = output.slice(0, half);
   const tail = output.slice(-half);
-  await Bun.write(spillPath(opts.id), output);
+  await Kino.write(spillPath(opts.id), output);
   const note = `[output truncated: full ${output.length} chars (${estimateTokens(output)} tokens) in ${spillPath(opts.id)} — use read with offset/limit to page through it]`;
   return `${head}\n\n${note}\n\n${tail}`;
 }

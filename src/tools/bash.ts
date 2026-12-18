@@ -41,7 +41,7 @@ async function bashRun(args: BashArgs, ctx: ToolContext): Promise<string> {
   let child;
   const sh = shell();
   try {
-    child = Bun.spawn(sh.argv(cmd), { detached: sh.detached, cwd: ctx.cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    child = Kino.spawn(sh.argv(cmd), { detached: sh.detached, cwd: ctx.cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   } catch (e) {
     return `ERROR: bash: could not start ${sh.name}: ${e instanceof Error ? e.message : String(e)}`;
   }
@@ -83,7 +83,7 @@ async function bashRun(args: BashArgs, ctx: ToolContext): Promise<string> {
   // The shell's end is the command's end. Something it put aside with & may hold the output open for
   // ever (`cd app && server > log &`: the subshell running the list waits on the server with the
   // pipes still open), so the output is waited for only briefly after it.
-  const exited = child.exited.then(() => Promise.race([drained, Bun.sleep(DRAIN_MS)]));
+  const exited = child.exited.then(() => Promise.race([drained, Kino.sleep(DRAIN_MS)]));
   const ended = await Promise.race([exited.then(() => "ended" as const), aborted.promise]);
   answered = true;
   clearTimeout(timer);

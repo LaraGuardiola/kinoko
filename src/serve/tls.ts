@@ -77,17 +77,17 @@ function derOf(pem: string): Uint8Array {
 
 /** The hub's identity: made once, then the same (the paired apps pin its fingerprint). */
 export async function identity(dir: string): Promise<Identity> {
-  const certFile = Bun.file(join(dir, "cert.pem"));
-  const keyFile = Bun.file(join(dir, "key.pem"));
+  const certFile = Kino.file(join(dir, "cert.pem"));
+  const keyFile = Kino.file(join(dir, "key.pem"));
   if ((await certFile.exists()) && (await keyFile.exists())) {
     const cert = await certFile.text();
     return { cert, key: await keyFile.text(), fingerprint: fingerprintOf(derOf(cert)) };
   }
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const made = selfSigned("kinoko");
-  await Bun.write(keyFile, made.key);
+  await Kino.write(keyFile, made.key);
   await chmod(join(dir, "key.pem"), 0o600);
-  await Bun.write(certFile, made.cert);
+  await Kino.write(certFile, made.cert);
   await chmod(join(dir, "cert.pem"), 0o600);
   return { cert: made.cert, key: made.key, fingerprint: fingerprintOf(made.der) };
 }

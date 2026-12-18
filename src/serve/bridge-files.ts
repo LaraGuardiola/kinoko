@@ -36,7 +36,7 @@ export async function receive(api: Telegram, m: TgMessage, dir: string, signal: 
   const bytes = await api.download(await api.getFile(found.file.file_id, signal), signal);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const path = join(dir, found.name);
-  await Bun.write(path, bytes);
+  await Kino.write(path, bytes);
   return { path, size: bytes.length, ...(found.photo ? { image: { mime: "image/jpeg", data: Buffer.from(bytes).toString("base64") } } : {}) };
 }
 

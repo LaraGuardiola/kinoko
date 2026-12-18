@@ -96,7 +96,7 @@ function sanitize(raw: Loose): Partial<Config> {
 }
 
 async function readJson(path: string): Promise<Partial<Config>> {
-  const file = Bun.file(path);
+  const file = Kino.file(path);
   if (!(await file.exists())) return {};
   try {
     const parsed: unknown = await file.json();
@@ -165,7 +165,7 @@ function isSaved(value: unknown): value is SavedModel {
 
 export async function loadSavedModels(home = userHome()): Promise<SavedModel[]> {
   try {
-    const parsed: unknown = await Bun.file(modelsFile(home)).json();
+    const parsed: unknown = await Kino.file(modelsFile(home)).json();
     return Array.isArray(parsed) ? parsed.filter(isSaved) : [];
   } catch {
     return [];
@@ -199,7 +199,7 @@ export async function setDefaultModel(entry: SavedModel, home = userHome()): Pro
   const path = `${home}/.kinoko/config.json`;
   let raw: Record<string, unknown> = {};
   try {
-    const parsed: unknown = await Bun.file(path).json();
+    const parsed: unknown = await Kino.file(path).json();
     if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) raw = parsed as Record<string, unknown>;
   } catch {
     // none yet, or not JSON: a new one
@@ -221,7 +221,7 @@ function thinkingFile(home: string): string {
 
 export async function loadSavedThinking(home = userHome()): Promise<string | undefined> {
   try {
-    const name = ((await Bun.file(thinkingFile(home)).json()) as { name?: unknown }).name;
+    const name = ((await Kino.file(thinkingFile(home)).json()) as { name?: unknown }).name;
     return typeof name === "string" && name !== "" ? name : undefined;
   } catch {
     return undefined;

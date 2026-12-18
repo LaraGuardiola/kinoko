@@ -10,13 +10,13 @@ async function writeRun(args: Record<string, unknown>, ctx: ToolContext): Promis
   if (typeof content !== "string") return "ERROR: write: missing content (string)";
   const abs = resolve(ctx.cwd, path);
   let text = content;
-  if (await Bun.file(abs).exists()) {
-    const before = await Bun.file(abs).text();
+  if (await Kino.file(abs).exists()) {
+    const before = await Kino.file(abs).text();
     const err = await checkRead(abs, before);
     if (err) return err;
     text = withEndings(content, isCrlf(before)); // a CRLF file (Windows) stays CRLF
   }
-  await Bun.write(abs, text);
+  await Kino.write(abs, text);
   await remember(abs, text);
   const lines = content === "" ? 0 : content.split("\n").length - (content.endsWith("\n") ? 1 : 0);
   const summary = `wrote ${lines} lines (${content.length} chars) to ${path}`;

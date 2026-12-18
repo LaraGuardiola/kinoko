@@ -35,7 +35,7 @@ async function instructionOf(dir: string): Promise<ContextFile | undefined> {
   const found = await Promise.all(
     INSTRUCTION_FILES.map(async (name) => {
       const path = join(dir, name);
-      const file = Bun.file(path);
+      const file = Kino.file(path);
       if (!(await file.exists())) return undefined;
       return { path, body: (await file.text()).trimEnd() };
     }),
@@ -84,7 +84,7 @@ function skillPathsOf(root: string): string[] {
 }
 
 async function skillOf(path: string): Promise<SkillEntry | undefined> {
-  const file = Bun.file(path);
+  const file = Kino.file(path);
   if (!(await file.exists())) return undefined;
   const meta = frontmatter(await file.text());
   if (!runsHere(platformsOf(meta.platforms))) return undefined; // another system's: not in the index

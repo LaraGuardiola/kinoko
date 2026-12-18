@@ -53,7 +53,7 @@ export async function speech(req: Request, place: SpeechPlace | undefined): Prom
   try {
     if ("command" in tts) {
       // Cancelled with the request: the phone stopped listening.
-      const proc = Bun.spawn(tts.command.map((a) => (a.startsWith("~") ? expandHome(a) : a)), { stdin: "pipe", stdout: "pipe", stderr: "ignore", signal: req.signal });
+      const proc = Kino.spawn(tts.command.map((a) => (a.startsWith("~") ? expandHome(a) : a)), { stdin: "pipe", stdout: "pipe", stderr: "ignore", signal: req.signal });
       await proc.stdin.write(text);
       await proc.stdin.end();
       return new Response(proc.stdout, { headers });

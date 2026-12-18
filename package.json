@@ -5,11 +5,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "bun run src/main.ts",
-    "build": "bun build --compile --outfile kinoko-out/kinoko src/main.ts",
+    "start": "kino run src/main.ts",
+    "build": "kino build --compile --outfile kinoko-out/kinoko src/main.ts",
     "lint": "oxlint --deny-warnings",
-    "test": "bun test",
-    "check": "oxlint --deny-warnings && tsc --noEmit && tsc --noEmit -p src/serve/lab && bun test"
+    "test": "kino test --compat-bun src/testing",
+    "check": "oxlint --deny-warnings && tsc --noEmit && tsc --noEmit -p src/serve/lab && kino test --compat-bun src/testing"
   },
   "devDependencies": {
     "@types/bun": "^1.2.0",

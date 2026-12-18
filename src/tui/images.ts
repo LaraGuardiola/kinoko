@@ -61,7 +61,7 @@ export function imagePathOf(paste: string): string | undefined {
 
 /** Reads an image file; undefined when the path is not a file, so the paste stays plain text. */
 export async function imageFromFile(path: string, cwd: string): Promise<Image | string | undefined> {
-  const file = Bun.file(isAbsolute(path) ? path : join(cwd, path));
+  const file = Kino.file(isAbsolute(path) ? path : join(cwd, path));
   if (!(await file.exists())) return undefined;
   if (file.size > MAX_IMAGE_BYTES) return tooLarge(file.size);
   return toImage(new Uint8Array(await file.arrayBuffer()));
@@ -72,7 +72,7 @@ export type Run = (cmd: string[], signal: AbortSignal) => Promise<Uint8Array | u
 /** Runs a clipboard tool; undefined when it is missing, fails or outlives the signal. */
 export const runTool: Run = async (cmd, signal) => {
   try {
-    const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "ignore", stdin: "ignore", signal: signal });
+    const proc = Kino.spawn(cmd, { stdout: "pipe", stderr: "ignore", stdin: "ignore", signal: signal });
     const [bytes, code] = await Promise.all([new Response(proc.stdout).bytes(), proc.exited]);
     return code === 0 ? bytes : undefined;
   } catch {

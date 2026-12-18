@@ -1,6 +1,6 @@
 # Kinoko: agent rules
 
-Kinoko ("mushroom") is a tiny, fast, hackable coding-agent harness (CLI/TUI) in TypeScript on Bun.
+Kinoko ("mushroom") is a tiny, fast, hackable coding-agent harness (CLI/TUI) in TypeScript on Kino.
 Pi-style: small core, six tools (read, write, edit, bash, search, todo), everything else is an extension.
 
 ## How we work
@@ -14,13 +14,13 @@ Pi-style: small core, six tools (read, write, edit, bash, search, todo), everyth
   push main (`git push origin main`).
 - After finishing: run the checks below and append a short entry to `docs/PROGRESS.md`
   (what changed, what is NOT done, assumptions). If the change touches runtime behavior, rebuild and
-  reinstall the binary (`bun run build && install -m 755 kinoko-out/kinoko ~/.local/bin/kinoko`):
+  reinstall the binary (`kino build --compile --outfile kinoko-out/kinoko src/main.ts && install -m 755 kinoko-out/kinoko ~/.local/bin/kinoko`):
   the `kinoko` command on this machine is that binary, not the source.
 - Pick sensible defaults and state assumptions in one line instead of stopping to ask.
 
 ## Hard rules
-- Bun + strict TypeScript. ZERO runtime dependencies.
-  devDependencies allowed ONLY: typescript, @types/bun, oxlint.
+- Kino + strict TypeScript (`src/kino.d.ts`). ZERO runtime dependencies.
+  devDependencies allowed ONLY: typescript, @types/bun (for `bun test` runner), oxlint.
 - No agent frameworks, no AI SDKs, no TUI libraries.
 - No RAG/embeddings, no MCP, no multi-agent, no sandbox in the core.
 - Small: each file under ~300 lines, one responsibility per file, core ~2000 lines total.

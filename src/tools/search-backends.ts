@@ -78,7 +78,7 @@ function withMtimes(root: string, rels: string[]): Promise<FileRow[]> {
   return Promise.all(
     rels.map(async (rel) => ({
       path: rel,
-      mtimeMs: await Bun.file(`${root}/${rel}`)
+      mtimeMs: await Kino.file(`${root}/${rel}`)
         .stat()
         .then((st) => st.mtimeMs)
         .catch(() => 0),
@@ -147,11 +147,11 @@ function eventHit(line: string): null | Hit {
 let rgCache: undefined | null | string;
 
 function rgExe(): null | string {
-  rgCache ??= Bun.which("rg");
+  rgCache ??= Kino.which("rg");
   return rgCache;
 }
 
-type Child = Bun.Subprocess<"ignore", "pipe", "pipe">;
+type Child = Kino.Subprocess<"ignore", "pipe", "pipe">;
 
 /** Yields stdout as it arrives; kills the child on a timeout, an abort, or when the reader stops early. */
 async function* pump(child: Child, signal: AbortSignal, note: ScanNote, timeoutMs: number): AsyncGenerator<string, void> {
@@ -206,7 +206,7 @@ function rgArgs(query: SearchQuery): string[] {
 /** A spawn that cannot even start is a scan error, not a crash of the whole tool. */
 function start(exe: string, args: string[], query: SearchQuery, note: ScanNote): null | Child {
   try {
-    return Bun.spawn([exe, ...args], { cwd: query.path, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    return Kino.spawn([exe, ...args], { cwd: query.path, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   } catch (e) {
     note.error = e instanceof Error ? e.message.split("\n")[0] ?? e.message : String(e);
     return null;
@@ -293,7 +293,7 @@ async function* rgFiles(
 async function readIgnores(root: string): Promise<IgnoreRule[]> {
   let raw: string;
   try {
-    raw = await Bun.file(`${root}/.gitignore`).text();
+    raw = await Kino.file(`${root}/.gitignore`).text();
   } catch {
     return [];
   }
@@ -410,7 +410,7 @@ async function* lineScan(
     return;
   }
   const take = Math.min(CHUNK_BYTES, size - cursor);
-  const raw = await Bun.file(path).slice(cursor, cursor + take).text();
+  const raw = await Kino.file(path).slice(cursor, cursor + take).text();
   const parts = (carry + raw).split("\n");
   const tail = parts.pop();
   let no = lineNo;
@@ -422,7 +422,7 @@ async function* lineScan(
 }
 
 async function* linesOf(path: string): AsyncGenerator<LineItem, void> {
-  const file = Bun.file(path);
+  const file = Kino.file(path);
   const head = await file.slice(0, HEAD_BYTES).text();
   if (head.includes("\u0000")) {
     return;
@@ -430,7 +430,7 @@ async function* linesOf(path: string): AsyncGenerator<LineItem, void> {
   yield* lineScan(path, 0, file.size, "", 0);
 }
 
-/** Bun.Glob yields "./x" while rg yields "x": normalize so both backends agree. */
+/** Kino.Glob yields "./x" while rg yields "x": normalize so both backends agree. */
 const norm = normPath;
 
 async function* bunContent(query: SearchQuery, note: ScanNote): AsyncGenerator<Hit, void> {
@@ -440,7 +440,7 @@ async function* bunContent(query: SearchQuery, note: ScanNote): AsyncGenerator<H
     return;
   }
   const rules = query.noIgnore ? [] : await readIgnores(query.path); // no_ignore: every file
-  const globber = new Bun.Glob(query.glob === "" ? "**/*" : query.glob);
+  const globber = new Kino.Glob(query.glob === "" ? "**/*" : query.glob);
   try {
     for await (const found of globber.scan({ cwd: query.path })) {
       const rel = norm(found);
@@ -487,7 +487,7 @@ async function* bunContent(query: SearchQuery, note: ScanNote): AsyncGenerator<H
 async function* bunFiles(query: SearchQuery, note: ScanNote): AsyncGenerator<FileRow, void> {
   const rels: string[] = [];
   const rules = query.noIgnore ? [] : await readIgnores(query.path); // no_ignore: every file
-  const globber = new Bun.Glob(query.glob === "" ? "**/*" : query.glob);
+  const globber = new Kino.Glob(query.glob === "" ? "**/*" : query.glob);
   try {
     for await (const found of globber.scan({ cwd: query.path })) {
       const rel = norm(found);
@@ -509,17 +509,54 @@ async function* bunFiles(query: SearchQuery, note: ScanNote): AsyncGenerator<Fil
   }
 }
 
+async function* kinoCodeContent(query: SearchQuery, note: ScanNote): AsyncGenerator<Hit, void> {
+  if (smartRegex(query.pattern) === null) {
+    note.error = `invalid regex pattern: ${query.pattern}`;
+    return;
+  }
+  const kinoCode = await import("kino:code");
+  const rules = query.noIgnore ? [] : await readIgnores(query.path);
+  const res = kinoCode.grep(query.pattern, query.path, {
+    ignoreCase: !hasUpper(query.pattern),
+    maxResults: 2000,
+  });
+  const prefix = query.path.endsWith("/") ? query.path : `${query.path}/`;
+  for (const m of res.matches) {
+    if (query.signal.aborted) return;
+    const rel = norm(m.file.startsWith(prefix) ? m.file.slice(prefix.length) : m.file);
+    if (ignored(rel, rules) || (!query.hidden && hiddenPath(rel))) continue;
+    yield { path: rel, line: m.line, text: m.text, kind: "match" };
+  }
+}
+
+function hasKinoCode(): boolean {
+  const internal = Reflect.get(globalThis, "__kino") as Record<string, unknown> | undefined;
+  return typeof internal?.codeGrep === "function";
+}
+
 export async function makeBackend(): Promise<Backend> {
   if (process.env.KINOKO_RG_BACKEND === "bun") {
     return { kind: "bun", content: bunContent, files: bunFiles };
   }
   const exe = rgExe();
-  if (exe === null) {
-    return { kind: "bun", content: bunContent, files: bunFiles };
+  const baseContent = exe === null ? bunContent : (query: SearchQuery, note: ScanNote) => rgContent(query, note, exe);
+  const baseFiles = exe === null ? bunFiles : (query: SearchQuery, note: ScanNote) => rgFiles(query, note, exe);
+
+  // Under Kino runtime, use native Rust/Rayon `kino:code` grep (zero subprocess spawn, <1ms)
+  // for standard content searches without context lines, custom globs, hidden or noIgnore flags.
+  if (hasKinoCode()) {
+    return {
+      kind: exe === null ? "bun" : "rg",
+      content: (query: SearchQuery, note: ScanNote) =>
+        query.context === 0 && !query.hidden && !query.noIgnore && query.glob === ""
+          ? kinoCodeContent(query, note)
+          : baseContent(query, note),
+      files: baseFiles,
+    };
   }
   return {
-    kind: "rg",
-    content: (query: SearchQuery, note: ScanNote) => rgContent(query, note, exe),
-    files: (query: SearchQuery, note: ScanNote) => rgFiles(query, note, exe),
+    kind: exe === null ? "bun" : "rg",
+    content: baseContent,
+    files: baseFiles,
   };
 }
