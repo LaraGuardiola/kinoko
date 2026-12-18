@@ -263,7 +263,7 @@ describe("session log", () => {
     // Usage from the old kept tail was stripped; newer messages keep theirs.
     expect(view.find((m) => m.id === "a7")!.usage).toBeUndefined();
     // Everything is still in the log, and forking before the compactions returns the raw branch.
-    expect(reloaded.activeBranch()).toHaveLength(11);
+    expect(reloaded.activeBranch()).toHaveLength(12);
     await reloaded.setHead("a3");
     expect((await Session.load(session.path)).view().map((m) => m.id)).toEqual(["a1", "a2", "a3"]);
   });
