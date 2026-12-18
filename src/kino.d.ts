@@ -297,3 +297,42 @@ interface KinoFileSink {
       new (input: Uint8Array | ArrayBuffer | Buffer): KinoImage;
     };
   }
+
+  declare module "kino:code" {
+    export interface CodeGrepMatch {
+      file: string;
+      line: number;
+      column: number;
+      text: string;
+    }
+    export interface CodeGrepResult {
+      matches: CodeGrepMatch[];
+      filesScanned: number;
+      elapsedMs: number;
+    }
+    export interface CodeFileSymbols {
+      file: string;
+      functions: string[];
+      classes: string[];
+      interfaces: string[];
+      types: string[];
+      enums: string[];
+      variables?: string[];
+      exports: string[];
+      imports: string[];
+    }
+    export interface CodeSymbolsResult {
+      files: CodeFileSymbols[];
+      filesParsed: number;
+      elapsedMs: number;
+    }
+    export function grep(
+      pattern: string,
+      rootDir?: string,
+      options?: { ignoreCase?: boolean; literal?: boolean; extensions?: string[]; maxResults?: number },
+    ): CodeGrepResult;
+    export function symbols(pathOrDir: string): CodeSymbolsResult;
+    export function patch(filePath: string, symbolName: string, newCode: string): { ok: boolean; file: string; symbol: string; oldBytes: number; newBytes: number };
+    const codeDefault: { grep: typeof grep; symbols: typeof symbols; patch: typeof patch };
+    export default codeDefault;
+  }

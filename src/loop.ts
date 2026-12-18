@@ -8,6 +8,7 @@ import type { Extensions } from "./ext.ts";
 import { requestJson, requestSize, toolSpecs } from "./inspect.ts";
 import type { Inspectable } from "./inspect.ts";
 import { CallGuard, MAX_NUDGES, NUDGE_EMPTY, NUDGE_LENGTH, NUDGE_REPEAT, RepeatGuard, STOP_CALLS, WARN_CALLS, repeatNote, sameErrorNote } from "./guard.ts";
+import { prefetchReads } from "./tools/read.ts";
 import type { Session } from "./session.ts";
 import type {
   Image,
@@ -454,28 +455,44 @@ export class Agent {
       }
 
       // In the order the model wrote them: [write a, read a] must read the new a.
+      // Prefetch any leading read-only batch of `read` calls in parallel via Kino.fs.readManyText (Rayon).
+      const leadingReadPaths: string[] = [];
+      for (const tc of valid) {
+        const def = this.#tools.find((t) => t.name === tc.name);
+        if (!def?.readOnly) break;
+        if (tc.name === "read" && typeof tc.args === "object" && tc.args !== null) {
+          const p = (tc.args as Record<string, unknown>).path;
+          if (typeof p === "string") leadingReadPaths.push(p);
+        }
+      }
+      const clearPrefetch = prefetchReads(leadingReadPaths, process.cwd());
+
       let stuck = 0;
       const toolsCut = new AbortController();
       this.#toolsCut = toolsCut;
-      for (const tc of valid) {
-        if (toolsCut.signal.aborted && !this.#abortController!.signal.aborted) {
-          // A steer sent now stopped the batch: the calls after it are answered, not run.
-          await this.#push({ id: crypto.randomUUID(), role: "tool", content: NOT_RUN_FOR_STEER, toolCallId: tc.id }, "result");
-          continue;
+      try {
+        for (const tc of valid) {
+          if (toolsCut.signal.aborted && !this.#abortController!.signal.aborted) {
+            // A steer sent now stopped the batch: the calls after it are answered, not run.
+            await this.#push({ id: crypto.randomUUID(), role: "tool", content: NOT_RUN_FOR_STEER, toolCallId: tc.id }, "result");
+            continue;
+          }
+          // oxlint-disable-next-line no-await-in-loop -- sequential execution required so the next model request sees tool results in order
+          const msg = await this.#runTool(tc, toolsCut.signal);
+          const repeats = this.#calls.record(tc, msg.content);
+          const failures = this.#calls.failures(tc, msg.content);
+          if (repeats >= WARN_CALLS) {
+            msg.content += repeatNote(repeats, !this.#tools.find((t) => t.name === tc.name)?.readOnly);
+            this.#emit({ type: "guard", what: "same_call", detail: `the same call returned the same result ${repeats} times` });
+          } else if (failures >= WARN_CALLS) {
+            msg.content += sameErrorNote(failures);
+            this.#emit({ type: "guard", what: "same_error", detail: `the same call failed ${failures} times` });
+          }
+          stuck = Math.max(stuck, repeats);
+          await this.#push(msg, "result");
         }
-        // oxlint-disable-next-line no-await-in-loop -- sequential execution required so the next model request sees tool results in order
-        const msg = await this.#runTool(tc, toolsCut.signal);
-        const repeats = this.#calls.record(tc, msg.content);
-        const failures = this.#calls.failures(tc, msg.content);
-        if (repeats >= WARN_CALLS) {
-          msg.content += repeatNote(repeats, !this.#tools.find((t) => t.name === tc.name)?.readOnly);
-          this.#emit({ type: "guard", what: "same_call", detail: `the same call returned the same result ${repeats} times` });
-        } else if (failures >= WARN_CALLS) {
-          msg.content += sameErrorNote(failures);
-          this.#emit({ type: "guard", what: "same_error", detail: `the same call failed ${failures} times` });
-        }
-        stuck = Math.max(stuck, repeats);
-        await this.#push(msg, "result");
+      } finally {
+        clearPrefetch();
       }
 
       this.#toolsCut = undefined;
