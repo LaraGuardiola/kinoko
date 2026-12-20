@@ -1,5 +1,5 @@
 // Pictures in the terminal: when the model reads an image, the TUI draws a preview of it.
-// Terminals that support Sixel (foot, xterm, ...) get the picture itself (see sixel.ts);
+// Terminals that support Sixel (foot, xterm, ...) get the picture itself (see sixel.king);
 // the others get coloured upper-half blocks, which work anywhere with truecolor. Decoding and
 // resizing use Kino.Image; the PNG it produces is decoded here so no runtime dependency is added.
 

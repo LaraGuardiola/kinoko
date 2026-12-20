@@ -1,6 +1,6 @@
 // The panel's state: what the App tells it (the terminal's size reports, the model's todo
 // calls, a resumed history) and what it fetches itself (the working tree's changes, asynchronously,
-// one git run at a time). panel.ts draws it.
+// one git run at a time). panel.king draws it.
 
 import type { Message, ToolCall } from "../types.king";
 import { gitChanges } from "./changes.king";

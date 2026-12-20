@@ -1,4 +1,4 @@
-// The profile's mushroom in the Lab's corner: the terminal's pixel art (src/tui/mushroom-art.ts),
+// The profile's mushroom in the Lab's corner: the terminal's pixel art (src/tui/mushroom-art.king),
 // one SVG square per pixel, so it stays crisp at any size.
 
 import { MUSHROOM_RGB, mushroomGrid } from "../../../tui/mushroom-art.king";

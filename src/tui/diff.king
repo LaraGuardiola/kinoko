@@ -63,7 +63,7 @@ function mark(text: string, [from, to]: [number, number], on: string, base: stri
   return out;
 }
 
-/** The file's language, from a `+++ b/src/x.ts` (or `--- a/...`) header. */
+/** The file's language, from a `+++ b/src/x.king` (or `--- a/...`) header. */
 function language(path: string): string {
   return /\.([\w+-]+)$/.exec(path.trim().replace(/\t.*$/, ""))?.[1]?.toLowerCase() ?? "";
 }

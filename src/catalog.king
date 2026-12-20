@@ -19,16 +19,20 @@ export interface Kind {
   one: string;
   /** Where they are installed, under ~/.kinoko. */
   dir: string;
-  /** The file that makes a folder one of them ("index.ts", "SKILL.md"). */
+  /** The file that makes a folder one of them ("index.king", "SKILL.md"). */
   entry: string;
+  /** Older entry file still accepted ("index.ts"). */
+  legacyEntry?: string;
   /** The repository when the config names none. */
   repo: string;
   /** Its description, read from its folder. */
   describe: (folder: string) => Promise<string>;
   /** The systems it works on (none: everywhere), read from its folder. */
   platforms: (folder: string) => Promise<string[] | undefined>;
-  /** Older single-file installs (`name.ts`) count as installed: extensions only. */
+  /** Single-file installs (`name.king`) count as installed: extensions only. */
   single?: string;
+  /** Older single-file installs (`name.ts`) count as installed too. */
+  legacySingle?: string;
   /** A folder under home that kinoko also loads from but leaves to others (skills: ~/.agents/skills,
    *  shared with other agents): listed, never installed into or removed from. */
   shared?: string;
@@ -38,11 +42,13 @@ export const EXTENSIONS: Kind = {
   name: "extensions",
   one: "extension",
   dir: "ext",
-  entry: "index.ts",
+  entry: "index.king",
+  legacyEntry: "index.ts",
   repo: "https://github.com/LaraGuardiola/kinoko-extensions.git",
   describe: async (folder) => text((await json(join(folder, "package.json"))).description),
   platforms: extensionPlatforms,
-  single: ".ts",
+  single: ".king",
+  legacySingle: ".ts",
 };
 
 export const SKILLS: Kind = {
@@ -136,15 +142,40 @@ function why(out: string): string {
 
 const byName = (a: Entry, b: Entry): number => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 
-/** The entries in `dir`: folders with the kind's entry file, and, with `single`, `name.ts` files. */
+/** The names of a kind's entry files, newest first. */
+function entryNames(kind: Kind): string[] {
+  return kind.legacyEntry === undefined ? [kind.entry] : [kind.entry, kind.legacyEntry];
+}
+
+/** Whether `folder` has one of the kind's entry files. */
+async function hasEntry(kind: Kind, folder: string): Promise<boolean> {
+  const found = await Promise.all(entryNames(kind).map((entry) => exists(join(folder, entry))));
+  return found.some(Boolean);
+}
+
+/** The suffixes of single-file installs, newest first. */
+function singleSuffixes(kind: Kind): string[] {
+  return [kind.single, kind.legacySingle].filter((suffix): suffix is string => suffix !== undefined);
+}
+
+/** The entries in `dir`: folders with the kind's entry file, and, with `single`, `name.king` / legacy `name.ts` files. */
 async function names(kind: Kind, dir: string, single = false): Promise<string[]> {
   const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-  const suffix = single ? kind.single : undefined;
-  const files = suffix ? entries.filter((e) => e.isFile() && e.name.endsWith(suffix)).map((e) => e.name.slice(0, -suffix.length)) : [];
+  const suffixes = single ? singleSuffixes(kind) : [];
+  const files = new Map<string, boolean>();
+  for (const e of entries) {
+    if (!e.isFile()) continue;
+    const index = suffixes.findIndex((suffix) => e.name.endsWith(suffix));
+    if (index === -1) continue;
+    const suffix = suffixes[index]!;
+    const name = e.name.slice(0, -suffix.length);
+    const preferred = index === 0;
+    if (!files.get(name) || preferred) files.set(name, preferred);
+  }
   // A link counts when it leads to a folder with the entry file (Omarchy links its skills in).
   const dirs = entries.filter((e) => (e.isDirectory() || e.isSymbolicLink()) && NAME.test(e.name) && e.name !== "node_modules" && e.name !== "testing").map((e) => e.name);
-  const found = await Promise.all(dirs.map(async (name) => ((await exists(join(dir, name, kind.entry))) ? name : undefined)));
-  return [...new Set([...found.filter((name) => name !== undefined), ...files])].toSorted();
+  const found = await Promise.all(dirs.map(async (name) => ((await hasEntry(kind, join(dir, name))) ? name : undefined)));
+  return [...new Set([...found.filter((name) => name !== undefined), ...files.keys()])].toSorted();
 }
 
 export function catalog(opts: { kind: Kind; home: string; repo?: string; run?: Run }): Catalog {
@@ -154,7 +185,7 @@ export function catalog(opts: { kind: Kind; home: string; repo?: string; run?: R
   const kinoko = join(opts.home, ".kinoko");
   const registry = join(kinoko, "registry", kind.name);
   const target = join(kinoko, kind.dir);
-  const legacy = (name: string): string | undefined => (kind.single ? join(target, `${name}${kind.single}`) : undefined);
+  const singlePaths = (name: string): string[] => singleSuffixes(kind).map((suffix) => join(target, `${name}${suffix}`));
   const shared = kind.shared ? join(opts.home, kind.shared) : undefined;
 
   /** Clones the repository, or brings the clone up to date; an error says why. The last fetched
@@ -183,8 +214,9 @@ export function catalog(opts: { kind: Kind; home: string; repo?: string; run?: R
   }
 
   async function installed(name: string): Promise<boolean> {
-    const old = legacy(name);
-    return (await exists(join(target, name, kind.entry))) || (old !== undefined && (await exists(old)));
+    if (await hasEntry(kind, join(target, name))) return true;
+    const old = await Promise.all(singlePaths(name).map((path) => exists(path)));
+    return old.some(Boolean);
   }
 
   async function local(): Promise<Entry[]> {
@@ -220,8 +252,8 @@ export function catalog(opts: { kind: Kind; home: string; repo?: string; run?: R
     },
 
     async install(name, signal) {
-      if (!NAME.test(name) || !(await exists(join(registry, name, kind.entry)))) {
-        if (shared !== undefined && NAME.test(name) && (await exists(join(shared, name, kind.entry))))
+      if (!NAME.test(name) || !(await hasEntry(kind, join(registry, name)))) {
+        if (shared !== undefined && NAME.test(name) && (await hasEntry(kind, join(shared, name))))
           return { ok: false, note: `${name} lives in ~/${kind.shared}, shared with other agents: kinoko leaves it alone` };
         return { ok: false, note: `no ${kind.one} called ${name} in ${repo}` };
       }
@@ -230,11 +262,10 @@ export function catalog(opts: { kind: Kind; home: string; repo?: string; run?: R
       const was = await installed(name);
       const folder = join(target, name);
       await rm(folder, { recursive: true, force: true });
-      const old = legacy(name);
-      if (old !== undefined) await rm(old, { force: true }); // an older single-file copy would load twice
+      await Promise.all(singlePaths(name).map((path) => rm(path, { force: true }))); // an older single-file copy would load twice
       await cp(join(registry, name), folder, {
         recursive: true,
-        filter: (src) => !src.endsWith(".test.ts") && !src.split(/[\\/]/).includes("node_modules"),
+        filter: (src) => !/\.test\.(?:king|ts|tsx|js)$/.test(src) && !src.split(/[\\/]/).includes("node_modules"),
       });
       const deps = (await json(join(folder, "package.json"))).dependencies;
       if (typeof deps === "object" && deps !== null && Object.keys(deps).length > 0) {
@@ -247,14 +278,13 @@ export function catalog(opts: { kind: Kind; home: string; repo?: string; run?: R
     async remove(name) {
       if (!NAME.test(name) || !(await installed(name))) return { ok: false, note: `${name} is not installed` };
       await rm(join(target, name), { recursive: true, force: true });
-      const old = legacy(name);
-      if (old !== undefined) await rm(old, { force: true });
+      await Promise.all(singlePaths(name).map((path) => rm(path, { force: true })));
       await setDisabled(opts.home, kind.name as Toggleable, name, false); // a later install starts on
       return { ok: true, note: `${name} removed` };
     },
 
     async enable(name, on) {
-      const here = NAME.test(name) && ((await installed(name)) || (shared !== undefined && (await exists(join(shared, name, kind.entry)))));
+      const here = NAME.test(name) && ((await installed(name)) || (shared !== undefined && (await hasEntry(kind, join(shared, name)))));
       if (!here) return { ok: false, note: `${name} is not installed` };
       await setDisabled(opts.home, kind.name as Toggleable, name, !on);
       return { ok: true, note: `${name} ${on ? "on" : "off"}` };

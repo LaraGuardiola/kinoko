@@ -226,7 +226,7 @@ export class Session {
         view.push(message);
         continue;
       }
-      // The tail's replayed thinking and usage belong to the history before the summary (compact.ts).
+      // The tail's replayed thinking and usage belong to the history before the summary (compact.king).
       const tail = view.slice(from).map(({ replay: _replay, usage: _usage, ...m }) => m);
       view.splice(0, view.length, message, ...tail);
     }

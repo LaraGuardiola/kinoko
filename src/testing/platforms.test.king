@@ -36,10 +36,10 @@ describe("where an extension or a skill works", () => {
 
   test("another system's extension is not loaded: none of its tools reach the model", async () => {
     const home = join(root, "ext-home");
-    put(join(home, ".kinoko/ext/everywhere/index.ts"), "export default (k) => k.registerTool({ name: 'anywhere', description: '', schema: {}, run: async () => 'x' });\n");
-    put(join(home, ".kinoko/ext/elsewhere/index.ts"), "export default (k) => k.registerTool({ name: 'nothere', description: '', schema: {}, run: async () => 'x' });\n");
+    put(join(home, ".kinoko/ext/everywhere/index.king"), "export default (k) => k.registerTool({ name: 'anywhere', description: '', schema: {}, run: async () => 'x' });\n");
+    put(join(home, ".kinoko/ext/elsewhere/index.king"), "export default (k) => k.registerTool({ name: 'nothere', description: '', schema: {}, run: async () => 'x' });\n");
     put(join(home, ".kinoko/ext/elsewhere/package.json"), JSON.stringify({ os: [ELSEWHERE] }));
-    put(join(home, ".kinoko/ext/here/index.ts"), "export default (k) => k.registerTool({ name: 'herealso', description: '', schema: {}, run: async () => 'x' });\n");
+    put(join(home, ".kinoko/ext/here/index.king"), "export default (k) => k.registerTool({ name: 'herealso', description: '', schema: {}, run: async () => 'x' });\n");
     put(join(home, ".kinoko/ext/here/package.json"), JSON.stringify({ os: [HERE, ELSEWHERE] }));
     const said: string[] = [];
     const ext = new Extensions((line) => said.push(line));
@@ -59,9 +59,9 @@ describe("where an extension or a skill works", () => {
     const repo = join(root, "repo");
     const home = join(root, "cat-home");
     mkdirSync(home, { recursive: true });
-    put(join(repo, "local/index.ts"), "export default function (): void {}\n");
+    put(join(repo, "local/index.king"), "export default function (): void {}\n");
     put(join(repo, "local/package.json"), JSON.stringify({ description: "elsewhere only", os: [ELSEWHERE] }));
-    put(join(repo, "free/index.ts"), "export default function (): void {}\n");
+    put(join(repo, "free/index.king"), "export default function (): void {}\n");
     put(join(repo, "free/package.json"), JSON.stringify({ description: "anywhere" }));
     await spawnRun(["git", "init", "--quiet", repo], root, signal);
     await spawnRun(["git", "-C", repo, "add", "-A"], repo, signal);

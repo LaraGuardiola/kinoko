@@ -1,7 +1,7 @@
 // Raw terminal input: a pure key parser plus the thin layer that feeds it real stdin.
 //
 // No alternate screen anywhere: the native scrollback stays, and the live region is a few lines we
-// repaint at the bottom (see render.ts). Nothing here blocks the event loop.
+// repaint at the bottom (see render.king). Nothing here blocks the event loop.
 
 export type KeyName =
   | "char"

@@ -1,5 +1,5 @@
 // Probes a llama.cpp-style engine (Strata) for the facts Kinoko depends on.
-// Usage: bun run scripts/probe-engine.ts [baseUrl] [model]
+// Usage: kino run scripts/probe-engine.king [baseUrl] [model]
 // Paste the printed report into docs/engines/strata-probe.txt.
 
 const BASE = (process.argv[2] ?? "http://127.0.0.1:8081/v1").replace(/\/+$/, "");

@@ -74,7 +74,7 @@ Each repo has its own AGENTS.md. kinoko-android: `./gradlew testDebugUnitTest as
   cream notes; the phone's agents list follows the model; LaTeX in the app.
 - 0.3.0: history kept across runs (`~/.kinoko/history.jsonl`); a warning at start when the endpoint
   does not serve the configured model; Stop for a shell in the app (`/jobs stop #N`);
-  **src/tui/app.ts split into 13 named parts** (its header is the map; read it before touching the TUI).
+  **src/tui/app.king split into 13 named parts** (its header is the map; read it before touching the TUI).
 
 ## Loose ends (known, not asked for yet; do not start them unprompted)
 
@@ -130,7 +130,7 @@ What it should settle:
    (background jobs as their own lane), the results going back into the history, compaction,
    steers and follow-ups entering the queue, the run's end and why.
 2. **The events**: `kinoko serve` already streams the agent's events over its WebSocket
-   (docs/protocol.md). The loop (src/loop.ts) will need a few finer ones (prompt built, request
+   (docs/protocol.md). The loop (src/loop.king) will need a few finer ones (prompt built, request
    sent with its size, a call dispatched to a tool, a gate's decision, a result appended). Keep them
    cheap and off by default if they cost anything.
 3. **Where it lives**: probably a page served by `kinoko serve` (zero dependencies: hand-written

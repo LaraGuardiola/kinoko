@@ -1,5 +1,6 @@
-// Extensions: a .ts file, or a folder with an index.ts (and its own node_modules, when it has
-// dependencies), with a default export, loaded from ~/.kinoko/ext and <cwd>/.kinoko/ext (ext-load.ts).
+// Extensions: a .king file (or legacy .ts), or a folder with an index.king (or legacy index.ts)
+// (and its own node_modules, when it has dependencies), with a default export, loaded from
+// ~/.kinoko/ext and <cwd>/.kinoko/ext (ext-load.king).
 //
 // They only ever get the Kinoko handle below: no imports of core internals, no monkey patching. A
 // handler that throws is logged and skipped, because a broken extension must never break a run.
@@ -52,7 +53,7 @@ export interface ExtHandlers {
   turn_end: (message: Message) => void;
   compact: (info: CompactInfo) => void;
   run_end: (result: RunResult) => void;
-  /** Everything the agent tells its clients (agent-events.ts), as it happens: read-only. */
+  /** Everything the agent tells its clients (agent-events.king), as it happens: read-only. */
   agent_event: (event: AgentEvent) => void;
   /** The user asked for quiet: Esc or Ctrl-C in the TUI, with a run going or not. */
   interrupt: () => void;

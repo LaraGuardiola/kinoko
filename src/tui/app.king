@@ -8,18 +8,18 @@
 // status line.
 //
 // App itself only wires the parts together, routes the keys and draws the region. The parts:
-//   scrollback.ts       what is printed above, in order; the block being streamed
-//   run-view.ts         the agent's events as the run shows them: tool rows, queue, approval
-//   prompt-input.ts     where what you type goes: a prompt, a steer, a command, your shell
-//   slash-menu.ts       the menu and the @ file list under the editor, their keys and mouse
-//   slash-pages.ts      where each item of the menu leads
-//   slash-commands.ts   /help, /model, /fork…; and what the phone's commands act on
-//   model-switch.ts     the model in use, its endpoint and window; the /models page
-//   extensions-menu.ts  /extensions, /skills, /profile
-//   session-actions.ts  /new, resuming a session, /fork
-//   startup-panel.ts    the panel at start, its [Capabilities] lines kept current
-//   thinking-level.ts   how much the model thinks
-//   marker.ts           the one-line note above the editor
+//   scrollback.king       what is printed above, in order; the block being streamed
+//   run-view.king         the agent's events as the run shows them: tool rows, queue, approval
+//   prompt-input.king     where what you type goes: a prompt, a steer, a command, your shell
+//   slash-menu.king       the menu and the @ file list under the editor, their keys and mouse
+//   slash-pages.king      where each item of the menu leads
+//   slash-commands.king   /help, /model, /fork…; and what the phone's commands act on
+//   model-switch.king     the model in use, its endpoint and window; the /models page
+//   extensions-menu.king  /extensions, /skills, /profile
+//   session-actions.king  /new, resuming a session, /fork
+//   startup-panel.king    the panel at start, its [Capabilities] lines kept current
+//   thinking-level.king   how much the model thinks
+//   marker.king           the one-line note above the editor
 
 import type { Jobs } from "../jobs.king";
 import type { Agent } from "../loop.king";
@@ -649,7 +649,7 @@ export class App {
     this.render();
   }
 
-  /** At start: says so when the model in use is not one its endpoint serves (see model-check.ts). */
+  /** At start: says so when the model in use is not one its endpoint serves (see model-check.king). */
   async checkModel(): Promise<void> {
     const note = await this.#models.mismatch();
     if (note === undefined) return;

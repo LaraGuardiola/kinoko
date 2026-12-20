@@ -16,7 +16,7 @@ interface BashArgs {
 }
 
 /**
- * Runs the command in this computer's shell (shell.ts: sh in its own process group; on Windows Git
+ * Runs the command in this computer's shell (shell.king: sh in its own process group; on Windows Git
  * Bash or PowerShell), streams chunks through ctx.onOutput, and kills the WHOLE group (Windows: the
  * process tree) on abort or timeout.
  */

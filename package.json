@@ -9,7 +9,7 @@
     "build": "kino build --compile --outfile kinoko-out/kinoko src/main.king",
     "lint": "oxlint --deny-warnings",
     "test": "kino test src/testing",
-    "check": "kino test src/testing"
+    "check": "oxlint --deny-warnings && tsc --noEmit && kino test src/testing"
   },
   "devDependencies": {
     "@types/bun": "^1.2.0",

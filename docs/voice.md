@@ -51,7 +51,7 @@ speech servers (they are services, like llama-server); the extension's README sa
 
 The core grows four hooks, each small and useful to other extensions:
 
-1. **`k.on("agent_event", (event) => …)`**: every AgentEvent the TUI sees (src/agent-events.ts),
+1. **`k.on("agent_event", (event) => …)`**: every AgentEvent the TUI sees (src/agent-events.king),
    read-only. The voice needs `message_delta` (the reply as it streams), `run_start` and `run_end`.
    One general hook instead of a new event per need.
 2. **`k.on("interrupt", () => …)`**: the user asked for quiet: Esc or Ctrl-C, **also while idle**
@@ -80,7 +80,7 @@ Terminals do not report key releases, so it is a toggle, not hold-to-talk.
 - **What is read**: the reply's text only. No thinking, no tool calls or results, no code blocks or
   tables ("the code is on screen" once, instead). Markdown marks dropped, a link read as its text.
 - **Sentence by sentence**: the deltas are cut at sentence ends (`. ? ! :` and line breaks, minding
-  `3.5`, `e.g.`, `src/loop.ts`). Each sentence goes to the backend as soon as it is whole; the
+  `3.5`, `e.g.`, `src/loop.king`). Each sentence goes to the backend as soon as it is whole; the
   next is synthesized while the current one plays, so there are no gaps.
 - **Playback**: the PCM streams from the HTTP response straight into `pw-play`; the first sound
   comes about 0.1 s after the sentence ends.

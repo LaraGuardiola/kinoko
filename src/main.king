@@ -6,7 +6,7 @@ import { anthropic, modelInfo } from "./providers/anthropic.king";
 import { Agent } from "./loop.king";
 import type { AgentEvent } from "./agent-events.king";
 import { Session, findSession, latestSession } from "./session.king";
-import { readdirSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, rmSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { Extensions } from "./ext.king";
@@ -97,7 +97,8 @@ if (process.argv[2] === "--install-omarchy-icon") {
 if (process.argv[2] === "serve") {
   const { runServe } = await import("./serve/main.king");
   // Children run this same kinoko: the compiled binary itself, or kino with this file.
-  const command = Kino.main.endsWith(".ts") ? [process.execPath, "run", Kino.main] : [process.execPath];
+  const sourceRun = Kino.argv[0] === "kino" && (Kino.main.endsWith(".king") || Kino.main.endsWith(".ts"));
+  const command = sourceRun ? [process.execPath, "run", Kino.main] : [process.execPath];
   await runServe(process.argv.slice(3), { command, version: VERSION });
   process.exit(process.exitCode ?? 0);
 }
@@ -498,7 +499,11 @@ async function applyExtension(name: string, change: Change): Promise<string> {
   const before = ext.tools().map((t) => t.name).join(",");
   const load = change === "install" || change === "enable";
   let failed: string | undefined;
-  if (load) failed = await loadOne(ext, join(userHome(), ".kinoko", "ext", name, "index.ts"));
+  if (load) {
+    const dir = join(userHome(), ".kinoko", "ext", name);
+    const entry = ["index.king", "index.ts"].map((file) => join(dir, file)).find((file) => existsSync(file)) ?? join(dir, "index.king");
+    failed = await loadOne(ext, entry);
+  }
   else ext.unload(name);
   if (failed) return failed;
   if (load) loadedExtensions.add(name);

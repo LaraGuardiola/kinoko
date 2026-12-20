@@ -54,22 +54,38 @@ export async function loadExtensions(k: Extensions, opts: LoadOptions): Promise<
   return loaded;
 }
 
-/** `name.ts` files and `name/index.ts` folders, in name order. */
+/** `name.king` / legacy `name.ts` files and `name/index.king` / legacy `name/index.ts` folders, in name order; `.king` wins. */
 function listEntries(dir: string): string[] {
   try {
-    return readdirSync(dir, { withFileTypes: true })
-      .toSorted((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) // the same order on every machine
-      .flatMap((e) => (e.isFile() && e.name.endsWith(".ts") ? [e.name] : e.isDirectory() && existsSync(join(dir, e.name, "index.ts")) ? [join(e.name, "index.ts")] : []));
+    const entries = readdirSync(dir, { withFileTypes: true })
+      .toSorted((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)); // the same order on every machine
+    const found = new Map<string, { path: string; king: boolean }>();
+    const add = (name: string, path: string, king: boolean): void => {
+      const prev = found.get(name);
+      if (prev === undefined || (king && !prev.king)) found.set(name, { path, king });
+    };
+    for (const e of entries) {
+      if (e.isFile() && (e.name.endsWith(".king") || e.name.endsWith(".ts"))) {
+        add(e.name.replace(/\.(?:king|ts)$/, ""), e.name, e.name.endsWith(".king"));
+      } else if (e.isDirectory()) {
+        if (existsSync(join(dir, e.name, "index.king"))) add(e.name, join(e.name, "index.king"), true);
+        else if (existsSync(join(dir, e.name, "index.ts"))) add(e.name, join(e.name, "index.ts"), false);
+      }
+    }
+    return [...found.entries()]
+      .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([, entry]) => entry.path);
   } catch {
     return [];
   }
 }
 
-/** What an extension is called: its file without `.ts`, or its folder. */
+/** What an extension is called: its file without `.king`/`.ts`, or its folder. */
 export function extensionName(path: string): string {
   const parts = path.split(/[\\/]/); // either separator: Windows paths too
   const file = parts.at(-1) ?? path;
-  return (file === "index.ts" ? (parts.at(-2) ?? file) : file).replace(/\.ts$/, "");
+  const base = file === "index.king" || file === "index.ts" ? (parts.at(-2) ?? file) : file;
+  return base.replace(/\.(?:king|ts)$/, "");
 }
 
 let reloads = 0;

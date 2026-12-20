@@ -1,5 +1,5 @@
 // Command-line parsing: flags, the resume switches, the mode and a bare prompt. Pure, so it is tested
-// on its own; main.ts acts on the result.
+// on its own; main.king acts on the result.
 
 // CLI spelling -> Config key. Kebab-case is what a human types.
 const FLAGS: Record<string, string> = {

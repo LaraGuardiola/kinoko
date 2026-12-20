@@ -509,54 +509,14 @@ async function* bunFiles(query: SearchQuery, note: ScanNote): AsyncGenerator<Fil
   }
 }
 
-async function* kinoCodeContent(query: SearchQuery, note: ScanNote): AsyncGenerator<Hit, void> {
-  if (smartRegex(query.pattern) === null) {
-    note.error = `invalid regex pattern: ${query.pattern}`;
-    return;
-  }
-  const kinoCode = await import("kino:code");
-  const rules = query.noIgnore ? [] : await readIgnores(query.path);
-  const res = kinoCode.grep(query.pattern, query.path, {
-    ignoreCase: !hasUpper(query.pattern),
-    maxResults: 2000,
-  });
-  const prefix = query.path.endsWith("/") ? query.path : `${query.path}/`;
-  for (const m of res.matches) {
-    if (query.signal.aborted) return;
-    const rel = norm(m.file.startsWith(prefix) ? m.file.slice(prefix.length) : m.file);
-    if (ignored(rel, rules) || (!query.hidden && hiddenPath(rel))) continue;
-    yield { path: rel, line: m.line, text: m.text, kind: "match" };
-  }
-}
-
-function hasKinoCode(): boolean {
-  const internal = Reflect.get(globalThis, "__kino") as Record<string, unknown> | undefined;
-  return typeof internal?.codeGrep === "function";
-}
-
 export async function makeBackend(): Promise<Backend> {
   if (process.env.KINOKO_RG_BACKEND === "bun") {
     return { kind: "bun", content: bunContent, files: bunFiles };
   }
   const exe = rgExe();
-  const baseContent = exe === null ? bunContent : (query: SearchQuery, note: ScanNote) => rgContent(query, note, exe);
-  const baseFiles = exe === null ? bunFiles : (query: SearchQuery, note: ScanNote) => rgFiles(query, note, exe);
-
-  // Under Kino runtime, use native Rust/Rayon `kino:code` grep (zero subprocess spawn, <1ms)
-  // for standard content searches without context lines, custom globs, hidden or noIgnore flags.
-  if (hasKinoCode()) {
-    return {
-      kind: exe === null ? "bun" : "rg",
-      content: (query: SearchQuery, note: ScanNote) =>
-        query.context === 0 && !query.hidden && !query.noIgnore && query.glob === ""
-          ? kinoCodeContent(query, note)
-          : baseContent(query, note),
-      files: baseFiles,
-    };
-  }
   return {
     kind: exe === null ? "bun" : "rg",
-    content: baseContent,
-    files: baseFiles,
+    content: exe === null ? bunContent : (query: SearchQuery, note: ScanNote) => rgContent(query, note, exe),
+    files: exe === null ? bunFiles : (query: SearchQuery, note: ScanNote) => rgFiles(query, note, exe),
   };
 }

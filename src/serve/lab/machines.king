@@ -25,22 +25,22 @@ export type MachineId = (typeof MACHINE_IDS)[number];
 
 /** Where to read each machine's code. */
 export const SOURCES: Record<MachineId, string[]> = {
-  inbox: ["src/loop.ts"],
-  history: ["src/session.ts", "src/loop.ts"],
-  compactor: ["src/compact.ts"],
-  context: ["src/ext.ts"],
-  press: ["src/prompt.ts", "src/context.ts"],
-  toolbox: ["src/tools/registry.ts", "src/ext.ts"],
-  request: ["src/loop.ts", "src/providers"],
-  prefill: ["src/providers/openai-compat.ts"],
-  stream: ["src/loop.ts", "src/providers"],
-  guards: ["src/guard.ts"],
-  dispatcher: ["src/loop.ts"],
-  gate: ["src/ext.ts", "src/loop.ts"],
-  approval: ["src/approvals.ts"],
+  inbox: ["src/loop.king"],
+  history: ["src/session.king", "src/loop.king"],
+  compactor: ["src/compact.king"],
+  context: ["src/ext.king"],
+  press: ["src/prompt.king", "src/context.king"],
+  toolbox: ["src/tools/registry.king", "src/ext.king"],
+  request: ["src/loop.king", "src/providers"],
+  prefill: ["src/providers/openai-compat.king"],
+  stream: ["src/loop.king", "src/providers"],
+  guards: ["src/guard.king"],
+  dispatcher: ["src/loop.king"],
+  gate: ["src/ext.king", "src/loop.king"],
+  approval: ["src/approvals.king"],
   workbench: ["src/tools"],
-  jobs: ["src/jobs.ts"],
-  exit: ["src/loop.ts"],
+  jobs: ["src/jobs.king"],
+  exit: ["src/loop.king"],
 };
 
 export const REPO = "https://github.com/LaraGuardiola/kinoko/blob/main/";

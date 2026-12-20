@@ -1,6 +1,6 @@
 // The side panel: the model's plan on top, the working tree's changes below, in a column on the
 // right of the screen from its top row down to the input's rule, on a background a step lighter
-// than the terminal's. The renderer draws it beside the transcript (render.ts); this lays out its
+// than the terminal's. The renderer draws it beside the transcript (render.king); this lays out its
 // rows for a given height. Pure.
 
 import { ORANGE } from "./menu.king";
@@ -213,7 +213,7 @@ function dimDirs(path: string): string {
   return slash < 0 ? path : `${ANSI.dim}${path.slice(0, slash + 1)}${ANSI.reset}${path.slice(slash + 1)}`;
 }
 
-/** A path that fits: the file name stays, the directories give way from the left ("…/tui/app.ts"). */
+/** A path that fits: the file name stays, the directories give way from the left ("…/tui/app.king"). */
 export function shortPath(path: string, max: number): string {
   if (path.length <= max) return path;
   const parts = path.split("/");

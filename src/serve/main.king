@@ -25,7 +25,7 @@ import { hubSocket } from "./link.king";
 
 const HOME = join(userHome(), ".kinoko");
 const STATE = join(HOME, "serve-state.json");
-/** Where kinoko TUIs link themselves to the hub (link.ts). */
+/** Where kinoko TUIs link themselves to the hub (link.king). */
 export const SOCKET = hubSocket(userHome());
 
 interface State {

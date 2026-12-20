@@ -7,11 +7,11 @@ the hub gets it from the computer's text-to-speech backend (option B of three: A
 had no cloned voice; the hub speaking every reply by itself would work even with nobody listening).
 
 Hearing only. Talking to kinoko from the phone is the keyboard's dictation today; the microphone to
-whisper on the computer would be its own feature. Both sides are built: the hub's (`src/serve/speech.ts`) and the app's (kinoko-android `Voice.kt`, a speaker in each chat's bar). Section 5 is the order.
+whisper on the computer would be its own feature. Both sides are built: the hub's (`src/serve/speech.king`) and the app's (kinoko-android `Voice.kt`, a speaker in each chat's bar). Section 5 is the order.
 
 ## 1. The hub: `/v1/speech`
 
-A small file in the core, `src/serve/speech.ts`, behind the hub's usual pairing token:
+A small file in the core, `src/serve/speech.king`, behind the hub's usual pairing token:
 
 - `GET /v1/speech` → `{"available": true, "voice": "wheatley", "language": "Spanish"}`, or
   `{"available": false, "why": "no \"tts\" in ~/.kinoko/voice.json"}`. The app shows its button
@@ -71,7 +71,7 @@ agent watched from the phone with both on), both speak; the speaker button is th
 
 ## 5. Order of work (one branch each)
 
-1. **The hub** (kinoko, `feat/hub-speech`): `src/serve/speech.ts`, the two routes, docs/protocol.md,
+1. **The hub** (kinoko, `feat/hub-speech`): `src/serve/speech.king`, the two routes, docs/protocol.md,
    tests with a fake TTS server (streamed through, the voice taught on "unknown voice", a command
    backend, not paired → 401, no config → unavailable).
 2. **The app** (kinoko-android, `feat/voice`): the sentence splitter with its tests, the player,

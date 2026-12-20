@@ -1536,3 +1536,35 @@ Deferred, for whenever an Anthropic model is actually needed:
 - Verified: `bun run check` (`oxlint --deny-warnings`, `tsc --noEmit`, `tsc --noEmit -p src/serve/lab`, 641 tests / 0 failures / 0 warnings), compiled `kinoko-out/kinoko` natively with Kino in ~26 ms, verified live RPC and print modes, and installed `~/.local/bin/kinoko`.
 - NOT done: `src/testing/` still runs on `bun test` (no `kino test` runner yet); `Kino.serve` server-side TLS (`lan` HTTPS listener in `kinoko serve`) is not yet implemented in `kino-runtime` (Tailscale/localhost HTTP+WS and Unix socket terminal linking work natively).
 - Assumptions: keeping `src/testing/` on `bun test` via `bunfig.toml` preload preserves 100% of the existing 641-test suite while production code and compiled binary are 100% pure Kino.
+
+## feat/jesuscript: migrate Kinoko to JesuScript (.king) and fix runtime/language bugs
+- Migrated the whole source tree, tests, examples and scripts from `.ts` to JesuScript `.king`
+  (ambient declarations `src/kino.d.ts` and `src/svg.d.ts` remain `.d.ts` for optional TypeScript checks).
+  Rewrote relative import specifiers to `.king`, switched tests to `kino:test` and `Kino.*` APIs, removed
+  `bunfig.toml`/`src/testing/kino-preload.ts`, and updated `package.json` scripts (`start`, `build`, `test`
+  and `check` use `kino` on `src/main.king`). Updated AGENTS.md, README.md and key docs.
+- Extensions: loader and catalog prefer `name.king` / `name/index.king` and stay backward-compatible with
+  legacy `name.ts` / `name/index.ts`; installs filter both `.test.king` and `.test.ts`; `main.king` picks
+  the existing entry when reloading an extension and detects compiled vs source runs via `Kino.argv[0]`.
+- Kinoko Lab: page files are `.king`, `machines.king` links to `.king` sources, the page HTML points at
+  `page/main.king`, and the lab-only `tsconfig.json` (no `.ts` inputs left) was removed.
+- Search: removed the blocking synchronous `kino:code.grep` content path from the search backend so
+  AbortSignal and token-budget early exit stay first-class (rg streaming or the Kino file-glob fallback).
+- Kino runtime fixes (in ~/Projects/kino-runtime, rebuilt and installed): `kino_test.js` now runs module-level
+  beforeAll/afterAll when matching tests live in nested describe suites; `kino test` exits even when tests
+  leave handles open; `node:fs(.promises)` `access`/`accessSync` honor F_OK/R_OK/W_OK/X_OK via `libc::access`;
+  `node:fs/promises cp` honors `filter`; HTTP responses keep arbitrary status codes/reason phrases instead of
+  falling back to 200 OK; `Request.headers` snapshots its headers so they remain readable after the handler.
+- JesuScript language fixes (in ~/Projects/jesuscript): fixed enum/comment/collision and duplicate-merge
+  handling; template expressions and angle type assertions; namespace self-references, merging, abstract
+  exports and destructuring; constructor parameter properties with comments/defaults; import rewriting that
+  ignores `.import`/object keys and prefers files over `index.king`; Node/Deno loaders for `index.king` and
+  query/hash suffixes plus Deno wrapper `Deno.args`; Unicode identifiers. All 54 node tests, 6 conformance
+  fixtures and the 8-runtime matrix pass.
+- Tests: `kino test src/testing` 645 pass / 0 fail; `bun run check` green; `kino build --compile` produced
+  `kinoko-out/kinoko`, verified `--version`, print mode with a `.king` extension, rpc startup and serve startup.
+- NOT done: GitHub release/check workflows still invoke Bun build/test and need a Kino setup step; Kinoko Lab's
+  browser page is not re-bundled by Kino's HTML handling (existing Kino limitation); no migration of the
+  separate kinoko-extensions repo (legacy `.ts` extension loading is kept).
+- Assumptions: keeping `.d.ts` ambient files and `tsconfig.json` is useful for optional editor/tsc checks even
+  though kinoko itself now runs from `.king` sources on Kino; extension discovery supports both old and new files.

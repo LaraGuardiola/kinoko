@@ -1,5 +1,5 @@
 // Markdown for a terminal: headings, lists, task lists, quotes, rules, tables, fenced code (as an
-// editor pane, see code.ts) and nested inline styles. Rows come out already wrapped by word to
+// editor pane, see code.king) and nested inline styles. Rows come out already wrapped by word to
 // `width`, lists and quotes with a hanging indent.
 //
 // Callers hand it whole lines. A stream is never cut inside a fence or a table (splitStable), so

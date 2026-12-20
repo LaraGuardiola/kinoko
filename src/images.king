@@ -1,5 +1,5 @@
 // Images as the model receives them: raw bytes as base64 plus their media type. The same sniffing
-// and size limit are used by the clipboard (tui/images.ts) and by the read tool.
+// and size limit are used by the clipboard (tui/images.king) and by the read tool.
 
 import type { Image } from "./types.king";
 

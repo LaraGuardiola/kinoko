@@ -212,7 +212,7 @@ Message {
 }
 ```
 
-`AgentEvent` (from `src/loop.ts`), in the order a run produces them:
+`AgentEvent` (from `src/loop.king`), in the order a run produces them:
 
 | `type` | Fields | Draw it as |
 |---|---|---|

@@ -139,7 +139,7 @@ works, with tests for: abort while paused, step through a whole run, no cost whe
   call or result is an item travelling on a belt, coloured by kind (user cream, assistant amanita
   red, tool calls the TUI's tool yellow, results green, errors a soft red). A machine glows while
   it works and shows a tiny progress bar (prefill tokens, compaction steps, tool time).
-- Palette from the TUI (src/tui/style.ts, panel.ts): a dark background (to choose), cream `rgb(238,222,186)`, amanita
+- Palette from the TUI (src/tui/style.king, panel.ts): a dark background (to choose), cream `rgb(238,222,186)`, amanita
   `rgb(232,36,36)`, tool yellow (ANSI 221), green `rgb(158,206,106)`, soft red `rgb(240,113,120)`.
   The profile's mushroom (pixel art from `mushroom-art.ts`) as the page's mascot.
 - Hand-written SVG for the board (crisp at any zoom, each machine a clickable group), CSS for the
@@ -155,7 +155,7 @@ works, with tests for: abort while paused, step through a whole run, no cost whe
 
 Built so far: 1 (feat/lab-events) and 2 (feat/lab-page). Two things came out differently from the
 plan above: the phone does not get the wide floor turned into a single line but a floor of its own,
-two machines across (src/serve/lab/machines.ts `PHONE_FLOOR`, the same belts laid), and the
+two machines across (src/serve/lab/machines.king `PHONE_FLOOR`, the same belts laid), and the
 Background yard is called the Shell yard. Each tile also carries a few words that say what it is
 ("the model's memory", "one per step").
 

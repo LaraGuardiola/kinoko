@@ -41,16 +41,16 @@ kinoko -p "fix the flaky test" # one shot: the answer on stdout
 kinoko --mode rpc              # JSONL over stdio, for editors and scripts
 ```
 
-From source (needs [Bun](https://bun.sh)): `git clone https://github.com/LaraGuardiola/kinoko && cd kinoko && bun run start`,
-or `bun run build` for the binary in `kinoko-out/`.
+From source (needs [Kino](https://github.com/LaraGuardiola/kino-runtime)): `git clone https://github.com/LaraGuardiola/kinoko && cd kinoko && kino run src/main.king`,
+or `kino build --compile --outfile kinoko-out/kinoko src/main.king` for the binary.
 
 ## What it is
 
 A thin loop around a model plus six tools. That is the whole product:
 
-- **`src/loop.ts`** is the agent: a linear loop with `abort`, `steer` and `followUp`.
+- **`src/loop.king`** is the agent: a linear loop with `abort`, `steer` and `followUp`.
 - **`src/tools/`** are the six tools. Nothing else gets to touch the disk or a subprocess.
-- **Everything else is an extension** (`src/ext.ts`): policy, extra tools, slash commands.
+- **Everything else is an extension** (`src/ext.king`): policy, extra tools, slash commands.
 
 Small core, so you can read it in an afternoon. Roughly 2000 lines of core code, no framework, no
 TUI library, no agent SDK, no index, no embeddings, no MCP.
@@ -205,8 +205,8 @@ Anthropic: `"provider": "anthropic"` with a Console API key (`apiKey`, or `$ANTH
 | `search` | one tool for grep + glob + find: smart-case, .gitignore aware, token budgeted |
 | `todo` | the model's plan: the whole list each call (pending, in progress, done), shown in the side panel |
 
-`search` has two backends and no index: `rg` from `PATH` (install ripgrep for speed), or a pure-Bun
-scan. kinoko never downloads anything on its own. `bun run scripts/probe-engine.ts` tells you what your local
+`search` has two backends and no index: `rg` from `PATH` (install ripgrep for speed), or a pure-Kino
+scan. kinoko never downloads anything on its own. `kino run scripts/probe-engine.king` tells you what your local
 engine can do.
 
 ## Sessions, context and compaction
@@ -231,11 +231,11 @@ one summary written by the same model.
 
 ## Extensions
 
-A `.ts` file, or a folder with an `index.ts` (and its own dependencies), in `~/.kinoko/ext/` or
+A `.king` file (legacy `.ts` still loads), or a folder with an `index.king` (or legacy `index.ts`) and its own dependencies, in `~/.kinoko/ext/` or
 `./.kinoko/ext/`:
 
 ```ts
-import type { Kinoko } from "../../src/ext.ts";
+import type { Kinoko } from "../../src/ext.king";
 
 export default function (k: Kinoko): void {
   k.on("tool_call", (call) => {
@@ -280,7 +280,7 @@ git into `~/.kinoko/registry/extensions/`); Enter installs one into `~/.kinoko/e
 `bun install` there when it has dependencies; Del twice removes it. Both take effect at once: the
 extension is loaded (or taken back) while kinoko runs. One that adds or removes tools changes every
 request's opening bytes, so a local engine reads the whole prompt again once; the note says so.
-`"extensionsRepo"` in the config points the page at another repository. `examples/ext/hello.ts` is
+`"extensionsRepo"` in the config points the page at another repository. `examples/ext/hello.king` is
 the smallest example. Offline, the page lists the last fetched copy and what is installed.
 
 ## Skills
@@ -383,8 +383,8 @@ kinoko heard of the resize stay as the terminal left them.
 ## Development
 
 ```
-bun run check     # oxlint --deny-warnings && tsc --noEmit && bun test
-bun run src/tui/demo.ts   # watch the region repaint while the editor stays live
+bun run check     # oxlint --deny-warnings && tsc --noEmit && kino test src/testing
+kino run src/tui/demo.king   # watch the region repaint while the editor stays live
 ```
 
 `docs/PROGRESS.md` is the running log of what is done, what is deliberately not done, and why;

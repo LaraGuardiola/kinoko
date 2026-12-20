@@ -86,6 +86,28 @@ describe("extension loader", () => {
     expect(await ext.command("folder")?.("")).toBe("from a folder");
   });
 
+  test("1d. .king files and folders load; legacy .ts still does; .king wins when both exist", async () => {
+    const home = join(ROOT, "king-home");
+    const extDir = join(home, ".kinoko/ext");
+    rmSync(home, { recursive: true, force: true });
+    writeOrderProbe(extDir, "a-king.king", "king");
+    writeOrderProbe(extDir, "b-legacy.ts", "ts");
+    writeOrderProbe(extDir, "c-both.king", "king");
+    writeOrderProbe(extDir, "c-both.ts", "ts");
+    mkdirSync(join(extDir, "d-folder"), { recursive: true });
+    writeFileSync(join(extDir, "d-folder/index.king"), "export default function (k) { k.registerCommand('folder-king', () => 'from king folder'); }\n");
+    mkdirSync(join(extDir, "e-legacy"), { recursive: true });
+    writeFileSync(join(extDir, "e-legacy/index.ts"), "export default function (k) { k.registerCommand('folder-legacy', () => 'from ts folder'); }\n");
+
+    const { ext } = extBus();
+    const loaded = await loadExtensions(ext, { cwd: home, home: home });
+    expect(loaded.map(extensionName)).toEqual(["a-king", "b-legacy", "c-both", "d-folder", "e-legacy"]);
+    const log = (await Kino.file(join(extDir, "order.log")).text()).trim().split("\n");
+    expect(log).toEqual(["king:a-king.king", "ts:b-legacy.ts", "king:c-both.king"]);
+    expect(await ext.command("folder-king")?.("")).toBe("from king folder");
+    expect(await ext.command("folder-legacy")?.("")).toBe("from ts folder");
+  });
+
   test("1c. live: an extension loaded late starts like the others, reloads from its updated file, unloads cleanly", async () => {
     const dir = join(ROOT, "live/a-live");
     rmSync(join(ROOT, "live"), { recursive: true, force: true });
@@ -328,7 +350,7 @@ async function install(files: string[], tag: string): Promise<Extensions> {
 
 describe("the shipped example", () => {
   test("9. hello registers a tool and a command", async () => {
-    const ext = await install(["hello.ts"], "hello");
+    const ext = await install(["hello.king"], "hello");
     expect(ext.tools().map((t) => t.name)).toEqual(["hello"]);
     expect(await ext.command("hello")!("kinoko")).toBe("hello, kinoko");
     expect(await ext.command("hello")!("")).toBe("hello, world");

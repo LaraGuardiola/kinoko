@@ -1,4 +1,4 @@
-// The system prompt (src/prompt.ts) taken apart for a reader: who the model is told it is, the
+// The system prompt (src/prompt.king) taken apart for a reader: who the model is told it is, the
 // tools by name, where and when, each context file, the skills. Put back together, the parts are
 // the prompt, byte for byte.
 

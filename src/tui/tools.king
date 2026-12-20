@@ -68,7 +68,7 @@ function planSummary(args: unknown): string {
   return now === undefined ? `${done}/${todos.length} · all done` : `${done}/${todos.length} · ${now.text}`;
 }
 
-/** A tool failed when it says so: an ERROR result, a non-zero exit or a timeout (see bash.ts). */
+/** A tool failed when it says so: an ERROR result, a non-zero exit or a timeout (see bash.king). */
 export function toolFailed(output: string): boolean {
   return output.startsWith("ERROR:") || /\n\[(exit code \d+|timed out after [^\]]*)\]$/.test(output.trimEnd());
 }
@@ -100,7 +100,7 @@ export function toolBlock(tool: ToolView, full: boolean, width = 80): string {
 }
 
 /**
- * An edit's block: its head and a diff drawn like a fenced one (code.ts), so the change reads as a
+ * An edit's block: its head and a diff drawn like a fenced one (code.king), so the change reads as a
  * review. Folded, the first rows are shown and the rest wait for a click.
  */
 function editBlock(tool: ToolView, diff: string, full: boolean, width: number): string {

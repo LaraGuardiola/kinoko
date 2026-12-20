@@ -1,6 +1,6 @@
 // The agents `kinoko serve` knows: one `kinoko --mode rpc` child per agent it starts, in its
 // project's directory, so each has its own context, extensions, session and tools (they use the
-// process's cwd); and the TUIs that link themselves to it (origin "terminal", link.ts), which speak
+// process's cwd); and the TUIs that link themselves to it (origin "terminal", link.king), which speak
 // the same rpc over a socket. The hub relays commands in and events out, keeps each agent's state
 // for the list, and the events of the run in progress, so a phone that attaches mid-run sees it
 // from its start.

@@ -117,6 +117,61 @@ describe("the extensions catalog", () => {
     expect(existsSync(join(HOME, ".kinoko", "registry", "extensions.new"))).toBe(false);
   });
 
+  test("JesuScript .king folders load beside legacy .ts; both test suffixes are filtered; single-file installs work either way", async () => {
+    const repo = join(ROOT, "king-repo");
+    const home = join(ROOT, "king-home");
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+    mkdirSync(home, { recursive: true });
+    mkdirSync(repo, { recursive: true });
+    await spawnRun(["git", "init", "--quiet", repo], ROOT, signal);
+    const putKing = (path: string, text: string): void => {
+      mkdirSync(join(repo, path, ".."), { recursive: true });
+      writeFileSync(join(repo, path), text);
+    };
+    putKing("modern/index.king", "export default function (): void {}\n");
+    putKing("modern/index.test.king", "// not shipped\n");
+    putKing("modern/index.test.ts", "// not shipped either\n");
+    putKing("modern/package.json", JSON.stringify({ description: "King folder" }));
+    putKing("legacy/index.ts", "export default function (): void {}\n");
+    putKing("legacy/index.test.ts", "// not shipped\n");
+    putKing("legacy/package.json", JSON.stringify({ description: "Legacy folder" }));
+    await spawnRun(["git", "-C", repo, "add", "-A"], repo, signal);
+    await spawnRun(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m", "k"], repo, signal);
+
+    const kingStore = catalog({ kind: EXTENSIONS, home, repo, run });
+    expect((await kingStore.list(signal)).map((e) => [e.name, e.description, e.installed])).toEqual([
+      ["legacy", "Legacy folder", false],
+      ["modern", "King folder", false],
+    ]);
+    expect(await kingStore.install("modern", signal)).toEqual({ ok: true, note: "modern installed" });
+    const extDir = join(home, ".kinoko", "ext");
+    expect(existsSync(join(extDir, "modern", "index.king"))).toBe(true);
+    expect(existsSync(join(extDir, "modern", "index.test.king"))).toBe(false);
+    expect(existsSync(join(extDir, "modern", "index.test.ts"))).toBe(false);
+    expect(await kingStore.install("legacy", signal)).toEqual({ ok: true, note: "legacy installed" });
+    expect(existsSync(join(extDir, "legacy", "index.ts"))).toBe(true);
+    expect(existsSync(join(extDir, "legacy", "index.test.ts"))).toBe(false);
+
+    writeFileSync(join(extDir, "solo.king"), "// older single file\n");
+    writeFileSync(join(extDir, "old.ts"), "// older single file\n");
+    writeFileSync(join(extDir, "dual.king"), "// newer wins\n");
+    writeFileSync(join(extDir, "dual.ts"), "// legacy ignored\n");
+    const listed = await kingStore.local();
+    expect(listed.find((e) => e.name === "solo")).toEqual({ name: "solo", description: "installed, not in the repository", installed: true, enabled: true });
+    expect(listed.find((e) => e.name === "old")?.installed).toBe(true);
+    expect(listed.filter((e) => e.name === "dual")).toHaveLength(1);
+    expect(await kingStore.enable("solo", false)).toEqual({ ok: true, note: "solo off" });
+    expect((await kingStore.local()).find((e) => e.name === "solo")?.enabled).toBe(false);
+    expect(await kingStore.remove("solo")).toEqual({ ok: true, note: "solo removed" });
+    expect(existsSync(join(extDir, "solo.king"))).toBe(false);
+    expect(await kingStore.remove("old")).toEqual({ ok: true, note: "old removed" });
+    expect(existsSync(join(extDir, "old.ts"))).toBe(false);
+    expect(await kingStore.remove("dual")).toEqual({ ok: true, note: "dual removed" });
+    expect(existsSync(join(extDir, "dual.king"))).toBe(false);
+    expect(existsSync(join(extDir, "dual.ts"))).toBe(false);
+  });
+
   test("a repository that cannot be fetched says so", async () => {
     const broken = catalog({ kind: EXTENSIONS, home: join(ROOT, "other"), repo: join(ROOT, "no-such-repo"), run });
     mkdirSync(join(ROOT, "other"), { recursive: true });

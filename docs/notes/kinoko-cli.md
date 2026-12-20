@@ -1,7 +1,7 @@
 # Kinoko CLI
 
-Everything below is read off `src/main.ts` (modes and flags), `src/rpc.ts` (RPC commands) and
-`src/ext.ts` (slash commands).
+Everything below is read off `src/main.king` (modes and flags), `src/rpc.king` (RPC commands) and
+`src/ext.king` (slash commands).
 
 ## Invocations
 
@@ -51,7 +51,7 @@ One object per line in, one per line out. `steer`, `follow_up` and `abort` work 
 | `bun run start -- --tui` | run from source without building. |
 | `bun run build` | compile to `kinoko-out/kinoko`. |
 | `bun run lint` | `oxlint --deny-warnings`. |
-| `bun test` | run the `*.test.ts` files. |
+| `kino test src/testing` | run the `*.test.king` files. |
 | `bun run check` | lint + `tsc --noEmit` + test, all three must pass clean. |
-| `bun run src/tui/demo.ts` | watch the region repaint while the editor stays live. |
+| `bun run src/tui/demo.king` | watch the region repaint while the editor stays live. |
 | `bun run scripts/probe-engine.ts` | report what your local engine can do. |

@@ -99,7 +99,7 @@ export interface CodeOptions {
 export const SPLIT_DIFF_MIN = 100;
 
 /** The panel's rows for a code block's lines (fences excluded). A diff gets its review colours
- *  (diff.ts), a directory tree its guides (tree.ts). */
+ *  (diff.king), a directory tree its guides (tree.king). */
 export function codeBlock(lines: string[], opts: CodeOptions): string[] {
   const color = opts.color ?? true;
   const folded = opts.fold !== undefined && foldedCode.has(opts.fold) && lines.length > CODE_FOLD_ROWS;

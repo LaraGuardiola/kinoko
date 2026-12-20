@@ -37,13 +37,13 @@ export interface ServeOptions {
   /** The profile in use (~/.kinoko/profile.json): the phone draws its mushroom. */
   profile?: () => string | undefined;
   devices: Devices;
-  /** How to run kinoko (the binary, or bun and main.ts). */
+  /** How to run kinoko (the binary, or kino and main.king). */
   command: string[];
   sessionsDir: string;
   /** Where files sent from the phone are saved (default: beside the sessions, ~/.kinoko/uploads). */
   uploadsDir?: string;
   version: string;
-  /** The Unix socket kinoko TUIs link themselves through (link.ts); none, no links. */
+  /** The Unix socket kinoko TUIs link themselves through (link.king); none, no links. */
   socket?: string;
   /** Draws markdown (a fenced block, a table) as the TUI would, `width` columns wide: ANSI rows. */
   render?: (text: string, width: number) => string[] | Promise<string[]>;
@@ -188,7 +188,7 @@ export function serve(opts: ServeOptions): { server: KinoServer<Socket>; lan?: K
     Kino.serve<Socket>({
       ...where,
       // Kinoko Lab: a page anyone may load (it holds nothing); it pairs like any device to see agents.
-      // Bun bundles it (TypeScript and CSS) once, and into the binary on `bun build --compile`.
+      // Kino embeds it in the binary on `kino build --compile`.
       development: false,
       routes: { "/lab": lab },
       async fetch(req, srv) {
