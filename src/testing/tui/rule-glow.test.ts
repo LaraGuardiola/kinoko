@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { FADE_IN_MS, FADE_OUT_MS, RuleGlowState, ruleColorAt, ruleSegment } from "../../tui/rule-glow.ts";
 import { ANSI, stripAnsi, visibleLength } from "../../tui/style.ts";
 import { liveRegion } from "../../tui/view.ts";

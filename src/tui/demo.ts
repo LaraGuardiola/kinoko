@@ -1,7 +1,7 @@
 // Manual demo for the TUI foundation: fake assistant text streams for 10 seconds while the editor
 // keeps accepting keystrokes, exactly like a real run. Run it in a terminal:
 //
-//   bun run src/tui/demo.ts
+//   kino run src/tui/demo.ts
 //
 // Esc quits. Enter submits the buffer (it is echoed as "queued"), Shift+Enter makes a new line.
 

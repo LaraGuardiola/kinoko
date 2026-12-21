@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test } from "kino:test";
 import { Marker } from "../../tui/marker.ts";
 
 test("the marker keeps the last note and how it is drawn", () => {

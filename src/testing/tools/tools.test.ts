@@ -1,4 +1,4 @@
-import { expect, test, describe, afterAll } from "bun:test";
+import { expect, test, describe, afterAll } from "kino:test";
 import { mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync } from "node:fs";
 import { defaultTools } from "../../tools/registry";
 import { readTool } from "../../tools/read.ts";
@@ -250,7 +250,7 @@ describe("kinoko core tools", () => {
     const elapsed = Date.now() - started;
     expect(elapsed).toBeLessThan(200);
     expect(out).toBe("Aborted by user");
-    await Bun.sleep(100);
+    await Kino.sleep(100);
     const pid = parseInt(readFileSync(join(dir, "pid.txt"), "utf8"), 10);
     let alive = false;
     try {

@@ -1,4 +1,4 @@
-import { expect, test, describe } from "bun:test";
+import { expect, test, describe } from "kino:test";
 import { buildSystemPrompt, modelName, personaLines } from "../prompt.ts";
 import type { ContextFile, SkillEntry } from "../context.ts";
 import type { ToolSpec } from "../types.ts";

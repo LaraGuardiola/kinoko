@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { qr, qrText } from "../../serve/qr.ts";
 
 /** A 7×7 finder pattern with its top-left corner at (x, y). */

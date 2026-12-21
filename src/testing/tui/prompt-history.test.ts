@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "kino:test";
 import { rmSync, statSync } from "node:fs";
 import { addToPromptHistory, HISTORY_SIZE, loadPromptHistory } from "../../tui/prompt-history.ts";
 
@@ -17,12 +17,12 @@ describe("prompt history", () => {
   test("a line cut short is skipped; a long file keeps the newest and is cut back", async () => {
     const home = `${HOME}/long`;
     await addToPromptHistory(home, "kept");
-    await Bun.write(`${home}/.kinoko/history.jsonl`, `${await Bun.file(`${home}/.kinoko/history.jsonl`).text()}"cut sh\n`);
+    await Kino.write(`${home}/.kinoko/history.jsonl`, `${await Kino.file(`${home}/.kinoko/history.jsonl`).text()}"cut sh\n`);
     expect(await loadPromptHistory(home)).toEqual(["kept"]);
-    await Bun.write(`${home}/.kinoko/history.jsonl`, Array.from({ length: 1200 }, (_, i) => `${JSON.stringify(`p${i}`)}\n`).join(""));
+    await Kino.write(`${home}/.kinoko/history.jsonl`, Array.from({ length: 1200 }, (_, i) => `${JSON.stringify(`p${i}`)}\n`).join(""));
     const sent = await loadPromptHistory(home);
     expect(sent).toHaveLength(HISTORY_SIZE);
     expect(sent.at(-1)).toBe("p1199");
-    expect((await Bun.file(`${home}/.kinoko/history.jsonl`).text()).split("\n").filter(Boolean)).toHaveLength(HISTORY_SIZE);
+    expect((await Kino.file(`${home}/.kinoko/history.jsonl`).text()).split("\n").filter(Boolean)).toHaveLength(HISTORY_SIZE);
   });
 });

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { mushroomArt } from "../../tui/mushroom-art.ts";
 
 // oxlint-disable-next-line no-control-regex -- the colours out, to measure what is seen

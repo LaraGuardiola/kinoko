@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, test } from "kino:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import type { Message } from "../../types.ts";
 import { restoreTracker } from "../../tools/restore.ts";

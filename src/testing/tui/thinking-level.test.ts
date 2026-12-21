@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test } from "kino:test";
 import { Agent } from "../../loop.ts";
 import { THINKING } from "../../tui/menu-pages.ts";
 import { ThinkingLevel } from "../../tui/thinking-level.ts";

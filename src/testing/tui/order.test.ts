@@ -1,4 +1,4 @@
-import { expect, test, describe } from "bun:test";
+import { expect, test, describe } from "kino:test";
 import { App } from "../../tui/app.ts";
 
 // The fake streams below pace themselves one frame at a time on purpose: the order is the test.

@@ -16,33 +16,36 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - { os: ubuntu-latest, targets: "linux-x64 linux-arm64 windows-x64" }
-          # macOS binaries built on macOS: signed (ad hoc), which Apple Silicon requires to run them.
-          - { os: macos-latest, targets: "darwin-x64 darwin-arm64" }
+          - { os: ubuntu-latest, target: linux-x64, ext: "" }
+          - { os: ubuntu-24.04-arm, target: linux-arm64, ext: "" }
+          - { os: macos-13, target: darwin-x64, ext: "" }
+          - { os: macos-latest, target: darwin-arm64, ext: "" }
+          - { os: windows-latest, target: windows-x64, ext: ".exe" }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.1
-      - run: bun install --frozen-lockfile
-      - run: bun run check
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Kino
+        shell: bash
+        run: cargo install --git https://github.com/LaraGuardiola/kino-runtime.git --bin kino
+      - run: kino install
+      - run: kino run check
       - name: the tag is package.json's version
         shell: bash
-        run: test "v$(bun -e 'console.log((await Bun.file("package.json").json()).version)')" = "$GITHUB_REF_NAME"
-      - name: binaries
+        run: |
+          version=$(sed -n 's/.*"version": "\([^"]*\)".*/\1/p' package.json | head -n 1)
+          test "v$version" = "$GITHUB_REF_NAME"
+      - name: binary
         shell: bash
         run: |
           mkdir -p dist
-          for target in ${{ matrix.targets }}; do
-            ext=""; [ "$target" = windows-x64 ] && ext=".exe"
-            bun build --compile --target="bun-$target" --outfile "dist/kinoko-$target$ext" src/main.ts
-            if [ "$RUNNER_OS" = macOS ]; then codesign --force --sign - "dist/kinoko-$target"; fi
-          done
+          kino build --compile --outfile "dist/kinoko-${{ matrix.target }}${{ matrix.ext }}" src/main.ts
+          if [ "$RUNNER_OS" = macOS ]; then codesign --force --sign - "dist/kinoko-${{ matrix.target }}"; fi
           ls -la dist
       - uses: actions/upload-artifact@v4
         with:
-          name: binaries-${{ matrix.os }}
+          name: binaries-${{ matrix.target }}
           path: dist/*
 
   publish:

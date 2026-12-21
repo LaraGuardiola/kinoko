@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "kino:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -206,12 +206,12 @@ describe("serve: the hub", () => {
   });
 
   test("resume and model reach the child's command line", async () => {
-    const hub = serve({ port: 0, devices: new Devices(join(dir, "x.json")), command: ["bun", "main.ts"], sessionsDir: dir, version: "t", spawn: fakeSpawn });
+    const hub = serve({ port: 0, devices: new Devices(join(dir, "x.json")), command: ["kino", "main.ts"], sessionsDir: dir, version: "t", spawn: fakeSpawn });
     try {
       hub.agents.start({ cwd: dir, session: "continue", model: "m1" });
-      expect(spawns.at(-1)?.cmd).toEqual(["bun", "main.ts", "--mode", "rpc", "--continue", "--model", "m1"]);
+      expect(spawns.at(-1)?.cmd).toEqual(["kino", "main.ts", "--mode", "rpc", "--continue", "--model", "m1"]);
       hub.agents.start({ cwd: dir, session: "abc" });
-      expect(spawns.at(-1)?.cmd).toEqual(["bun", "main.ts", "--mode", "rpc", "--session", "abc"]);
+      expect(spawns.at(-1)?.cmd).toEqual(["kino", "main.ts", "--mode", "rpc", "--session", "abc"]);
     } finally {
       hub.stop();
     }
@@ -336,7 +336,7 @@ describe("serve: the hub", () => {
       expect(paths[0]).toEndWith("-1-shot.png");
       expect(paths[1]).toEndWith("-2-report.pdf"); // its own name only: no way out of the folder
       expect(paths.every((p) => p.startsWith(uploads))).toBe(true);
-      expect(await Bun.file(paths[1]!).text()).toBe("%PDF-1.7 fake");
+      expect(await Kino.file(paths[1]!).text()).toBe("%PDF-1.7 fake");
       expect(prompt.images).toEqual([{ mime: "image/png", data: png }] as never);
       // A file alone, with no text: the message is where it is.
       c.send({ id: "3", type: "prompt", agent: id, files: [{ name: "notes.txt", mime: "text/plain", data: Buffer.from("hi").toString("base64") }] });
@@ -395,14 +395,14 @@ describe("serve: the hub", () => {
     const hub = serve({ port: 0, devices: new Devices(join(dir, "jobs.json")), command: ["kinoko"], sessionsDir: dir, version: "t", spawn });
     try {
       const info = hub.agents.start({ cwd: dir });
-      await Bun.sleep(20);
+      await Kino.sleep(20);
       child.emit({ type: "jobs", running: 2 });
-      await Bun.sleep(20);
+      await Kino.sleep(20);
       changes.push(hub.agents.info(info.id)?.jobs ?? 0);
       child.emit({ type: "jobs", running: 0 });
       // A model switched later (from the app, the TUI, Telegram): the list says the new one.
       child.emit({ type: "model", model: "other" });
-      await Bun.sleep(20);
+      await Kino.sleep(20);
       expect(changes).toEqual([2]);
       expect(hub.agents.info(info.id)?.jobs).toBeUndefined();
       expect(hub.agents.info(info.id)?.model).toBe("other");

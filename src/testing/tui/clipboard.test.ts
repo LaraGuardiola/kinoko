@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { copyText, osc52 } from "../../tui/clipboard.ts";
 
 /** A copy with a fake tool runner: what was written to the terminal, and the tool runs. */

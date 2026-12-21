@@ -1,4 +1,4 @@
-import { expect, test, describe, afterAll } from "bun:test";
+import { expect, test, describe, afterAll } from "kino:test";
 import { mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { searchTool as tool } from "../../tools/search";
 import { estimateTokens } from "../../tools/budget";
@@ -38,32 +38,32 @@ afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
 /** Runs the same call on both backends and returns the two answers. */
 async function bothBackends(args: Record<string, unknown>, dir: string): Promise<[string, string]> {
   const rg = await searchTool.run(args, ctx(dir));
-  process.env.KINOKO_RG_BACKEND = "bun";
-  const bun = await searchTool.run(args, ctx(dir));
+  process.env.KINOKO_RG_BACKEND = "kino";
+  const kino = await searchTool.run(args, ctx(dir));
   process.env.KINOKO_RG_BACKEND = "";
-  return [rg, bun];
+  return [rg, kino];
 }
 
 function rgProcs(): number {
-  const r = Bun.spawnSync(["sh", "-c", "ps -eo comm= | grep -c '^rg$'"]);
+  const r = Kino.spawnSync(["sh", "-c", "ps -eo comm= | grep -c '^rg$'"]);
   const text = new TextDecoder().decode(r.stdout).trim();
   return r.exitCode === 0 ? Number.parseInt(text, 10) : 0;
 }
 
 describe("search tool", () => {
-  test("search: rg and bun backends return identical output", async () => {
+  test("search: rg and kino backends return identical output", async () => {
     const dir = fixture("repo", 20, 12);
     const rg = await searchTool.run({ pattern: "needle" }, ctx(dir));
-    process.env.KINOKO_RG_BACKEND = "bun";
-    const bun = await searchTool.run({ pattern: "needle" }, ctx(dir));
+    process.env.KINOKO_RG_BACKEND = "kino";
+    const kino = await searchTool.run({ pattern: "needle" }, ctx(dir));
     process.env.KINOKO_RG_BACKEND = "";
-    expect(rg).toBe(bun);
+    expect(rg).toBe(kino);
     expect(rg.includes("hidden.txt")).toBe(false);
     const rgFiles = await searchTool.run({ mode: "files", pattern: "*.txt" }, ctx(dir));
-    process.env.KINOKO_RG_BACKEND = "bun";
-    const bunFiles = await searchTool.run({ mode: "files", pattern: "*.txt" }, ctx(dir));
+    process.env.KINOKO_RG_BACKEND = "kino";
+    const kinoFiles = await searchTool.run({ mode: "files", pattern: "*.txt" }, ctx(dir));
     process.env.KINOKO_RG_BACKEND = "";
-    expect(rgFiles).toBe(bunFiles);
+    expect(rgFiles).toBe(kinoFiles);
     expect(rgFiles.includes("hidden.txt")).toBe(false);
   });
 
@@ -85,7 +85,7 @@ describe("search tool", () => {
     const c = new AbortController();
     const timer = setTimeout(() => c.abort(), 2);
     const out = await searchTool.run({ max_tokens: 100000, pattern: "needle" }, ctx(dir, c.signal));
-    await Bun.sleep(250);
+    await Kino.sleep(250);
     clearTimeout(timer);
     expect(out.includes("Aborted")).toBe(true);
     expect(rgProcs()).toBe(0);
@@ -129,8 +129,8 @@ describe("search tool", () => {
 
   test("search: an absolute path works, outside the cwd", async () => {
     const dir = fixture("abs", 3, 6);
-    const [rg, bun] = await bothBackends({ pattern: "needle", path: dir }, dir);
-    expect(rg).toBe(bun);
+    const [rg, kino] = await bothBackends({ pattern: "needle", path: dir }, dir);
+    expect(rg).toBe(kino);
     expect(rg).toContain("f000.txt");
     // A path outside the cwd is honoured too (the old code glued it onto the cwd).
     const [parent] = await bothBackends({ pattern: "needle", path: join(dir, "sub") }, dir);
@@ -140,14 +140,14 @@ describe("search tool", () => {
   test("search: .gitignore respected by both backends", async () => {
     const dir = fixture("ign", 4, 4);
     const rg = await searchTool.run({ pattern: "needle" }, ctx(dir));
-    process.env.KINOKO_RG_BACKEND = "bun";
-    const bun = await searchTool.run({ pattern: "needle" }, ctx(dir));
+    process.env.KINOKO_RG_BACKEND = "kino";
+    const kino = await searchTool.run({ pattern: "needle" }, ctx(dir));
     process.env.KINOKO_RG_BACKEND = "";
     expect(rg.includes("hidden.txt")).toBe(false);
-    expect(bun.includes("hidden.txt")).toBe(false);
-    // no_ignore: both backends find it (CI machines have no rg: there the bun one answers).
-    const [forcedRg, forcedBun] = await bothBackends({ no_ignore: true, pattern: "needle" }, dir);
+    expect(kino.includes("hidden.txt")).toBe(false);
+    // no_ignore: both backends find it (CI machines have no rg: there the Kino one answers).
+    const [forcedRg, forcedKino] = await bothBackends({ no_ignore: true, pattern: "needle" }, dir);
     expect(forcedRg.includes("hidden.txt")).toBe(true);
-    expect(forcedBun.includes("hidden.txt")).toBe(true);
+    expect(forcedKino.includes("hidden.txt")).toBe(true);
   });
 });

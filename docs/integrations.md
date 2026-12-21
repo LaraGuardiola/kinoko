@@ -206,7 +206,7 @@ In the chat:
 
 ## Testing
 
-- **Fake Bot API**: a `Bun.serve` answering `getMe`, `getUpdates` (held, then answered, so long
+- **Fake Bot API**: a `Kino.serve` answering `getMe`, `getUpdates` (held, then answered, so long
   polling is real), `sendMessage`, `editMessageText` and `answerCallbackQuery`, recording calls.
   The same idea as the fake SSE server for providers. Tests go in `src/testing/serve/telegram.test.ts`
   and `bridge.test.ts`.
@@ -222,7 +222,7 @@ In the chat:
 - **By hand, at the end**: the user creates the bot and pastes the token in the menu. Never ask for
   the token in chat and never put it in a commit or a test.
 - **Sandbox**: a sandbox `HOME` with symlinked `config.json`, `models.json`, `ext`, `skills` and
-  `registry`, then `HOME=$SB bun src/main.ts serve --local --port 7979`. Delete the sandbox after.
+  `registry`, then `HOME=$SB kino run src/main.ts serve --local --port 7979`. Delete the sandbox after.
 
 ## Order of work (one branch each, merge when the user says)
 
@@ -243,9 +243,9 @@ and whether Telegram may start new agents or only talk to running ones.
 
 ## House rules that bite here
 
-- Every change gets a branch. `bun run check` passes with zero warnings. Append to
+- Every change gets a branch. `kino run check` passes with zero warnings. Append to
   `docs/PROGRESS.md`. Rebuild and install the binary
-  (`bun run build && install -m 755 kinoko-out/kinoko ~/.local/bin/kinoko`) when runtime behavior
+  (`kino run build && install -m 755 kinoko-out/kinoko ~/.local/bin/kinoko`) when runtime behavior
   changes. Merge `--no-ff` only when told, then `git push origin main`.
 - Zero runtime dependencies. No SDKs. `fetch` + AbortSignal. Nothing blocks the event loop.
 - **adb**: always pass `-s <serial>`. The user's phone is often plugged in beside the emulator, and

@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "kino:test";
 import { rmSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { loadSavedModels, removeModel, saveModel, setDefaultModel } from "../../config.ts";
@@ -120,11 +120,11 @@ describe("saved models", () => {
 
   test("the default goes into config.json: the rest of the file kept, the old model's window and label gone", async () => {
     await mkdir(`${HOME}/.kinoko`, { recursive: true });
-    await Bun.write(`${HOME}/.kinoko/config.json`, JSON.stringify({ model: "old", baseUrl: "http://a/v1", apiKey: "k", contextWindow: 131072, label: "strata", maxTurns: 9 }));
+    await Kino.write(`${HOME}/.kinoko/config.json`, JSON.stringify({ model: "old", baseUrl: "http://a/v1", apiKey: "k", contextWindow: 131072, label: "strata", maxTurns: 9 }));
     await setDefaultModel({ model: "new", baseUrl: "http://b/v1", apiKey: "" }, HOME);
-    expect(await Bun.file(`${HOME}/.kinoko/config.json`).json()).toEqual({ model: "new", baseUrl: "http://b/v1", apiKey: "", maxTurns: 9 });
+    expect(await Kino.file(`${HOME}/.kinoko/config.json`).json()).toEqual({ model: "new", baseUrl: "http://b/v1", apiKey: "", maxTurns: 9 });
     if (process.platform !== "win32") expect(statSync(`${HOME}/.kinoko/config.json`).mode & 0o777).toBe(0o600);
     await setDefaultModel({ model: "x", baseUrl: "http://c/v1", apiKey: "", contextWindow: 8000, provider: "anthropic" }, `${HOME}/fresh`);
-    expect(await Bun.file(`${HOME}/fresh/.kinoko/config.json`).json()).toEqual({ model: "x", baseUrl: "http://c/v1", apiKey: "", provider: "anthropic", contextWindow: 8000 });
+    expect(await Kino.file(`${HOME}/fresh/.kinoko/config.json`).json()).toEqual({ model: "x", baseUrl: "http://c/v1", apiKey: "", provider: "anthropic", contextWindow: 8000 });
   });
 });

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { isTree, isTreeLine, treeRows } from "../../tui/tree.ts";
 import { renderMarkdown } from "../../tui/markdown.ts";
 

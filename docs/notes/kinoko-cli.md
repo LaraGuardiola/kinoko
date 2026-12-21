@@ -48,10 +48,11 @@ One object per line in, one per line out. `steer`, `follow_up` and `abort` work 
 
 | command | what it does |
 | --- | --- |
-| `bun run start -- --tui` | run from source without building. |
-| `bun run build` | compile to `kinoko-out/kinoko`. |
-| `bun run lint` | `oxlint --deny-warnings`. |
-| `bun test` | run the `*.test.ts` files. |
-| `bun run check` | lint + `tsc --noEmit` + test, all three must pass clean. |
-| `bun run src/tui/demo.ts` | watch the region repaint while the editor stays live. |
-| `bun run scripts/probe-engine.ts` | report what your local engine can do. |
+| `kino run src/main.ts --tui` | run from source without building. |
+| `kino run build` | compile to `kinoko-out/kinoko`. |
+| `kino run lint` | `oxlint --deny-warnings`. |
+| `kino run typecheck` | `tsc --noEmit` and the Lab page's `tsc --noEmit -p src/serve/lab`. |
+| `kino test src/testing` | run the `*.test.ts` files. |
+| `kino run check` | lint + `tsc --noEmit` + `tsc --noEmit -p src/serve/lab` + tests, all must pass clean. |
+| `kino run src/tui/demo.ts` | watch the region repaint while the editor stays live. |
+| `kino run scripts/probe-engine.ts` | report what your local engine can do. |

@@ -2,7 +2,7 @@
 // Extensions come from kinoko-extensions into ~/.kinoko/ext/<name>/, skills from kinoko-skills
 // into ~/.kinoko/skills/<name>/ (another repository when the config names one). Each repository
 // is a shallow clone in ~/.kinoko/registry/<kind>/, updated on every listing. A folder with
-// dependencies gets `bun install` in itself: kinoko stays without any.
+// dependencies gets `kino install` in itself: kinoko stays without any.
 
 import { cp, readdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -108,7 +108,7 @@ export const spawnRun: Run = async (cmd, cwd, signal) => {
     signal.removeEventListener("abort", kill);
     return { code: signal.aborted ? 130 : code, out: `${out}${err}`.trim() };
   } catch (e) {
-    return { code: 127, out: e instanceof Error ? e.message : String(e) }; // git or bun is not installed
+    return { code: 127, out: e instanceof Error ? e.message : String(e) }; // git or kino is not installed
   }
 };
 
@@ -234,11 +234,11 @@ export function catalog(opts: { kind: Kind; home: string; repo?: string; run?: R
       if (old !== undefined) await rm(old, { force: true }); // an older single-file copy would load twice
       await cp(join(registry, name), folder, {
         recursive: true,
-        filter: (src) => !src.endsWith(".test.ts") && !src.split(/[\\/]/).includes("node_modules"),
+        filter: (src) => !/\.test\.(?:ts|tsx|js)$/.test(src) && !src.split(/[\\/]/).includes("node_modules"),
       });
       const deps = (await json(join(folder, "package.json"))).dependencies;
       if (typeof deps === "object" && deps !== null && Object.keys(deps).length > 0) {
-        const result = await exec(["bun", "install", "--production"], folder, signal);
+        const result = await exec(["kino", "install"], folder, signal);
         if (result.code !== 0) return { ok: false, note: `${name} copied, but its dependencies did not install: ${why(result.out)}` };
       }
       return { ok: true, note: `${name} ${was ? "updated" : "installed"}` };

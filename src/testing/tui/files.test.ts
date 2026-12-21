@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { FilePicker, atQuery, narrow, splitQuery } from "../../tui/files.ts";
 import type { Entry } from "../../tui/files.ts";
 import { resolve } from "node:path";

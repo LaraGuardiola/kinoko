@@ -1,6 +1,6 @@
 # Kinoko
 
-A small, fast, hackable coding-agent harness. Bun + TypeScript, **zero runtime dependencies**.
+A small, fast, hackable coding-agent harness. Kino + TypeScript, **zero runtime dependencies**.
 
 **Contents:** [Quick start](#quick-start) · [Modes](#modes) · [Keys](#interruption-is-the-feature) ·
 [Config](#config) · [Tools](#the-six-tools) · [Sessions](#sessions-context-and-compaction) ·
@@ -21,7 +21,7 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/LaraGuardiola/kinoko/main/install.ps1 | iex
 ```
 
-One binary, nothing else to install (no Bun, no Node), checked against the release's checksums and
+One binary, nothing else to install, checked against the release's checksums and
 put on your PATH (`~/.local/bin`, or `%LOCALAPPDATA%\kinoko\bin` on Windows). `git` is needed for
 `/extensions` and `/skills`. On Windows, kinoko's shell is Git Bash when Git for Windows is installed,
 PowerShell otherwise. Run the installer again to update; `kinoko --version` says what you have.
@@ -41,8 +41,8 @@ kinoko -p "fix the flaky test" # one shot: the answer on stdout
 kinoko --mode rpc              # JSONL over stdio, for editors and scripts
 ```
 
-From source (needs [Bun](https://bun.sh)): `git clone https://github.com/LaraGuardiola/kinoko && cd kinoko && bun run start`,
-or `bun run build` for the binary in `kinoko-out/`.
+From source (needs [Kino](https://github.com/LaraGuardiola/kino-runtime)): `git clone https://github.com/LaraGuardiola/kinoko && cd kinoko && kino run src/main.ts`,
+or `kino build --compile --outfile kinoko-out/kinoko src/main.ts` for the binary.
 
 ## What it is
 
@@ -83,7 +83,7 @@ elsewhere both send ESC+Enter, which kinoko reads as a newline (as Claude Code a
 
 The status line under the input shows the model, context use, tokens sent and generated, the cache hit
 rate and the cost. For an engine on this machine or the local network it also shows the engine's own
-speed, refreshed every 5 s (Strata's `/metrics`; `🍄` is now, `~` is its last request). Cloud endpoints
+speed, refreshed every second (Strata's `/metrics`; `🍄` is now, `~` is its last request). Cloud endpoints
 are never asked.
 
 Queued messages are never lost: abort a run and they come back in the editor with an
@@ -205,8 +205,8 @@ Anthropic: `"provider": "anthropic"` with a Console API key (`apiKey`, or `$ANTH
 | `search` | one tool for grep + glob + find: smart-case, .gitignore aware, token budgeted |
 | `todo` | the model's plan: the whole list each call (pending, in progress, done), shown in the side panel |
 
-`search` has two backends and no index: `rg` from `PATH` (install ripgrep for speed), or a pure-Bun
-scan. kinoko never downloads anything on its own. `bun run scripts/probe-engine.ts` tells you what your local
+`search` has two backends and no index: `rg` from `PATH` (install ripgrep for speed), or a pure-Kino
+scan. kinoko never downloads anything on its own. `kino run scripts/probe-engine.ts` tells you what your local
 engine can do.
 
 ## Sessions, context and compaction
@@ -231,7 +231,7 @@ one summary written by the same model.
 
 ## Extensions
 
-A `.ts` file, or a folder with an `index.ts` (and its own dependencies), in `~/.kinoko/ext/` or
+A `.ts` file, or a folder with an `index.ts` and its own dependencies, in `~/.kinoko/ext/` or
 `./.kinoko/ext/`:
 
 ```ts
@@ -277,7 +277,7 @@ The extensions live in their own repository,
 [kinoko-extensions](https://github.com/LaraGuardiola/kinoko-extensions): check-early, cliamp,
 delegate, github, herdr, latex, mermaid, notify, permission-gate, plan-mode, telegram, vision, voice, web. `/` then **extensions** lists them (the repository is fetched with
 git into `~/.kinoko/registry/extensions/`); Enter installs one into `~/.kinoko/ext/<name>/`, running
-`bun install` there when it has dependencies; Del twice removes it. Both take effect at once: the
+`kino install` there when it has dependencies; Del twice removes it. Both take effect at once: the
 extension is loaded (or taken back) while kinoko runs. One that adds or removes tools changes every
 request's opening bytes, so a local engine reads the whole prompt again once; the note says so.
 `"extensionsRepo"` in the config points the page at another repository. `examples/ext/hello.ts` is
@@ -383,8 +383,8 @@ kinoko heard of the resize stay as the terminal left them.
 ## Development
 
 ```
-bun run check     # oxlint --deny-warnings && tsc --noEmit && bun test
-bun run src/tui/demo.ts   # watch the region repaint while the editor stays live
+kino run check    # oxlint --deny-warnings && tsc checks && kino test src/testing
+kino run src/tui/demo.ts   # watch the region repaint while the editor stays live
 ```
 
 `docs/PROGRESS.md` is the running log of what is done, what is deliberately not done, and why;

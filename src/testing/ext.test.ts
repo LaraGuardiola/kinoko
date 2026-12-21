@@ -1,4 +1,4 @@
-import { expect, test, describe, afterAll } from "bun:test";
+import { expect, test, describe, afterAll } from "kino:test";
 import { copyFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { Extensions } from "../ext.ts";
@@ -56,7 +56,7 @@ describe("extension loader", () => {
       "z-second.ts",
       "m-project.ts",
     ]);
-    const log = (await Bun.file(join(home, ".kinoko/ext/order.log")).text()).trim().split("\n");
+    const log = (await Kino.file(join(home, ".kinoko/ext/order.log")).text()).trim().split("\n");
     expect(log).toEqual(["user:a-first.ts", "user:z-second.ts"]);
   });
 
@@ -259,7 +259,7 @@ describe("extension events", () => {
     expect(ext.pressKey("ctrl-g")).toBe(false);
     expect(ext.keyList()).toEqual([{ key: "ctrl-space", description: "an extension's key" }]); // the last to register has it
     expect(ext.pressKey("ctrl-space")).toBe(true);
-    await Bun.sleep(1);
+    await Kino.sleep(1);
     expect(log).toEqual(["key ctrl-space handler failed: no mic"]);
     ext.unload("broken");
     expect(ext.pressKey("ctrl-space")).toBe(false);

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { parseArgs } from "../args.ts";
 
 describe("command line", () => {

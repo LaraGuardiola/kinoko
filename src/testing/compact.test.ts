@@ -1,4 +1,4 @@
-import { expect, test, describe } from "bun:test";
+import { expect, test, describe } from "kino:test";
 import {
   RESERVE,
   SUMMARY_HEADING,

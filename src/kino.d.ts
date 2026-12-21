@@ -1,5 +1,20 @@
 /// <reference lib="esnext" />
 
+interface ImportMeta {
+  /** This module's absolute directory path (Kino runtime). */
+  readonly dir: string;
+}
+
+interface RequestInit {
+  /** Kino fetch TLS options. */
+  tls?: { rejectUnauthorized?: boolean };
+}
+
+declare module "*.html" {
+  const html: string;
+  export default html;
+}
+
 interface KinoFileSink {
     write(data: string | Uint8Array | ArrayBuffer): number;
     flush(): number | Promise<number>;
@@ -335,4 +350,66 @@ interface KinoFileSink {
     export function patch(filePath: string, symbolName: string, newCode: string): { ok: boolean; file: string; symbol: string; oldBytes: number; newBytes: number };
     const codeDefault: { grep: typeof grep; symbols: typeof symbols; patch: typeof patch };
     export default codeDefault;
+  }
+
+  declare module "kino:test" {
+    export type TestFn = () => void | Promise<void>;
+    export interface Matchers<T = unknown> {
+      not: Matchers<T>;
+      resolves: Matchers<Awaited<T>>;
+      rejects: Matchers<unknown>;
+      toBe(expected: unknown): void;
+      toEqual(expected: unknown): void;
+      toMatchObject(expected: unknown): void;
+      toContain(expected: unknown): void;
+      toHaveLength(expected: number): void;
+      toHaveProperty(key: string | number | readonly (string | number)[], value?: unknown): void;
+      toMatch(expected: string | RegExp): void;
+      toStartWith(expected: string): void;
+      toEndWith(expected: string): void;
+      toBeUndefined(): void;
+      toBeDefined(): void;
+      toBeNull(): void;
+      toBeTruthy(): void;
+      toBeFalsy(): void;
+      toBeGreaterThan(expected: number): void;
+      toBeGreaterThanOrEqual(expected: number): void;
+      toBeLessThan(expected: number): void;
+      toBeLessThanOrEqual(expected: number): void;
+      toBeCloseTo(expected: number, digits?: number): void;
+      toBeInstanceOf(expected: unknown): void;
+      toThrow(expected?: string | RegExp): void;
+    }
+    export interface Expect {
+      <T = unknown>(value: T): Matchers<T>;
+      objectContaining(value: Record<string, unknown>): unknown;
+      stringMatching(pattern: string | RegExp): unknown;
+      arrayContaining(values: readonly unknown[]): unknown;
+      any(constructor: unknown): unknown;
+    }
+    export const expect: Expect;
+    export interface DescribeFunction {
+      (name: string, fn: () => void): void;
+      skip(name: string, fn: () => void): void;
+      only(name: string, fn: () => void): void;
+      skipIf(condition: boolean): DescribeFunction;
+      if(condition: boolean): DescribeFunction;
+      each(cases: readonly unknown[]): (name: string, fn: (...args: never[]) => void) => void;
+    }
+    export interface TestFunction {
+      (name: string, fn: TestFn, timeoutOrOpts?: number | { timeout?: number }): void;
+      skip(name: string, fn?: TestFn, timeoutOrOpts?: number | { timeout?: number }): void;
+      only(name: string, fn: TestFn, timeoutOrOpts?: number | { timeout?: number }): void;
+      todo(name: string): void;
+      skipIf(condition: boolean): TestFunction;
+      if(condition: boolean): TestFunction;
+      each(cases: readonly unknown[]): (name: string, fn: (...args: never[]) => void | Promise<void>, timeoutOrOpts?: number | { timeout?: number }) => void;
+    }
+    export const describe: DescribeFunction;
+    export const test: TestFunction;
+    export const it: TestFunction;
+    export function beforeAll(fn: TestFn): void;
+    export function afterAll(fn: TestFn): void;
+    export function beforeEach(fn: TestFn): void;
+    export function afterEach(fn: TestFn): void;
   }

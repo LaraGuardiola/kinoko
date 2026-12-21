@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { renderMarkdown, setFenceRenderers } from "../../tui/markdown.ts";
 import { highlightLine, SYNTAX } from "../../tui/highlight.ts";
 import { copyFor, languageName } from "../../tui/code.ts";

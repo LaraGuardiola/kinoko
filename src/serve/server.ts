@@ -37,7 +37,7 @@ export interface ServeOptions {
   /** The profile in use (~/.kinoko/profile.json): the phone draws its mushroom. */
   profile?: () => string | undefined;
   devices: Devices;
-  /** How to run kinoko (the binary, or bun and main.ts). */
+  /** How to run kinoko (the binary, or kino and main.ts). */
   command: string[];
   sessionsDir: string;
   /** Where files sent from the phone are saved (default: beside the sessions, ~/.kinoko/uploads). */
@@ -188,7 +188,7 @@ export function serve(opts: ServeOptions): { server: KinoServer<Socket>; lan?: K
     Kino.serve<Socket>({
       ...where,
       // Kinoko Lab: a page anyone may load (it holds nothing); it pairs like any device to see agents.
-      // Bun bundles it (TypeScript and CSS) once, and into the binary on `bun build --compile`.
+      // Kino embeds it in the binary on `kino build --compile`.
       development: false,
       routes: { "/lab": lab },
       async fetch(req, srv) {

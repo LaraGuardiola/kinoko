@@ -1,4 +1,4 @@
-import { expect, test, describe } from "bun:test";
+import { expect, test, describe } from "kino:test";
 import { Agent } from "../loop";
 import type { AgentEvent } from "../agent-events.ts";
 import type { Message, StreamEvent, Tool, Provider as RealProvider } from "../types";
@@ -570,14 +570,14 @@ describe("steers", () => {
     agent.on((e) => e.type === "delivered" && delivered.push(e.text));
     const run = agent.prompt("start");
     await new Promise((r) => setTimeout(r, 10));
-    agent.steer("use bun, not npm");
+    agent.steer("use kino, not npm");
     agent.steer("and keep it short", [{ mime: "image/png", data: "AAAA" }]);
     release?.();
     await run;
     expect(seen.length).toBe(2); // one more request, not one per steer
     const last = seen[1]!.at(-1)!;
-    expect(last).toMatchObject({ role: "user", content: "use bun, not npm\n\nand keep it short", images: [{ mime: "image/png", data: "AAAA" }] });
-    expect(delivered).toEqual(["use bun, not npm\n\nand keep it short"]);
+    expect(last).toMatchObject({ role: "user", content: "use kino, not npm\n\nand keep it short", images: [{ mime: "image/png", data: "AAAA" }] });
+    expect(delivered).toEqual(["use kino, not npm\n\nand keep it short"]);
     expect(agent.messages.at(-1)?.content).toBe("got both");
   });
 });

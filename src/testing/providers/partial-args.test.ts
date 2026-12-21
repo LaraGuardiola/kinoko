@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { ArgsWatcher } from "../../providers/partial-args.ts";
 
 describe("watching tool args stream in", () => {

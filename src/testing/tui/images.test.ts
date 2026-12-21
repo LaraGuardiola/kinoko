@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "kino:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { ImageRegistry, MAX_IMAGE_BYTES, clipboardImage, imageFromFile, imagePathOf, sniffMime, toImage } from "../../tui/images.ts";

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test } from "kino:test";
 import { loadSavedThinking, resumeModel, saveThinking, thinkingLabel } from "../config.ts";
 
 test("the thinking label: level, budget when one is set, OFF without one", () => {
@@ -23,21 +23,21 @@ test("a resume starts with the session's last model, with the key of a known ent
 test("label names the configured provider; a non-string is dropped; retries is read", async () => {
   const { loadConfig } = await import("../config.ts");
   const dir = `${process.cwd()}/.tmp-config-label-${process.pid}`;
-  await Bun.write(`${dir}/.kinoko/config.json`, JSON.stringify({ label: "strata" }));
+  await Kino.write(`${dir}/.kinoko/config.json`, JSON.stringify({ label: "strata" }));
   const cwd = process.cwd();
   const home = process.env.HOME;
   process.env.HOME = dir; // the real ~/.kinoko/config.json must not leak in
   process.chdir(dir);
   try {
     expect((await loadConfig()).label).toBe("strata");
-    await Bun.write(`${dir}/.kinoko/config.json`, JSON.stringify({ label: 7, retries: 5 }));
+    await Kino.write(`${dir}/.kinoko/config.json`, JSON.stringify({ label: 7, retries: 5 }));
     expect((await loadConfig()).label).toBeUndefined();
     expect((await loadConfig()).retries).toBe(5); // retries: a number, like the other limits
     // Project extensions are trusted only when the config (or a flag) says so.
     expect((await loadConfig()).projectExtensions).toBe(false);
-    await Bun.write(`${dir}/.kinoko/config.json`, JSON.stringify({ projectExtensions: true }));
+    await Kino.write(`${dir}/.kinoko/config.json`, JSON.stringify({ projectExtensions: true }));
     expect((await loadConfig()).projectExtensions).toBe(true);
-    await Bun.write(`${dir}/.kinoko/config.json`, JSON.stringify({ projectExtensions: "yes" }));
+    await Kino.write(`${dir}/.kinoko/config.json`, JSON.stringify({ projectExtensions: "yes" }));
     expect((await loadConfig()).projectExtensions).toBe(false); // wrong type: dropped
     expect((await loadConfig({ projectExtensions: "1" })).projectExtensions).toBe(true);
     expect((await loadConfig({ projectExtensions: "false" })).projectExtensions).toBe(false);
@@ -59,9 +59,9 @@ test("saved thinking preference: absent until written, persists and overwrites, 
     expect(await loadSavedThinking(dir)).toBe("low");
     await saveThinking("off", dir);
     expect(await loadSavedThinking(dir)).toBe("off");
-    await Bun.write(join(dir, ".kinoko", "thinking.json"), "{broken");
+    await Kino.write(join(dir, ".kinoko", "thinking.json"), "{broken");
     expect(await loadSavedThinking(dir)).toBeUndefined();
-    await Bun.write(join(dir, ".kinoko", "thinking.json"), JSON.stringify({ name: "" }));
+    await Kino.write(join(dir, ".kinoko", "thinking.json"), JSON.stringify({ name: "" }));
     expect(await loadSavedThinking(dir)).toBeUndefined();
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "kino:test";
 import { Telegram, TelegramError, capMessage, escapeHtml, pairingCodeIn, waitForPairing } from "../../serve/telegram.ts";
 import { GOOD_TOKEN, fakeTelegram, said } from "./fake-telegram.ts";
 

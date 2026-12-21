@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { gitBash, shellFor, stopHint, userShellArgv } from "../shell.ts";
 
 const which = (paths: Record<string, string>) => (program: string): string | null => paths[program] ?? null;

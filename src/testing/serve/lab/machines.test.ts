@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { FLOOR, MACHINE_IDS, PHONE_FLOOR, beltPoints, routePoints } from "../../../serve/lab/machines.ts";
 import type { Blueprint } from "../../../serve/lab/machines.ts";
 import { MACHINE_WORDS } from "../../../serve/lab/words.ts";

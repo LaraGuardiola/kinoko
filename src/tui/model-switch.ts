@@ -45,6 +45,8 @@ export interface ModelSwitchOptions {
   /** The session in use, which remembers a switch so a resume starts with it. */
   session: () => Session | undefined;
   closeMenu: () => void;
+  /** A different endpoint is now in use: what the old one reported no longer applies. */
+  endpointChanged?: () => void;
   render: () => void;
 }
 
@@ -159,6 +161,7 @@ export class ModelSwitch {
     if (entry.baseUrl !== this.#endpoint && host) {
       this.#agent.setProvider(host.connect(entry));
       this.#endpoint = entry.baseUrl;
+      this.#opts.endpointChanged?.();
     }
     this.#agent.setModel(entry.model);
     this.#model = entry.model;

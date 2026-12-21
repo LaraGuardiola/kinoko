@@ -1,6 +1,6 @@
 // The smallest useful extension: a tool the agent can call, and a slash command for you.
 // Copy to ~/.kinoko/ext/hello.ts, then ask the agent "say hello with the hello tool"
-// or run: bun run src/main.ts -p "/hello world"
+// or run: kino run src/main.ts -p "/hello world"
 
 import type { Kinoko } from "../../src/ext.ts";
 

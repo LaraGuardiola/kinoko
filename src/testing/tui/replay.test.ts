@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import type { Message } from "../../types.ts";
 import { replayBlocks } from "../../tui/replay.ts";
 

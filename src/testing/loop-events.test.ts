@@ -1,6 +1,6 @@
 // The events Kinoko Lab draws from: what the loop does between the lines a chat shows.
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import type { AgentEvent } from "../agent-events.ts";
 import { Extensions } from "../ext.ts";
 import { NUDGE_EMPTY, WARN_CALLS } from "../guard.ts";

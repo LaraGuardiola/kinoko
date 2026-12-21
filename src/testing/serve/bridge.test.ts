@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "kino:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -206,7 +206,7 @@ describe("serve: the Telegram bridge", () => {
     expect(prompt.text).toStartWith("summarize this\n\n[sent from Telegram: ");
     expect(path).toStartWith(join(home, ".kinoko", "telegram"));
     expect(path).toEndWith("-notes.txt"); // its own name, no way out of the folder
-    expect(await Bun.file(path).text()).toBe("hello file");
+    expect(await Kino.file(path).text()).toBe("hello file");
     expect(prompt.images).toBeUndefined();
 
     tg.file("ph1", new Uint8Array([0xff, 0xd8, 0xff]));

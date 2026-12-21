@@ -1,11 +1,11 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "kino:test";
 import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { discoverSkills } from "../context.ts";
 import { EXTENSIONS, SKILLS, catalog, spawnRun } from "../catalog.ts";
 import type { Run } from "../catalog.ts";
 
-// A real git repository on disk stands in for kinoko-extensions; `bun install` is recorded instead
+// A real git repository on disk stands in for kinoko-extensions; `kino install` is recorded instead
 // of run, so no network is needed.
 const ROOT = `${process.cwd()}/.tmp-extstore-test-${process.pid}`;
 const REPO = join(ROOT, "repo");
@@ -26,7 +26,7 @@ async function commit(message: string): Promise<void> {
 let installs: string[] = [];
 let bunFails = false;
 const run: Run = async (cmd, cwd, sig) => {
-  if (cmd[0] !== "bun") return spawnRun(cmd, cwd, sig);
+  if (cmd[0] !== "kino") return spawnRun(cmd, cwd, sig);
   installs.push(cwd);
   return bunFails ? { code: 1, out: "resolving\nerror: puppeteer not found" } : { code: 0, out: "" };
 };
@@ -66,7 +66,7 @@ describe("the extensions catalog", () => {
     expect(existsSync(join(ext, "alpha", "index.ts"))).toBe(true);
     expect(existsSync(join(ext, "alpha", "index.test.ts"))).toBe(false);
     expect(existsSync(join(ext, "alpha.ts"))).toBe(false);
-    expect(installs).toEqual([]); // no dependencies, no bun install
+    expect(installs).toEqual([]); // no dependencies, no kino install
     expect((await store.list(signal)).find((e) => e.name === "alpha")?.installed).toBe(true);
   });
 

@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "kino:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -38,7 +38,7 @@ describe("session stats", () => {
     await older.append(msg({ role: "user", content: "[kinoko] Background job #1 finished" }));
     await older.append(msg({ role: "assistant", content: "hecho", usage: { input: 1200, output: 10, cacheRead: 1000 } }));
     await Session.create({ cwd, model: "m", home }); // nothing said: not listed
-    await Bun.sleep(15);
+    await Kino.sleep(15);
     const newer = await Session.create({ cwd, model: "m", home });
     await newer.append(msg({ role: "user", content: "hola" }));
     await newer.append(msg({ role: "assistant", content: "buenas", usage: { input: 10, output: 2 } }));

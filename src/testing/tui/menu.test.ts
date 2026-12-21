@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { MENU_ROWS, Menu, ORANGE, filterRoot, listRows, pageRows } from "../../tui/menu.ts";
 import type { ListPage } from "../../tui/menu.ts";
 import { ROOT, THINKING, profileLabel, sessionLines, thinkingPage } from "../../tui/menu-pages.ts";

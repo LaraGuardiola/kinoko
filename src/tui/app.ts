@@ -178,6 +178,7 @@ export class App {
       marker: this.#marker,
       session: () => this.#sessions.session,
       closeMenu: () => this.#slash.close(),
+      endpointChanged: () => this.setBackendStats(undefined),
       render,
     });
     this.#sessions = new SessionActions({

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { Extensions } from "../ext.ts";
 import { Agent } from "../loop.ts";
 import type { AgentEvent } from "../agent-events.ts";

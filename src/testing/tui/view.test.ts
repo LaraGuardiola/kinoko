@@ -1,4 +1,4 @@
-import { expect, test, describe } from "bun:test";
+import { expect, test, describe } from "kino:test";
 import { formatBlock, liveRegion, splitStable, STREAM_ROWS, wrapAnsi } from "../../tui/view.ts";
 import { pulseDot, pulseLevel, toolBlock, toolFailed, toolSummary } from "../../tui/tools.ts";
 import { codeBlock, resetCodeFolds, toggleCodeFold } from "../../tui/code.ts";

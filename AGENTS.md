@@ -19,8 +19,8 @@ Pi-style: small core, six tools (read, write, edit, bash, search, todo), everyth
 - Pick sensible defaults and state assumptions in one line instead of stopping to ask.
 
 ## Hard rules
-- Kino + strict TypeScript (`src/kino.d.ts`). ZERO runtime dependencies.
-  devDependencies allowed ONLY: typescript, @types/bun (for `bun test` runner), oxlint.
+- Kino + strict TypeScript (`.ts`, `src/kino.d.ts` ambient declarations for Kino APIs). ZERO runtime dependencies.
+  devDependencies allowed ONLY: typescript, @types/node (Node compatibility types), oxlint.
 - No agent frameworks, no AI SDKs, no TUI libraries.
 - No RAG/embeddings, no MCP, no multi-agent, no sandbox in the core.
 - Small: each file under ~300 lines, one responsibility per file, core ~2000 lines total.
@@ -31,17 +31,17 @@ Pi-style: small core, six tools (read, write, edit, bash, search, todo), everyth
   so the user can always cut the model.
 
 ## Checks (all must pass with zero warnings before you report)
-- `bun run lint`      (oxlint, with --deny-warnings)
-- `bunx tsc --noEmit` (and `bunx tsc --noEmit -p src/serve/lab`: Kinoko Lab's page, with DOM types)
-- `bun test`
-`bun run check` runs all three. oxlint is the only linter: add no other linter or formatter.
+- `kino run lint`      (oxlint, with --deny-warnings)
+- `kino run typecheck` (tsc --noEmit, and tsc --noEmit -p src/serve/lab: Kinoko Lab's page, with DOM types)
+- `kino test src/testing`
+`kino run check` runs all three. oxlint is the only linter: add no other linter or formatter.
 Never disable a rule just to make code pass; fix the code. A disable comment needs a one-line reason.
 
 ## Conventions
 - Tests live in `src/testing/`, mirroring `src/` (`src/tui/app.ts` → `src/testing/tui/app.test.ts`),
-  as `*.test.ts` using `bun:test`. The one exception is `examples/ext/hello.ts`, tested by `src/testing/ext.test.ts`. Extensions
+  as `*.test.ts` using `kino:test`. The one exception is `examples/ext/hello.ts`, tested by `src/testing/ext.test.ts`. Extensions
   themselves live in the kinoko-extensions repo (`~/Projects/kinoko-extensions`, its own AGENTS.md).
-  Use a fake Provider and fake tools for loop tests, and a fake SSE server (`Bun.serve`) for providers.
+  Use a fake Provider and fake tools for loop tests, and a fake SSE server (`Kino.serve`) for providers.
 - A tool error becomes a tool message "ERROR: ...". It never crashes the loop.
 - User-level files live in `~/.kinoko/` (config, sessions, ext, bin). Project-level in `./.kinoko/`.
 

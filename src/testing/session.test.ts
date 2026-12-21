@@ -1,4 +1,4 @@
-import { expect, test, describe, afterAll } from "bun:test";
+import { expect, test, describe, afterAll } from "kino:test";
 import { mkdirSync, rmSync, readFileSync, statSync } from "node:fs";
 import { Session, findSession, latestSession, sessionDir } from "../session.ts";
 import { openaiCompat } from "../providers/openai-compat.ts";
@@ -144,7 +144,7 @@ describe("session log", () => {
   test("4. replaying the same history twice produces byte-identical request bodies", async () => {
     rmSync(HOME, { recursive: true, force: true });
     const bodies: string[] = [];
-    const server = Bun.serve({
+    const server = Kino.serve({
       port: 0,
       async fetch(request) {
         bodies.push(await request.text());

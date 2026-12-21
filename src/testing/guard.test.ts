@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { CallGuard, REPEAT_LINES, REPEAT_RUN, RepeatGuard } from "../guard.ts";
 
 describe("RepeatGuard", () => {
@@ -32,17 +32,17 @@ describe("CallGuard", () => {
   test("the same error from calls with different arguments is counted; a success resets it", () => {
     const guard = new CallGuard();
     const err = 'error: Could not resolve: "../config/test.ts"';
-    expect(guard.failures({ id: "1", name: "bash", args: { command: "bun build a" } }, err)).toBe(1);
-    expect(guard.failures({ id: "2", name: "bash", args: { command: "bun build a --root src" } }, err)).toBe(2);
+    expect(guard.failures({ id: "1", name: "bash", args: { command: "kino build a" } }, err)).toBe(1);
+    expect(guard.failures({ id: "2", name: "bash", args: { command: "kino build a --root src" } }, err)).toBe(2);
     expect(guard.failures({ id: "3", name: "bash", args: { command: "ls" } }, "src")).toBe(0);
-    expect(guard.failures({ id: "4", name: "bash", args: { command: "bun build b" } }, err)).toBe(1);
+    expect(guard.failures({ id: "4", name: "bash", args: { command: "kino build b" } }, err)).toBe(1);
     // Repeated empty or successful outputs are never a failure streak.
     expect(guard.failures({ id: "5", name: "bash", args: { command: "mkdir x" } }, "")).toBe(0);
   });
 
   test("counts the same call with the same result; a new result resets the count", () => {
     const guard = new CallGuard();
-    const call = { id: "1", name: "bash", args: { cmd: "bun test" } };
+    const call = { id: "1", name: "bash", args: { cmd: "kino test" } };
     expect(guard.record(call, "fail")).toBe(1);
     expect(guard.record({ ...call, id: "2" }, "fail")).toBe(2);
     expect(guard.record(call, "pass")).toBe(1);

@@ -97,7 +97,8 @@ if (process.argv[2] === "--install-omarchy-icon") {
 if (process.argv[2] === "serve") {
   const { runServe } = await import("./serve/main.ts");
   // Children run this same kinoko: the compiled binary itself, or kino with this file.
-  const command = Kino.main.endsWith(".ts") ? [process.execPath, "run", Kino.main] : [process.execPath];
+  const sourceRun = Kino.argv[0] === "kino" && Kino.main.endsWith(".ts");
+  const command = sourceRun ? [process.execPath, "run", Kino.main] : [process.execPath];
   await runServe(process.argv.slice(3), { command, version: VERSION });
   process.exit(process.exitCode ?? 0);
 }

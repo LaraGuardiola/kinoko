@@ -62,7 +62,7 @@ The core grows four hooks, each small and useful to other extensions:
 4. **`k.send(text, { as: "prompt" | "steer_now" })`**: the extension speaking for the user, exactly
    as if typed and sent (section 4b).
 
-Zero runtime dependencies: `fetch`, `Bun.spawn`, PipeWire's `pw-record` and `pw-play`.
+Zero runtime dependencies: `fetch`, `Kino.spawn`, PipeWire's `pw-record` and `pw-play`.
 
 ## 3. The key: Ctrl+Space
 

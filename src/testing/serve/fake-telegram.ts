@@ -21,7 +21,7 @@ export function fakeTelegram(): FakeTelegram {
   let wake: (() => void) | undefined;
   const calls: FakeTelegram["calls"] = [];
   const files = new Map<string, Uint8Array>();
-  const server = Bun.serve({
+  const server = Kino.serve({
     port: 0,
     async fetch(req) {
       const parts = new URL(req.url).pathname.split("/");

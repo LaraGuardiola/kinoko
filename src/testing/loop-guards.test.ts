@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { MAX_NUDGES, NUDGE_EMPTY, NUDGE_LENGTH, NUDGE_REPEAT, REPEAT_LINES, STOP_CALLS, WARN_CALLS } from "../guard.ts";
 import type { AgentEvent } from "../agent-events.ts";
 import { Agent } from "../loop.ts";

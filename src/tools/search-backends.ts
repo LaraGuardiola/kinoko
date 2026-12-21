@@ -38,7 +38,7 @@ export interface ScanNote {
 }
 
 export interface Backend {
-  kind: "rg" | "bun";
+  kind: "rg" | "kino";
   content: (query: SearchQuery, note: ScanNote) => AsyncGenerator<Hit, void>;
   files: (query: SearchQuery, note: ScanNote) => AsyncGenerator<FileRow, void>;
 }
@@ -143,7 +143,7 @@ function eventHit(line: string): null | Hit {
   return { path: normPath(path), line: lineNo, text: trimLine(text), kind: kind };
 }
 
-// ripgrep from PATH, else the pure-Bun scan: nothing is ever downloaded behind the user's back.
+// ripgrep from PATH, else the pure-Kino scan: nothing is ever downloaded behind the user's back.
 let rgCache: undefined | null | string;
 
 function rgExe(): null | string {
@@ -379,7 +379,7 @@ function ruleMatches(rule: IgnoreRule, rel: string): boolean {
   return false;
 }
 
-/** rg prints `./foo`; the Bun glob does not; on Windows both use backslashes. Normalized to `a/b` so
+/** rg prints `./foo`; the Kino glob does not; on Windows both use backslashes. Normalized to `a/b` so
  *  both backends emit the same paths and .gitignore rules (always `/`) match them. */
 function normPath(raw: string): string {
   const posix = raw.replaceAll("\\", "/");
@@ -395,7 +395,7 @@ function hiddenPath(rel: string): boolean {
   return false;
 }
 
-/** Streaming line reader for the Bun fallback: chunked reads, never the whole file at once. */
+/** Streaming line reader for the Kino fallback: chunked reads, never the whole file at once. */
 async function* lineScan(
   path: string,
   cursor: number,
@@ -433,7 +433,7 @@ async function* linesOf(path: string): AsyncGenerator<LineItem, void> {
 /** Kino.Glob yields "./x" while rg yields "x": normalize so both backends agree. */
 const norm = normPath;
 
-async function* bunContent(query: SearchQuery, note: ScanNote): AsyncGenerator<Hit, void> {
+async function* kinoContent(query: SearchQuery, note: ScanNote): AsyncGenerator<Hit, void> {
   const regex = smartRegex(query.pattern);
   if (regex === null) {
     note.error = `invalid regex pattern: ${query.pattern}`;
@@ -484,7 +484,7 @@ async function* bunContent(query: SearchQuery, note: ScanNote): AsyncGenerator<H
   }
 }
 
-async function* bunFiles(query: SearchQuery, note: ScanNote): AsyncGenerator<FileRow, void> {
+async function* kinoFiles(query: SearchQuery, note: ScanNote): AsyncGenerator<FileRow, void> {
   const rels: string[] = [];
   const rules = query.noIgnore ? [] : await readIgnores(query.path); // no_ignore: every file
   const globber = new Kino.Glob(query.glob === "" ? "**/*" : query.glob);
@@ -509,54 +509,14 @@ async function* bunFiles(query: SearchQuery, note: ScanNote): AsyncGenerator<Fil
   }
 }
 
-async function* kinoCodeContent(query: SearchQuery, note: ScanNote): AsyncGenerator<Hit, void> {
-  if (smartRegex(query.pattern) === null) {
-    note.error = `invalid regex pattern: ${query.pattern}`;
-    return;
-  }
-  const kinoCode = await import("kino:code");
-  const rules = query.noIgnore ? [] : await readIgnores(query.path);
-  const res = kinoCode.grep(query.pattern, query.path, {
-    ignoreCase: !hasUpper(query.pattern),
-    maxResults: 2000,
-  });
-  const prefix = query.path.endsWith("/") ? query.path : `${query.path}/`;
-  for (const m of res.matches) {
-    if (query.signal.aborted) return;
-    const rel = norm(m.file.startsWith(prefix) ? m.file.slice(prefix.length) : m.file);
-    if (ignored(rel, rules) || (!query.hidden && hiddenPath(rel))) continue;
-    yield { path: rel, line: m.line, text: m.text, kind: "match" };
-  }
-}
-
-function hasKinoCode(): boolean {
-  const internal = Reflect.get(globalThis, "__kino") as Record<string, unknown> | undefined;
-  return typeof internal?.codeGrep === "function";
-}
-
 export async function makeBackend(): Promise<Backend> {
-  if (process.env.KINOKO_RG_BACKEND === "bun") {
-    return { kind: "bun", content: bunContent, files: bunFiles };
+  if (process.env.KINOKO_RG_BACKEND === "kino") {
+    return { kind: "kino", content: kinoContent, files: kinoFiles };
   }
   const exe = rgExe();
-  const baseContent = exe === null ? bunContent : (query: SearchQuery, note: ScanNote) => rgContent(query, note, exe);
-  const baseFiles = exe === null ? bunFiles : (query: SearchQuery, note: ScanNote) => rgFiles(query, note, exe);
-
-  // Under Kino runtime, use native Rust/Rayon `kino:code` grep (zero subprocess spawn, <1ms)
-  // for standard content searches without context lines, custom globs, hidden or noIgnore flags.
-  if (hasKinoCode()) {
-    return {
-      kind: exe === null ? "bun" : "rg",
-      content: (query: SearchQuery, note: ScanNote) =>
-        query.context === 0 && !query.hidden && !query.noIgnore && query.glob === ""
-          ? kinoCodeContent(query, note)
-          : baseContent(query, note),
-      files: baseFiles,
-    };
-  }
   return {
-    kind: exe === null ? "bun" : "rg",
-    content: baseContent,
-    files: baseFiles,
+    kind: exe === null ? "kino" : "rg",
+    content: exe === null ? kinoContent : (query: SearchQuery, note: ScanNote) => rgContent(query, note, exe),
+    files: exe === null ? kinoFiles : (query: SearchQuery, note: ScanNote) => rgFiles(query, note, exe),
   };
 }

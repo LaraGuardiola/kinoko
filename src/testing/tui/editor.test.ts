@@ -1,4 +1,4 @@
-import { expect, test, describe } from "bun:test";
+import { expect, test, describe } from "kino:test";
 import { Editor } from "../../tui/editor.ts";
 import type { Key } from "../../tui/term.ts";
 

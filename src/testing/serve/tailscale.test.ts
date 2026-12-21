@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { expose, tailnet, unexpose } from "../../serve/tailscale.ts";
 import type { Run } from "../../serve/tailscale.ts";
 

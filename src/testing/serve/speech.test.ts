@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "kino:test";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +13,7 @@ function fakeTts(): { url: string; asked: unknown[]; taught: Record<string, unkn
   const asked: unknown[] = [];
   const taught: Record<string, unknown>[] = [];
   const known = new Set<string>();
-  const server = Bun.serve({
+  const server = Kino.serve({
     port: 0,
     async fetch(req) {
       const url = new URL(req.url);
@@ -30,7 +30,7 @@ function fakeTts(): { url: string; asked: unknown[]; taught: Record<string, unkn
       const stream = new ReadableStream<Uint8Array>({
         async start(c) {
           c.enqueue(Uint8Array.of(1, 2, 3, 4));
-          await Bun.sleep(20);
+          await Kino.sleep(20);
           c.enqueue(Uint8Array.of(5, 6));
           c.close();
         },

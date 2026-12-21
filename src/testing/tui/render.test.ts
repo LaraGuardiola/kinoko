@@ -1,4 +1,4 @@
-import { expect, test, describe } from "bun:test";
+import { expect, test, describe } from "kino:test";
 import { Renderer, reflowedUp } from "../../tui/render.ts";
 
 /** Collects every write, with a clock the test drives. */

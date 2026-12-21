@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { compactingNote, sprouts } from "../../tui/sprout.ts";
 import { visibleLength } from "../../tui/style.ts";
 

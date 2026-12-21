@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "kino:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { gitChanges, parseNumstat } from "../../tui/changes.ts";
 import type { Git } from "../../tui/changes.ts";

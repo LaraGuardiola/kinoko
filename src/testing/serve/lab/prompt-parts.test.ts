@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { buildSystemPrompt } from "../../../prompt.ts";
 import { promptParts } from "../../../serve/lab/prompt-parts.ts";
 

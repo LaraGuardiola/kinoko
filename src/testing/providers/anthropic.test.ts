@@ -1,8 +1,8 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "kino:test";
 import { anthropic, wire } from "../../providers/anthropic.ts";
 import type { Message, ProviderRequest, StreamEvent } from "../../types.ts";
 
-let server: ReturnType<typeof Bun.serve>;
+let server: ReturnType<typeof Kino.serve>;
 let script: string[] = [];
 let hang = false;
 let lastBody: Record<string, unknown> = {};
@@ -10,7 +10,7 @@ let lastHeaders: Headers = new Headers();
 let baseUrl: string;
 
 beforeAll(() => {
-  server = Bun.serve({
+  server = Kino.serve({
     port: 0,
     async fetch(request) {
       lastBody = (await request.json()) as Record<string, unknown>;
@@ -18,7 +18,7 @@ beforeAll(() => {
       const stream = new ReadableStream<Uint8Array>({
         async start(ctl) {
           for (const frame of script) ctl.enqueue(new TextEncoder().encode(frame));
-          if (hang) await Bun.sleep(30_000);
+          if (hang) await Kino.sleep(30_000);
           ctl.close();
         },
       });

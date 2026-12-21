@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { PANEL_BG, maxScroll, panelRows, panelWidth, shortPath, splitRoom, wideEnough } from "../../tui/panel.ts";
 import { visibleLength } from "../../tui/style.ts";
 import type { Todo } from "../../tui/todos.ts";

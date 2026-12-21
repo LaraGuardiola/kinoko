@@ -1,4 +1,4 @@
-import { expect, test, describe, afterAll } from "bun:test";
+import { expect, test, describe, afterAll } from "kino:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { App } from "../../tui/app.ts";
 import { ANSI as STYLE, visibleLength } from "../../tui/style.ts";
@@ -938,7 +938,7 @@ describe("slash menu", () => {
     const past = await Session.create({ cwd: ROOT, model: "test-model", home: ROOT });
     await past.append({ id: "p1", role: "user", content: "una sesión antigua sobre setas" });
     await past.append({ id: "p2", role: "assistant", content: "las amanitas son rojas" });
-    await Bun.sleep(15); // the latest, so the first after the totals
+    await Kino.sleep(15); // the latest, so the first after the totals
     const h = await harness([], { resume: true });
     h.press("/sessions\r");
     await until(h, () => frame(h).join("\n").includes("una sesión antigua sobre setas"));
@@ -1019,6 +1019,8 @@ describe("adding a provider", () => {
   test("name, endpoint, key, then a model it serves: switched to, saved under its name, used next", async () => {
     const remote = host([{ id: "remote-coder", contextWindow: 64_000 }]);
     const h = await harness([], { models: [], modelsHost: remote.models });
+    h.app.setBackendStats({ tokS: 42.2, live: true });
+    expect(h.app.statusLine).toContain("🍄 42.2 tok/s");
     await toAdd(h);
     expect(h.app.menuPage).toBe("Add provider · 1/4");
     h.press("\r"); // a provider needs a name: nothing typed stays here
@@ -1037,6 +1039,7 @@ describe("adding a provider", () => {
     expect(remote.saved).toEqual([entry]);
     expect(h.app.statusLine).toContain("remote-coder");
     expect(h.app.statusLine).toContain("/64,000 tok"); // its own context window
+    expect(h.app.statusLine).not.toContain("tok/s"); // the old endpoint's speed is gone
     h.press("go\r");
     await settle(h.agent);
     expect(remote.remote.calls()[0]?.model).toBe("remote-coder");
@@ -2173,7 +2176,7 @@ describe("/profile", () => {
     await until(h, () => h.app.marker.startsWith("Mycena:"));
     expect(fake.toggled).toEqual(["web off"]);
     expect(h.app.marker).toContain("1 off; thinking low");
-    expect(await Bun.file(`${home}/.kinoko/profile.json`).json()).toEqual({ name: "mycena" });
+    expect(await Kino.file(`${home}/.kinoko/profile.json`).json()).toEqual({ name: "mycena" });
   });
 });
 

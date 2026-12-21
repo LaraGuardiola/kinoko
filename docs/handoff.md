@@ -5,7 +5,7 @@ AGENTS.md (the rules), then the last entries of docs/PROGRESS.md (what each bran
 
 ## The project in one paragraph
 
-kinoko is a small coding-agent harness (TUI, print and rpc modes) on Bun and strict TypeScript,
+kinoko is a small coding-agent harness (TUI, print and rpc modes) on Kino and strict TypeScript,
 zero runtime dependencies. Six core tools; everything else is an extension. `kinoko serve` is a hub
 that runs agents for the Android app (kinoko-android) over a WebSocket, through Tailscale away
 from home or the LAN at home. The owner uses it daily with local models (llama.cpp on this
@@ -35,9 +35,9 @@ Each repo has its own AGENTS.md. kinoko-android: `./gradlew testDebugUnitTest as
   kinoko (the model runs whatever is in it); instructions go in `how`. Pin writes with
   `if_version`; they often mark rows done themselves, so read before writing.
 - **Talk to them in Spanish**, short and concrete; code, commits and docs in English.
-- After every runtime change: `bun run check` (must exit 0; do not pipe it through `tail`, that
+- After every runtime change: `kino run check` (must exit 0; do not pipe it through `tail`, that
   hides failures), an entry in docs/PROGRESS.md, and
-  `bun run build && install -m 755 kinoko-out/kinoko ~/.local/bin/kinoko` (the `kinoko` on this
+  `kino run build && install -m 755 kinoko-out/kinoko ~/.local/bin/kinoko` (the `kinoko` on this
   machine is that binary). A running `kinoko serve` keeps the old binary until restarted: say so.
 - Releases are cut when they ask ("crea la 0.x.y"): bump package.json, a CHANGELOG section,
   branch `release/vX.Y.Z`, merge, tag, push the tag, watch the workflow with `gh run watch`.

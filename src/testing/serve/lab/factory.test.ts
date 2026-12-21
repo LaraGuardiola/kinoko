@@ -1,7 +1,7 @@
 // Kinoko Lab's factory fed by a real Agent's events (a scripted model, fake tools): what the floor
 // shows must follow what the loop really says, in the order it says it.
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import type { AgentEvent } from "../../../agent-events.ts";
 import { Extensions } from "../../../ext.ts";
 import { Agent } from "../../../loop.ts";
@@ -87,7 +87,7 @@ describe("Kinoko Lab: the factory", () => {
     const { agent, factory, moves, events } = watch([call("echo", { text: "x" }), say("ok")], ext);
     const run = agent.prompt("go");
     // oxlint-disable-next-line no-await-in-loop -- waiting for the call to reach the desk is the point
-    for (let i = 0; i < 100 && factory.approval === undefined; i++) await Bun.sleep(1);
+    for (let i = 0; i < 100 && factory.approval === undefined; i++) await Kino.sleep(1);
     expect(tileOf(factory, "approval")).toEqual({ tone: "waiting", now: "waiting for you" });
     expect(factory.caption).toContain("careful asks you before echo runs");
     const ask = events.find((e) => e.type === "approval_request");

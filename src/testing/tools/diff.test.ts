@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { diffStat, lineDiff, unifiedDiff } from "../../tools/diff.ts";
 
 describe("the edit diff", () => {

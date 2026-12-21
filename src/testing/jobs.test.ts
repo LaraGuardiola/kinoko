@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "kino:test";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,8 +28,8 @@ describe("background jobs", () => {
     expect(ended[0]).toMatchObject({ id: 1, state: "done", code: 0 });
     expect(j.running).toBe(0);
     expect(j.tail(1, 5)).toEqual(["one", "two"]);
-    await Bun.sleep(20); // the log's stream flushes
-    expect(await Bun.file(job.log).text()).toBe("one\ntwo\n");
+    await Kino.sleep(20); // the log's stream flushes
+    expect(await Kino.file(job.log).text()).toBe("one\ntwo\n");
     if (process.platform !== "win32") expect(statSync(job.log).mode & 0o777).toBe(0o600); // no Unix modes on Windows
   });
 
@@ -61,7 +61,7 @@ describe("background jobs", () => {
     expect(ended[0]).toMatchObject({ state: "done", leftover: true });
     expect(endNote(ended[0]!, ["started"])).toContain(`they end when kinoko quits. To stop them: kill -- -${job.pid}`);
     j.killAll();
-    await Bun.sleep(50);
+    await Kino.sleep(50);
     expect(() => process.kill(-job.pid, 0)).toThrow();
     // A job that leaves nothing is not marked.
     const clean = j.start("echo x", dir);
@@ -118,7 +118,7 @@ describe("background jobs", () => {
     await j.ended(1);
     for (let i = 0; i < 100 && (prompts.length < 2 || agent.state !== "idle"); i++) {
       // oxlint-disable-next-line no-await-in-loop -- polling for the woken run to end
-      await Bun.sleep(10);
+      await Kino.sleep(10);
     }
     expect(prompts[1]).toStartWith("[kinoko] Background job #1 finished (exit 0)");
     expect(prompts[1]).toContain("fetched");

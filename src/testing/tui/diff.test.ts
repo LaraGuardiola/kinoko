@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { ADDED_BG, REMOVED_BG, diffLines, isDiff } from "../../tui/diff.ts";
 import { SYNTAX } from "../../tui/highlight.ts";
 import { renderMarkdown } from "../../tui/markdown.ts";

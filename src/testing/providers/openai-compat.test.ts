@@ -1,14 +1,14 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "kino:test";
 import { isLocal, listModels, openaiCompat, transient } from "../../providers/openai-compat.ts";
 import type { Message, ProviderRequest, StreamEvent } from "../../types.ts";
 
-let server: ReturnType<typeof Bun.serve>;
+let server: ReturnType<typeof Kino.serve>;
 let mode: "text" | "split-tool" | "length-tool" | "hang" | "progress" = "text";
 let lastBody: Record<string, unknown> = {};
 let baseUrl: string;
 
 beforeAll(() => {
-  server = Bun.serve({
+  server = Kino.serve({
     port: 0,
     async fetch(request) {
       lastBody = JSON.parse(await request.text()) as Record<string, unknown>;
@@ -45,7 +45,7 @@ beforeAll(() => {
           } else {
             enc(chunk({ tool_calls: [{ index: 0, id: "call_9", function: { name: "bash", arguments: '{"cmd' } }] }));
             enc(chunk({ content: "thinking" }));
-            await Bun.sleep(30_000);
+            await Kino.sleep(30_000);
           }
         },
       });
@@ -283,7 +283,7 @@ describe("openai-compat: truncation, thinking and effort", () => {
   });
 
   test("transient statuses are marked for a retry; a bad request is not", async () => {
-    const statuses = Bun.serve({ port: 0, fetch: (req) => new Response("no", { status: Number(new URL(req.url).pathname.split("/")[1]) }) });
+    const statuses = Kino.serve({ port: 0, fetch: (req) => new Response("no", { status: Number(new URL(req.url).pathname.split("/")[1]) }) });
     const errorAt = async (status: number): Promise<StreamEvent | undefined> => {
       const provider = openaiCompat({ baseUrl: `http://localhost:${statuses.port}/${status}/v1`, apiKey: "k" });
       for await (const e of provider.stream(mkReq(new AbortController().signal))) if (e.type === "error") return e;
@@ -325,7 +325,7 @@ describe("listModels: each model's context window, wherever the server puts it",
     router: { data: [{ id: "small", status: { args: ["--port", "0", "--ctx-size", "65536"] } }, { id: "c", status: { args: ["-c", "4096"] } }] },
     single: { data: [{ id: "one", meta: { n_ctx_train: 262144 } }] }, // training size: never the window
   };
-  const windows = Bun.serve({
+  const windows = Kino.serve({
     port: 0,
     fetch(req) {
       const path = new URL(req.url).pathname;

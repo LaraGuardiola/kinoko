@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test } from "kino:test";
 import type { Renderer, RenderState } from "../../tui/render.ts";
 import { Scrollback } from "../../tui/scrollback.ts";
 import { stripAnsi } from "../../tui/style.ts";

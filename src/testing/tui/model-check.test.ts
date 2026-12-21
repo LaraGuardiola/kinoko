@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { mismatchNote } from "../../tui/model-check.ts";
 
 describe("model check", () => {

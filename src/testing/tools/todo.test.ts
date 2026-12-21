@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { defaultTools } from "../../tools/registry.ts";
 import { parseTodos, planText, todoTool } from "../../tools/todo.ts";
 import { latestTodos, todosOf } from "../../tui/todos.ts";

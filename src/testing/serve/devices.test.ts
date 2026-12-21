@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "kino:test";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +18,7 @@ describe("serve: devices", () => {
     expect((await devices.check(paired?.token ?? ""))?.id).toBe(paired?.device.id);
     expect(await devices.check("nope")).toBeUndefined();
     expect(await devices.check("")).toBeUndefined();
-    const text = await Bun.file(file).text();
+    const text = await Kino.file(file).text();
     expect(text).not.toContain(paired?.token ?? "?");
     expect(text).not.toContain(code);
     if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600); // no Unix modes on Windows

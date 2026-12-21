@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "kino:test";
 import { decodePng, halfBlocks, prepareImage, sixel } from "../../tui/image-display.ts";
 
 // 2x2 PNG: red, green / blue, yellow.
