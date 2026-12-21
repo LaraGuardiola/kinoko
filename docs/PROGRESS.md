@@ -1568,3 +1568,21 @@ Deferred, for whenever an Anthropic model is actually needed:
   separate kinoko-extensions repo (legacy `.ts` extension loading is kept).
 - Assumptions: keeping `.d.ts` ambient files and `tsconfig.json` is useful for optional editor/tsc checks even
   though kinoko itself now runs from `.king` sources on Kino; extension discovery supports both old and new files.
+
+## feat/backend-stats-refresh: live tokens/s refresh and idle/endpoint cleanup
+- `src/tui/backend-stats.king`: polls `/metrics` every 1 s (timeout 1.5 s), reads llama.cpp's
+  `predicted_tokens_total` counter to diff the real-time rate (falling back to
+  `predicted_tokens_seconds` as the last reported speed), marks the last rate as `~` when the
+  counter stops moving (idle/end of run), resets state and clears the status line immediately on
+  endpoint change or when the backend stops answering. `watchBackendStats` accepts an optional
+  interval for tests; it ignores in-flight answers after stop or an endpoint switch.
+- `src/tui/model-switch.king` + `src/tui/app.king`: switching to a different endpoint clears the
+  old endpoint's stats at once (`endpointChanged` -> `setBackendStats(undefined)`).
+- Tests: `src/testing/tui/backend-stats.test.king` (llama.cpp counter + speed read, watcher
+  live -> idle `~` -> endpoint switch clears -> new Strata live/idle -> failure clears, 1 s
+  interval) and `src/testing/tui/app.test.king` (endpoint switch drops old tok/s). `bun run check`
+  green (647 tests, 0 warnings).
+- NOT done: no config knob for the interval; speed-only Prometheus metrics without a counter
+  (unusual llama.cpp variants) keep the reported value as live until the endpoint changes.
+- Assumptions: branch based on `feat/jesuscript` (the `.king` migration is not in `main` yet);
+  polling every second is cheap for a local `/metrics` request and stays non-blocking/abortable.
