@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.3
+
+Kinoko runs on Kino with TypeScript only: JesuScript and Bun support removed, plus live backend speed refresh.
+
+### Runtime & Tooling
+- Migrated the entire source tree, tests, examples and scripts back to strict TypeScript (`.ts`) on
+  the Kino runtime; dropped JesuScript (`.king`), Bun APIs, `bunfig.toml`, the test preload,
+  `bun.lock` and `@types/bun`.
+- Tests run on `kino:test` with `Kino.*` APIs; package scripts use `kino run`, `kino build` and
+  `kino test`; extensions install dependencies with `kino install`; the search fallback is
+  Kino-native.
+
+### TUI
+- The status-line engine speed refreshes every second, marks the last rate as idle (`~`) when the
+  counter stops moving, and clears immediately on endpoint change or backend failure.
+
 ## 0.5.2
 
 Persistent thinking preferences across restarts, live context-window discovery for local engines, and the bundled Omarchy Agents mushroom icon.

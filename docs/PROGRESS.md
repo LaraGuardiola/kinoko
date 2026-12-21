@@ -1614,3 +1614,12 @@ Deferred, for whenever an Anthropic model is actually needed:
 - Assumptions: JesuScript and Bun support are intentionally dropped entirely in this repo (no
   `.king` or Bun extension, catalog, test, runtime or source-run branches remain). CI assumes the
   Kino runtime source is reachable at the `LaraGuardiola/kino-runtime` URL documented in README.
+
+## Release 0.5.3
+- Bumped `package.json` to `0.5.3` and added the `CHANGELOG.md` section for the Kino-only
+  TypeScript migration, removal of Bun/JesuScript support, and the live backend speed refresh.
+- Stabilized the Telegram bridge approval test to read the `sendMessage` call instead of
+  racing the next `getUpdates` poll.
+- `kino run check` green (645 tests, 0 warnings); rebuilt and reinstalled
+  `kinoko-out/kinoko` -> `~/.local/bin/kinoko` (`kinoko 0.5.3`).
+- NOT done: no protocol version change needed; release not merged or tagged yet.

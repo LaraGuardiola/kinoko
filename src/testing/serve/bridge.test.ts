@@ -173,7 +173,7 @@ describe("serve: the Telegram bridge", () => {
     bridge.event("a1", { type: "approval_request", id: "q1", call, reason: "sudo needs confirmation" });
     await until(() => texts().length === 1);
     expect(texts()[0]).toBe("🔐 <b>kinoko</b> wants to run:\n<pre>sudo ls</pre>\nsudo needs confirmation");
-    expect(JSON.stringify(tg.calls[tg.calls.length - 1]?.body.reply_markup)).toContain("ap:s:a1:q1");
+    expect(JSON.stringify(tg.calls.findLast((c) => c.method === "sendMessage")?.body.reply_markup)).toContain("ap:s:a1:q1");
     tg.push(button("ap:y:a1:q1"));
     await until(() => agents.sent.some((s) => s.command.type === "approve"));
     expect(agents.sent[0]?.command).toEqual({ type: "approve", request: "q1", allow: true, remember: false, by: "telegram" });
