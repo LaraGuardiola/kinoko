@@ -1,6 +1,6 @@
 # Kinoko
 
-A small, fast, hackable coding-agent harness. Bun + TypeScript, **zero runtime dependencies**.
+A small, fast, hackable coding-agent harness. Kino + TypeScript, **zero runtime dependencies**.
 
 **Contents:** [Quick start](#quick-start) · [Modes](#modes) · [Keys](#interruption-is-the-feature) ·
 [Config](#config) · [Tools](#the-six-tools) · [Sessions](#sessions-context-and-compaction) ·
@@ -21,7 +21,7 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/LaraGuardiola/kinoko/main/install.ps1 | iex
 ```
 
-One binary, nothing else to install (no Bun, no Node), checked against the release's checksums and
+One binary, nothing else to install, checked against the release's checksums and
 put on your PATH (`~/.local/bin`, or `%LOCALAPPDATA%\kinoko\bin` on Windows). `git` is needed for
 `/extensions` and `/skills`. On Windows, kinoko's shell is Git Bash when Git for Windows is installed,
 PowerShell otherwise. Run the installer again to update; `kinoko --version` says what you have.
@@ -41,16 +41,16 @@ kinoko -p "fix the flaky test" # one shot: the answer on stdout
 kinoko --mode rpc              # JSONL over stdio, for editors and scripts
 ```
 
-From source (needs [Kino](https://github.com/LaraGuardiola/kino-runtime)): `git clone https://github.com/LaraGuardiola/kinoko && cd kinoko && kino run src/main.king`,
-or `kino build --compile --outfile kinoko-out/kinoko src/main.king` for the binary.
+From source (needs [Kino](https://github.com/LaraGuardiola/kino-runtime)): `git clone https://github.com/LaraGuardiola/kinoko && cd kinoko && kino run src/main.ts`,
+or `kino build --compile --outfile kinoko-out/kinoko src/main.ts` for the binary.
 
 ## What it is
 
 A thin loop around a model plus six tools. That is the whole product:
 
-- **`src/loop.king`** is the agent: a linear loop with `abort`, `steer` and `followUp`.
+- **`src/loop.ts`** is the agent: a linear loop with `abort`, `steer` and `followUp`.
 - **`src/tools/`** are the six tools. Nothing else gets to touch the disk or a subprocess.
-- **Everything else is an extension** (`src/ext.king`): policy, extra tools, slash commands.
+- **Everything else is an extension** (`src/ext.ts`): policy, extra tools, slash commands.
 
 Small core, so you can read it in an afternoon. Roughly 2000 lines of core code, no framework, no
 TUI library, no agent SDK, no index, no embeddings, no MCP.
@@ -206,7 +206,7 @@ Anthropic: `"provider": "anthropic"` with a Console API key (`apiKey`, or `$ANTH
 | `todo` | the model's plan: the whole list each call (pending, in progress, done), shown in the side panel |
 
 `search` has two backends and no index: `rg` from `PATH` (install ripgrep for speed), or a pure-Kino
-scan. kinoko never downloads anything on its own. `kino run scripts/probe-engine.king` tells you what your local
+scan. kinoko never downloads anything on its own. `kino run scripts/probe-engine.ts` tells you what your local
 engine can do.
 
 ## Sessions, context and compaction
@@ -231,11 +231,11 @@ one summary written by the same model.
 
 ## Extensions
 
-A `.king` file (legacy `.ts` still loads), or a folder with an `index.king` (or legacy `index.ts`) and its own dependencies, in `~/.kinoko/ext/` or
+A `.ts` file, or a folder with an `index.ts` and its own dependencies, in `~/.kinoko/ext/` or
 `./.kinoko/ext/`:
 
 ```ts
-import type { Kinoko } from "../../src/ext.king";
+import type { Kinoko } from "../../src/ext.ts";
 
 export default function (k: Kinoko): void {
   k.on("tool_call", (call) => {
@@ -277,10 +277,10 @@ The extensions live in their own repository,
 [kinoko-extensions](https://github.com/LaraGuardiola/kinoko-extensions): check-early, cliamp,
 delegate, github, herdr, latex, mermaid, notify, permission-gate, plan-mode, telegram, vision, voice, web. `/` then **extensions** lists them (the repository is fetched with
 git into `~/.kinoko/registry/extensions/`); Enter installs one into `~/.kinoko/ext/<name>/`, running
-`bun install` there when it has dependencies; Del twice removes it. Both take effect at once: the
+`kino install` there when it has dependencies; Del twice removes it. Both take effect at once: the
 extension is loaded (or taken back) while kinoko runs. One that adds or removes tools changes every
 request's opening bytes, so a local engine reads the whole prompt again once; the note says so.
-`"extensionsRepo"` in the config points the page at another repository. `examples/ext/hello.king` is
+`"extensionsRepo"` in the config points the page at another repository. `examples/ext/hello.ts` is
 the smallest example. Offline, the page lists the last fetched copy and what is installed.
 
 ## Skills
@@ -383,8 +383,8 @@ kinoko heard of the resize stay as the terminal left them.
 ## Development
 
 ```
-bun run check     # oxlint --deny-warnings && tsc --noEmit && kino test src/testing
-kino run src/tui/demo.king   # watch the region repaint while the editor stays live
+kino run check    # oxlint --deny-warnings && tsc checks && kino test src/testing
+kino run src/tui/demo.ts   # watch the region repaint while the editor stays live
 ```
 
 `docs/PROGRESS.md` is the running log of what is done, what is deliberately not done, and why;

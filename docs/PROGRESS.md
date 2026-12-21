@@ -1586,3 +1586,31 @@ Deferred, for whenever an Anthropic model is actually needed:
   (unusual llama.cpp variants) keep the reported value as live until the endpoint changes.
 - Assumptions: branch based on `feat/jesuscript` (the `.king` migration is not in `main` yet);
   polling every second is cheap for a local `/metrics` request and stays non-blocking/abortable.
+
+## feat/typescript: migrate Kinoko back from JesuScript (.king) to TypeScript (.ts)
+- Migrated all 210 `.king` files (source, tests, examples, scripts) back to `.ts`, rewrote
+  relative imports and active doc references to `.ts`, restored the Lab-only
+  `src/serve/lab/tsconfig.json`, and switched the test suite to `Kino.*` APIs.
+- Removed every Bun runtime/test reference: tests import `kino:test` with `Kino.serve`,
+  `Kino.sleep`, `Kino.file`, `Kino.write` and `Kino.spawnSync`; the search backend's fallback is
+  `"kino"` (`KINOKO_RG_BACKEND=kino`); extension dependency installs run `kino install`; deleted
+  `bunfig.toml`, `src/testing/kino-preload.ts`, `bun.lock` and `@types/bun` (replaced by
+  `@types/node` + Kino ambient declarations including `kino:test`); `package.json` scripts use
+  `kino run` / `kino test` with no `--compat-bun`.
+- Removed the JesuScript-specific dual-extension support from `src/catalog.ts`, `src/ext-load.ts`,
+  `src/ext.ts`, `src/main.ts`, and the related dual-format tests; extension loading is `.ts` /
+  `index.ts` only again. Preserved current improvements: backend stats poll every second with idle
+  rate marking and endpoint-change cleanup, search without the blocking synchronous `kino:code`
+  content backend, and the expanded test-suffix install filter in catalog.
+- Active docs, README, AGENTS and the check/release workflows now use Kino only: workflows install
+  Kino from `LaraGuardiola/kino-runtime`, run `kino install` / `kino run check`, and build each
+  release target natively with `kino build --compile` (the release matrix now runs per OS/arch).
+  Historical records (`docs/PROGRESS.md` earlier entries, `docs/phases/`, `strata-probe.txt` and the
+  unrelated harness benchmark note) keep their original Bun mentions as history.
+- Checks: `kino run check` green (645 tests, 0 failures, 0 warnings). Rebuilt and reinstalled
+  `kinoko-out/kinoko` -> `~/.local/bin/kinoko` (`kinoko 0.5.2`).
+- NOT done: external `kinoko-extensions` repo untouched; legacy external `.king` extensions are no
+  longer loaded.
+- Assumptions: JesuScript and Bun support are intentionally dropped entirely in this repo (no
+  `.king` or Bun extension, catalog, test, runtime or source-run branches remain). CI assumes the
+  Kino runtime source is reachable at the `LaraGuardiola/kino-runtime` URL documented in README.

@@ -5,14 +5,15 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "kino run src/main.king",
-    "build": "kino build --compile --outfile kinoko-out/kinoko src/main.king",
+    "start": "kino run src/main.ts",
+    "build": "kino build --compile --outfile kinoko-out/kinoko src/main.ts",
     "lint": "oxlint --deny-warnings",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p src/serve/lab",
     "test": "kino test src/testing",
-    "check": "oxlint --deny-warnings && tsc --noEmit && kino test src/testing"
+    "check": "oxlint --deny-warnings && tsc --noEmit && tsc --noEmit -p src/serve/lab && kino test src/testing"
   },
   "devDependencies": {
-    "@types/bun": "^1.2.0",
+    "@types/node": "^26.6.4",
     "oxlint": "^1.0.0",
     "typescript": "^5.6.0"
   }

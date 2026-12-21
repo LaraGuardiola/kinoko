@@ -33,7 +33,7 @@ Strata exposes the same kind of API as llama.cpp, so Kinoko needs NO new provide
   The first token can take many seconds on a long prompt: NEVER use short request timeouts.
 
 ## Probe results (full report: `strata-probe.txt`)
-`bun run scripts/probe-engine.ts http://127.0.0.1:8081/v1 <model>` answers the five unknowns. On this
+`kino run scripts/probe-engine.ts http://127.0.0.1:8081/v1 <model>` answers the five unknowns. On this
 machine all five are OK:
 1. Thinking arrives in `delta.reasoning_content` and is never inside `content`; no `<think>` tags.
 2. Tool calls stream in fragments and the arguments concatenate into valid JSON.

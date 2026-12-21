@@ -1,6 +1,6 @@
 # Kinoko: agent rules
 
-Kinoko ("mushroom") is a tiny, fast, hackable coding-agent harness (CLI/TUI) in JesuScript (`.king`) on Kino.
+Kinoko ("mushroom") is a tiny, fast, hackable coding-agent harness (CLI/TUI) in TypeScript on Kino.
 Pi-style: small core, six tools (read, write, edit, bash, search, todo), everything else is an extension.
 
 ## How we work
@@ -14,13 +14,13 @@ Pi-style: small core, six tools (read, write, edit, bash, search, todo), everyth
   push main (`git push origin main`).
 - After finishing: run the checks below and append a short entry to `docs/PROGRESS.md`
   (what changed, what is NOT done, assumptions). If the change touches runtime behavior, rebuild and
-  reinstall the binary (`kino build --compile --outfile kinoko-out/kinoko src/main.king && install -m 755 kinoko-out/kinoko ~/.local/bin/kinoko`):
+  reinstall the binary (`kino build --compile --outfile kinoko-out/kinoko src/main.ts && install -m 755 kinoko-out/kinoko ~/.local/bin/kinoko`):
   the `kinoko` command on this machine is that binary, not the source.
 - Pick sensible defaults and state assumptions in one line instead of stopping to ask.
 
 ## Hard rules
-- Kino + JesuScript (`.king`, `src/kino.d.ts` ambient declarations for optional type checks). ZERO runtime dependencies.
-  devDependencies allowed ONLY: typescript, @types/bun (ambient type declarations), oxlint.
+- Kino + strict TypeScript (`.ts`, `src/kino.d.ts` ambient declarations for Kino APIs). ZERO runtime dependencies.
+  devDependencies allowed ONLY: typescript, @types/node (Node compatibility types), oxlint.
 - No agent frameworks, no AI SDKs, no TUI libraries.
 - No RAG/embeddings, no MCP, no multi-agent, no sandbox in the core.
 - Small: each file under ~300 lines, one responsibility per file, core ~2000 lines total.
@@ -31,35 +31,35 @@ Pi-style: small core, six tools (read, write, edit, bash, search, todo), everyth
   so the user can always cut the model.
 
 ## Checks (all must pass with zero warnings before you report)
-- `bun run lint`      (oxlint, with --deny-warnings)
-- `bunx tsc --noEmit` (declarations only; JesuScript has no separate type checker)
+- `kino run lint`      (oxlint, with --deny-warnings)
+- `kino run typecheck` (tsc --noEmit, and tsc --noEmit -p src/serve/lab: Kinoko Lab's page, with DOM types)
 - `kino test src/testing`
-`bun run check` runs all three. oxlint is the only linter: add no other linter or formatter.
+`kino run check` runs all three. oxlint is the only linter: add no other linter or formatter.
 Never disable a rule just to make code pass; fix the code. A disable comment needs a one-line reason.
 
 ## Conventions
-- Tests live in `src/testing/`, mirroring `src/` (`src/tui/app.king` → `src/testing/tui/app.test.king`),
-  as `*.test.king` using `kino:test`. The one exception is `examples/ext/hello.king`, tested by `src/testing/ext.test.king`. Extensions
-  themselves live in the kinoko-extensions repo (`~/Projects/kinoko-extensions`, its own AGENTS.md); legacy `.ts` extensions still load.
+- Tests live in `src/testing/`, mirroring `src/` (`src/tui/app.ts` → `src/testing/tui/app.test.ts`),
+  as `*.test.ts` using `kino:test`. The one exception is `examples/ext/hello.ts`, tested by `src/testing/ext.test.ts`. Extensions
+  themselves live in the kinoko-extensions repo (`~/Projects/kinoko-extensions`, its own AGENTS.md).
   Use a fake Provider and fake tools for loop tests, and a fake SSE server (`Kino.serve`) for providers.
 - A tool error becomes a tool message "ERROR: ...". It never crashes the loop.
 - User-level files live in `~/.kinoko/` (config, sessions, ext, bin). Project-level in `./.kinoko/`.
 
 ## Architecture map
-src/main.king        CLI entry, modes (tui | print | rpc)     src/args.king  command-line parsing
-src/types.king       shared contracts (Message, Provider, Tool, StreamEvent...)
-src/loop.king        Agent class: linear loop + abort/steer/followUp   src/approvals.king  calls waiting for the user
-src/agent-events.king  what an Agent tells its listeners (the TUI, rpc, the hub, Kinoko Lab)
-src/jobs.king        background jobs (bash background: true)          src/integrations.king  integrations.json
+src/main.ts        CLI entry, modes (tui | print | rpc)     src/args.ts  command-line parsing
+src/types.ts       shared contracts (Message, Provider, Tool, StreamEvent...)
+src/loop.ts        Agent class: linear loop + abort/steer/followUp   src/approvals.ts  calls waiting for the user
+src/agent-events.ts  what an Agent tells its listeners (the TUI, rpc, the hub, Kinoko Lab)
+src/jobs.ts        background jobs (bash background: true)          src/integrations.ts  integrations.json
 src/providers/     one file per wire protocol + models.json (data, not code)
 src/tools/         read, write, edit, bash, search, todo, budget, tracker, registry
-src/context.king     AGENTS.md / skills discovery      src/prompt.king  system prompt builder
-src/session.king     append-only JSONL (id + parentId)  src/compact.king threshold compaction
-src/ext.king         extensions' API + event bus         src/ext-load.king  loading them (start, reload)
-src/config.king      layered config
+src/context.ts     AGENTS.md / skills discovery      src/prompt.ts  system prompt builder
+src/session.ts     append-only JSONL (id + parentId)  src/compact.ts threshold compaction
+src/ext.ts         extensions' API + event bus         src/ext-load.ts  loading them (start, reload)
+src/config.ts      layered config
 src/serve/         `kinoko serve`: hub for the phone app (agents as rpc children, devices, QR, Tailscale)
 src/serve/lab/     Kinoko Lab: the live harness view at /lab (pure floor logic here, the browser's in page/)
-src/commands.king    slash commands for the phone (rpc)   src/disabled.king extensions/skills switched off
+src/commands.ts    slash commands for the phone (rpc)   src/disabled.ts extensions/skills switched off
 src/tui/           raw-ANSI renderer, editor, markdown-lite, slash menu, side panel (plan + git changes);
-                   app.king wires the TUI's parts together (its header lists them: scrollback, run-view, ...)
-src/testing/       the tests, same layout as src/ (src/testing/tui/app.test.king tests src/tui/app.king)
+                   app.ts wires the TUI's parts together (its header lists them: scrollback, run-view, ...)
+src/testing/       the tests, same layout as src/ (src/testing/tui/app.test.ts tests src/tui/app.ts)
