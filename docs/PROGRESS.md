@@ -1631,3 +1631,12 @@ Deferred, for whenever a second wire format is actually needed:
   and `kino test src/testing` (633 pass, 0 fail across 76 files).
 - Next: wire `src/db/` (`KinokoDB` + `migrateJsonlSessions`) into live `src/session.ts` and
   implement Hub-First `kinoko serve` per `docs/ecosystem-db-serve-plan.md`.
+
+## feat/db-sessions-hub: db/memory CLI, memory tools, Hub-First readiness & flags
+- Added `src/db/cli.ts`: `runDbCommand` (`stats [--plain]`, `migrate [--wipe]`, `rekey`, `backup <dest>`, `studio [--port 4200]`) and `runMemoryCommand` (`list`, `search`, `save`, `delete`) with lazy `KinokoDB` loading and a clear message when run outside Mycelium AOT.
+- Added `src/tools/memory.ts`: `memoryTools()` exporting `memory_save` and `memory_search` following `Tool` in `src/types.ts`, with graceful V8 fallback when `Kino.Database` is absent.
+- Added `src/serve/auto.ts`: `hubSocketPath`, `hubPidPath`, and `isHubAlive` checking `$XDG_RUNTIME_DIR/kinoko/hub.sock` -> `~/.kinoko/serve.sock`, `serve.pid`, `process.kill(pid, 0)`, and optional `serve-info.json`.
+- Wired `--no-serve`, `--standalone`, `--ephemeral`, `--plain`, and `--db <path>` into `src/args.ts`, and `db` / `memory` subcommands + usage lines into `src/main.ts`.
+- Added `src/testing/db/ecosystem.test.ts`; verified `kino-lint`, `tsc`, `kino test src/testing`, and end-to-end `mycelium run src/main.ts db|memory` commands against a temporary `HOME`.
+- NOT done: full `Session` persistence migration (`src/session.ts` -> `KinokoDB`), automatic hub daemon spawn on TUI startup, and adding `memoryTools()` to `defaultTools()`.
+- Assumptions: `kino:db` requires Mycelium AOT (`mycelium run` / `mycelium build`), so V8 `kino test` imports `store.ts` lazily only when `Kino.Database` exists.

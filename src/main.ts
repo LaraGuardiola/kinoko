@@ -102,7 +102,19 @@ if (process.argv[2] === "serve") {
   process.exit(process.exitCode ?? 0);
 }
 
-const { prompt, flags, resume, session: sessionId, mode: askedMode, explicitMode } = parseArgs(process.argv.slice(2));
+// `kinoko db ...`: encrypted database stats, JSONL migration, PQ key rotation, backup, studio.
+if (process.argv[2] === "db") {
+  const { runDbCommand } = await import("./db/cli.ts");
+  process.exit(await runDbCommand(process.argv.slice(3)));
+}
+
+// `kinoko memory ...`: durable semantic memories in KinokoDB.
+if (process.argv[2] === "memory") {
+  const { runMemoryCommand } = await import("./db/cli.ts");
+  process.exit(await runMemoryCommand(process.argv.slice(3)));
+}
+
+const { prompt, flags, resume, session: sessionId, mode: askedMode, explicitMode, noServe, ephemeral } = parseArgs(process.argv.slice(2));
 // No prompt and no explicit mode: the interactive one, if there is a terminal to draw on.
 const mode = explicitMode || prompt !== undefined ? askedMode : process.stdin.isTTY ? "tui" : "print";
 const tui = mode === "tui";
@@ -114,6 +126,8 @@ if (!prompt && mode === "print") {
   process.stderr.write('       kinoko -p "prompt"      (print mode)\n');
   process.stderr.write('       kinoko --mode rpc       (JSONL on stdin)\n');
   process.stderr.write('       kinoko serve            (the hub for the phone app)\n');
+  process.stderr.write('       kinoko db <cmd>         (stats, migrate, rekey, backup, studio)\n');
+  process.stderr.write('       kinoko memory <cmd>     (list, search, save, delete)\n');
   process.exit(1);
 }
 
@@ -414,8 +428,8 @@ if (tui) {
   void app.checkModel();
   if (previous) app.replay(agent.messages, `resumed session ${session.meta.id}`);
   app.locate(); // where the region sits on the screen: the side column is drawn from its top row
-  // While `kinoko serve` runs, this terminal shows up in the phone app (KINOKO_LINK=0: it does not).
-  if (process.env.KINOKO_LINK !== "0") {
+  // While `kinoko serve` runs, this terminal shows up in the phone app (KINOKO_LINK=0 or --no-serve: it does not).
+  if (!noServe && !ephemeral && process.env.KINOKO_LINK !== "0") {
     const { hubSocket, linkToHub } = await import("./serve/link.ts");
     linkToHub({ agent, socket: hubSocket(userHome()), cwd, model: () => agent.model, session: () => session.meta.id, commands: app.commandHost() });
   }
