@@ -1651,3 +1651,9 @@ Deferred, for whenever a second wire format is actually needed:
 - Rebuilt and reinstalled via `mycelium build src/main.ts -o kinoko-out/kinoko` -> `~/.local/bin/kinoko` (`kinoko 0.7.0`).
 - NOT done: full Unicode normalization for `String.normalize` (returns input unchanged; smart quotes already mapped by the edit tool), Intl/locale nuances in Date formatting, V8 UTF-16 string indexing (Mycelium stays code-point indexed), and unrelated AOT gaps from the audit (`Function.call/apply/bind`, JSON replacer/indent, prototype methods).
 - Assumptions: 0.7.0's broken binary was the Mycelium AOT build; 0.6.0 shipped with V8 (`kino build --compile`). A running `kinoko serve` keeps the old binary until restarted.
+
+## Release 0.7.1
+- Bumped `package.json` to `0.7.1` and added the `## 0.7.1` `CHANGELOG.md` section covering the Mycelium AOT TUI fixes (regex split captures/limits, ANSI position args, `toLocaleString`, `lastIndexOf`, `slice`/`substring`, trim BOM, emoji code points, Date/URI/parse fixes).
+- Merged `fix/tui-rendering-0.7` and `fix/mycelium-tui-rendering` into their `main` branches; rebuilt the release workspace (`kino` V8 + `mycelium` + Kino tools) and Kino/Mycelium AOT Kinoko binary.
+- Verification: `kino run check` (651 pass, 0 warnings), `cargo test -p mycelium-runtime --release` (61 pass), `tests/mycelium/run.sh` green, TUI V8 vs AOT screen diffs identical; installed `kinoko 0.7.1` to `~/.local/bin/kinoko`.
+- NOT done: GitHub release workflow still installs `kino-runtime` from `LaraGuardiola/kino-runtime`, which does not exist publicly, so CI runs continue to fail at that step (same as 0.7.0).
