@@ -120,18 +120,18 @@ export async function applyProfile(host: CommandHost, home: string, profile: Pro
   for (const kind of ["extensions", "skills"] as const) {
     const store = host.catalogs?.[kind];
     if (store === undefined) continue;
-    // oxlint-disable-next-line no-await-in-loop -- one catalog after the other, changes in order
+    // one catalog after the other, changes in order
     const entries = await store.list(signal).catch(() => store.local());
     for (const entry of entries) {
       if (entry.here === false) continue; // another system's: passed by, as if the profile did not name it
       const want = wants(profile[kind], profile.except, entry.name);
       const on = entry.installed && entry.enabled !== false;
       if (want === on) continue;
-      // oxlint-disable-next-line no-await-in-loop -- installs and switches one at a time
+      // installs and switches one at a time
       const outcome = !entry.installed ? (entry.shared ? undefined : await store.install(entry.name, signal)) : await store.enable(entry.name, want);
       if (!outcome?.ok) continue;
       const change = !entry.installed ? "install" : want ? "enable" : "disable";
-      // oxlint-disable-next-line no-await-in-loop -- each takes effect before the next
+      // each takes effect before the next
       await host.apply?.(kind, entry.name, change);
       done[change === "install" ? "installed" : change === "enable" ? "on" : "off"]++;
     }

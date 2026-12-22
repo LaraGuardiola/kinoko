@@ -5,16 +5,13 @@ Read first: AGENTS.md, docs/PROGRESS.md.
 ## Create
 - `package.json` (type: module). Scripts:
   - "start": "bun run src/main.ts"
-  - "lint": "oxlint --deny-warnings"
+  - "lint": "kino-lint src"
   - "test": "bun test"
-  - "check": "oxlint --deny-warnings && tsc --noEmit && bun test"
-  devDependencies: typescript, @types/bun, oxlint.
+  - "check": "kino-lint src && tsc --noEmit && bun test"
+  devDependencies: typescript, @types/bun (linted with kino-lint / kino.json).
 - `tsconfig.json` (strict, Bun types).
-- `.oxlintrc.json`: category "correctness" = error, "suspicious" and "perf" = warn,
-  rule `typescript/no-explicit-any` = warn. Example starting point (adjust if oxlint rejects it):
-  { "categories": { "correctness": "error", "suspicious": "warn", "perf": "warn" },
-    "rules": { "typescript/no-explicit-any": "warn" } }
-  The `any` in Tool.run args is the only allowed exception (inline disable with a reason).
+- `kino.json`: `"lint"` rules configured for the codebase (e.g. `no-explicit-any`).
+  The `any` in Tool.run args is the only allowed exception (documented with a reason).
 
 - `src/types.ts`, with exactly these contracts (add fields only if strictly needed):
 

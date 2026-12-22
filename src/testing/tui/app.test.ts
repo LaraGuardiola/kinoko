@@ -39,7 +39,7 @@ function scripted(turns: StreamEvent[][], pace = 1): { provider: ProviderLike; c
         for (const ev of events) {
           if (req.signal.aborted) return;
           yield ev;
-          // oxlint-disable-next-line no-await-in-loop -- the fake engine streams on purpose
+          // the fake engine streams on purpose
           if (ev.type !== "done") await new Promise((r) => setTimeout(r, pace));
         }
       },
@@ -56,7 +56,7 @@ const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[A-Za-z]`, "g");
 
 /** Waits for the agent to go idle, up to ~200ms. */
 async function settle(agent: Agent): Promise<void> {
-  // oxlint-disable-next-line no-await-in-loop -- polling is the point
+  // polling is the point
   for (let i = 0; i < 40 && agent.state === "running"; i++) await new Promise((r) => setTimeout(r, 5));
 }
 
@@ -1228,7 +1228,7 @@ function tick(): Promise<void> {
 
 /** Waits for an asynchronous drawing (a picture preview) to appear, up to ~400ms. */
 async function waitFor(check: () => boolean): Promise<void> {
-  // oxlint-disable-next-line no-await-in-loop -- polling is the point
+  // polling is the point
   for (let i = 0; i < 40 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
 }
 
@@ -1791,7 +1791,7 @@ const asking = (): Extensions => {
 /** Waits for a request other than `last` (the one just answered) to show. */
 const waiting = async (h: Harness, last?: string): Promise<string> => {
   const shown = (): string | undefined => (h.app.approval?.id === last ? undefined : h.app.approval?.id);
-  // oxlint-disable-next-line no-await-in-loop -- polling is the point
+  // polling is the point
   for (let i = 0; i < 100 && shown() === undefined; i++) await new Promise((r) => setTimeout(r, 2));
   return shown() ?? "";
 };
@@ -1860,7 +1860,7 @@ describe("approvals", () => {
 /** Waits for `check`, repainting as the render timer would. */
 const until = async (h: Harness, check: () => boolean): Promise<void> => {
   for (let i = 0; i < 150 && !check(); i++) {
-    // oxlint-disable-next-line no-await-in-loop -- polling is the point
+    // polling is the point
     await new Promise((r) => setTimeout(r, 10));
     h.app.render();
   }

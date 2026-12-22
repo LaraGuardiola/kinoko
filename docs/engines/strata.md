@@ -19,7 +19,7 @@ Strata exposes the same kind of API as llama.cpp, so Kinoko needs NO new provide
   `examples/config.strata.json`).
 - `contextWindow` MUST match the context size chosen in Strata's setup (the installer asks for it).
   The engine reports it: `GET /v1/models` -> `data[0].meta.n_ctx` (122880 here).
-- Other endpoints exist if ever needed: `/v1/messages` (Anthropic format), `/v1/responses`.
+- Other endpoints exist if ever needed: `/v1/responses`.
 - Remote use: Strata must be started with `--host 0.0.0.0 --api-key <secret>`; always set a key.
 
 ## Behaviors that shape Kinoko's design (from the Strata README)

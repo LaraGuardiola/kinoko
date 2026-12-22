@@ -239,7 +239,7 @@ describe("compaction", () => {
         if (isSummary) {
           summaries++;
           yield { type: "text", delta: "Objective: keep going" };
-          // oxlint-disable-next-line no-await-in-loop -- the fake engine streams slowly on purpose
+          // the fake engine streams slowly on purpose
           await new Promise<void>((r) => setTimeout(r, pauseMs));
           if (req.signal.aborted) return;
           yield { type: "done", stop: "end" };

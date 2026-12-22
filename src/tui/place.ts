@@ -15,7 +15,7 @@ export async function placeLine(cwd: string, home = userHome()): Promise<string>
 /** The checked-out branch (or a short sha when detached), walking up from `cwd`. */
 export async function gitBranch(cwd: string): Promise<string | undefined> {
   for (let dir = resolve(cwd); ; dir = dirname(dir)) {
-    // oxlint-disable-next-line no-await-in-loop -- the walk stops at the first repository found
+    // the walk stops at the first repository found
     const head = await readHead(`${dir}/.git`);
     if (head !== undefined) return head;
     if (dirname(dir) === dir) return undefined;

@@ -28,7 +28,7 @@ export interface Message {
   role: Role;
   content: string;
   // Shown, logged, and sent back where the wire has a field for it (openai-compat `reasoning_content`:
-  // chat templates that preserve thinking render it into the prompt). Anthropic uses `replay` instead.
+  // chat templates that preserve thinking render it into the prompt).
   thinking?: string;
   toolCalls?: ToolCall[];
   toolCallId?: string; // toolCallId only on role "tool"
@@ -40,8 +40,8 @@ export interface Message {
   code?: string;
   stop?: StopReason;
   usage?: Usage;
-  // Provider-opaque content replayed unchanged to the provider that produced it (Anthropic's signed
-  // thinking blocks). Never shown, never edited; dropped when the history is rewritten.
+  // Provider-opaque content replayed unchanged to the provider that produced it.
+  // Never shown, never edited; dropped when the history is rewritten.
   replay?: unknown;
 }
 
@@ -101,6 +101,6 @@ export interface ToolResult {
 
 export interface Tool extends ToolSpec {
   readOnly?: boolean;
-  // oxlint-disable-next-line typescript/no-explicit-any -- Tool.run args are validated by schema, so the wire type stays open.
+  // Tool.run args are validated by schema, so the wire type stays open.
   run(args: any, ctx: ToolContext): Promise<string | ToolResult>;
 }

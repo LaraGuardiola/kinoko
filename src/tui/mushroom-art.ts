@@ -107,7 +107,7 @@ const FACES: Record<string, (grid: Grid) => void> = {
 };
 
 /** A row with only spaces left once its colours are out. */
-// oxlint-disable-next-line no-control-regex -- the colours are exactly what is cut
+// the colours are exactly what is cut
 const empty = (row: string): boolean => row.replace(/\x1b\[[0-9;]*m/g, "").trim() === "";
 
 const fg = (c: string): string => `\x1b[38;2;${MUSHROOM_RGB[c]}m`;

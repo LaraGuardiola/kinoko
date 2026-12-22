@@ -145,7 +145,7 @@ export function langOfPath(path: string): string {
 function printable(row: string): string {
   return (row.split("\r").findLast((part) => part !== "") ?? "")
     .replace(/\t/g, "  ")
-    // oxlint-disable-next-line no-control-regex -- control characters are exactly what is cut
+    // control characters are exactly what is cut
     .replace(/\x1b\[[0-9;?]*[@-ln-~]|\x1b(?!\[[0-9;]*m)|[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f]/g, "");
 }
 

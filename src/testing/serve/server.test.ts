@@ -23,7 +23,7 @@ function pipe(): { push: (line: string) => void; end: () => void; iter: AsyncIte
         for (;;) {
           while (queue.length > 0) yield queue.shift() ?? "";
           if (done) return;
-          // oxlint-disable-next-line no-await-in-loop -- a stream waits for its next line
+          // a stream waits for its next line
           await new Promise<void>((r) => (wake = r));
         }
       },
@@ -112,14 +112,14 @@ describe("serve: the hub", () => {
       const id = started.agent.id;
       expect(spawns.at(-1)).toEqual({ cmd: ["kinoko", "--mode", "rpc"], cwd: dir });
       let agents = (await c.next("agents")) as { agents: Array<{ state: string; model: string; session?: string }> };
-      // oxlint-disable-next-line no-await-in-loop -- the list is pushed again once the agent is up
+      // the list is pushed again once the agent is up
       while (agents.agents[0]?.state === "starting") agents = (await c.next("agents")) as typeof agents;
       expect(agents.agents[0]).toMatchObject({ state: "idle", model: "qwen", session: "s-1" });
 
       c.send({ id: "2", type: "prompt", agent: id, text: "di hola" });
       const deltas: string[] = [];
       for (;;) {
-        // oxlint-disable-next-line no-await-in-loop -- events arrive one after another
+        // events arrive one after another
         const e = (await c.next("event")).event as { type: string; delta?: string; message?: { content: string } };
         if (e.type === "message_delta") deltas.push(e.delta ?? "");
         if (e.type === "run_end") break;
@@ -127,7 +127,7 @@ describe("serve: the hub", () => {
       expect(deltas.join("")).toBe("hola");
       // The list says how the run ended and what it said: what the phone's notification shows.
       let after = (await c.next("agents")) as { agents: Array<{ state: string; ended?: string; last?: string }> };
-      // oxlint-disable-next-line no-await-in-loop -- the list is pushed again until the run is over
+      // the list is pushed again until the run is over
       while (after.agents[0]?.state !== "idle") after = (await c.next("agents")) as typeof after;
       expect(after.agents[0]).toMatchObject({ ended: "done", last: "hola" });
 
@@ -270,11 +270,11 @@ describe("serve: the hub", () => {
 
       type Listed = { agents: Array<{ approval?: { id: string; call: { id: string; name: string; args: object }; reason: string } }> };
       let listed = (await tablet.next("agents")) as Listed;
-      // oxlint-disable-next-line no-await-in-loop -- the list is pushed on each change
+      // the list is pushed on each change
       while (listed.agents[0]?.approval === undefined) listed = (await tablet.next("agents")) as Listed;
       expect(listed.agents[0]?.approval).toEqual({ id: "q1", call: { id: "c1", name: "bash", args: { command: "sudo ls" } }, reason: "sudo needs confirmation" });
       let e = (await phone.next("event")).event as { type: string };
-      // oxlint-disable-next-line no-await-in-loop -- events arrive one after another
+      // events arrive one after another
       while (e.type !== "approval_request") e = (await phone.next("event")).event as { type: string };
 
       phone.send({ id: "3", type: "approve", agent: id });
@@ -285,10 +285,10 @@ describe("serve: the hub", () => {
       expect(((await tablet.next("error")) as { detail: string }).detail).toBe("not waiting: already answered");
       expect(answers[0]).toMatchObject({ type: "approve", request: "q1", allow: true, remember: true, by: "app" });
 
-      // oxlint-disable-next-line no-await-in-loop -- the list is pushed on each change
+      // the list is pushed on each change
       while (listed.agents[0]?.approval !== undefined) listed = (await tablet.next("agents")) as Listed;
       e = (await phone.next("event")).event as { type: string };
-      // oxlint-disable-next-line no-await-in-loop -- events arrive one after another
+      // events arrive one after another
       while (e.type !== "approval_end") e = (await phone.next("event")).event as { type: string };
       expect(e).toMatchObject({ type: "approval_end", id: "q1", allow: true, by: "app" });
       phone.close();

@@ -3,7 +3,7 @@
 
 import type { Image } from "./types.ts";
 
-/** Over this the APIs refuse the image (Anthropic: 5 MB of base64, which is 3.75 MB of bytes). */
+/** Over this the APIs refuse the image (5 MB of base64, which is 3.75 MB of bytes). */
 export const MAX_IMAGE_BYTES = 3_750_000;
 
 /** The media type from the first bytes, so a mislabelled file or clipboard is still right. */

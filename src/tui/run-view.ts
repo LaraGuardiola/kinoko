@@ -338,7 +338,7 @@ export class RunView {
     scrollback.defer(async () => {
       for (const image of images) {
         try {
-          // oxlint-disable-next-line no-await-in-loop -- pictures must print in their order
+          // pictures must print in their order
           const prepared = await prepareImage(image, this.#opts.image());
           scrollback.printImageNow(prepared, scrollback.printedAny);
         } catch {

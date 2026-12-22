@@ -117,7 +117,7 @@ describe("background jobs", () => {
     expect(j.list()[0]).toMatchObject({ command: "sleep 0.2; echo fetched", cwd: process.cwd() });
     await j.ended(1);
     for (let i = 0; i < 100 && (prompts.length < 2 || agent.state !== "idle"); i++) {
-      // oxlint-disable-next-line no-await-in-loop -- polling for the woken run to end
+      // polling for the woken run to end
       await Kino.sleep(10);
     }
     expect(prompts[1]).toStartWith("[kinoko] Background job #1 finished (exit 0)");

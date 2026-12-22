@@ -15,7 +15,7 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const provider = {
   stream: async function* (req: { signal: AbortSignal }): AsyncIterable<StreamEvent> {
     for (const delta of ["ho", "la"]) {
-      // oxlint-disable-next-line no-await-in-loop -- a stream, one delta after another
+      // a stream, one delta after another
       await new Promise((r) => setTimeout(r, 30));
       if (req.signal.aborted) return;
       yield { type: "text", delta };
@@ -30,7 +30,7 @@ async function until<T>(get: () => T | undefined, ms = 4000): Promise<T> {
     const value = get();
     if (value !== undefined) return value;
     if (Date.now() > end) throw new Error("timed out");
-    // oxlint-disable-next-line no-await-in-loop -- polling is the point
+    // polling is the point
     await new Promise((r) => setTimeout(r, 20));
   }
 }

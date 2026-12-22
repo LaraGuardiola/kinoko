@@ -110,7 +110,7 @@ export class KeyParser {
 
   push(chunk: string): Key[] {
     const keys: Key[] = [];
-    let text = this.#pending + chunk;
+    const text = this.#pending + chunk;
     this.#pending = "";
     let i = 0;
 
@@ -164,8 +164,8 @@ export class KeyParser {
       }
 
       if (rest.startsWith("\x1b\r") || rest.startsWith("\x1b\n")) {
-        // ESC+Enter is what terminals are set up to send for Shift+Enter (Zed, VS Code, iTerm with
-        // Claude Code's setup), so it is a newline, as in other TUIs. Alt+Enter sends the same bytes
+        // ESC+Enter is what terminals are set up to send for Shift+Enter (Zed, VS Code, iTerm), so
+        // it is a newline, as in other TUIs. Alt+Enter sends the same bytes in the legacy encoding;
         // in the legacy encoding; with the kitty protocol it arrives apart as CSI 13;3u.
         keys.push({ name: "shift-enter" });
         i += 2;

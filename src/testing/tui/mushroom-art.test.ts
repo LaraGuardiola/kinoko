@@ -1,7 +1,7 @@
 import { describe, expect, test } from "kino:test";
 import { mushroomArt } from "../../tui/mushroom-art.ts";
 
-// oxlint-disable-next-line no-control-regex -- the colours out, to measure what is seen
+// the colours out, to measure what is seen
 const plain = (row: string): string => row.replace(/\x1b\[[0-9;]*m/g, "");
 const join = (profile?: string): string => mushroomArt(profile).join("\n");
 

@@ -35,7 +35,7 @@ let stream = "";
 let line = 0;
 let char = 0;
 let running = true;
-let submitted: string[] = [];
+const submitted: string[] = [];
 const startedAt = Date.now();
 
 function streamStep(): void {

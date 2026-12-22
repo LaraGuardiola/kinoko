@@ -337,7 +337,7 @@ describe("Agent loop with abort, steer and follow-up", () => {
           yield { type: "thinking", delta: "long musing" };
           yield { type: "text", delta: "partial" };
           // a long think: until cut
-          // oxlint-disable-next-line no-await-in-loop -- a reply that thinks until it is cut
+          // a reply that thinks until it is cut
           while (!req.signal.aborted) await new Promise((r) => setTimeout(r, 5));
           yield { type: "done", stop: "aborted" };
           return;
@@ -385,7 +385,7 @@ describe("Agent loop with abort, steer and follow-up", () => {
       run: async (_args: unknown, ctx: { signal: AbortSignal }) => {
         started++;
         // a long command, until it is stopped
-        // oxlint-disable-next-line no-await-in-loop -- a tool that runs until it is cut
+        // a tool that runs until it is cut
         while (!ctx.signal.aborted) await new Promise((r) => setTimeout(r, 5));
         throw new Error("killed");
       },

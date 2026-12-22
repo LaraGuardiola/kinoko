@@ -50,7 +50,7 @@ export function isSummary(m: Message): boolean {
   return m.role === "user" && m.content.startsWith(SUMMARY_HEADING);
 }
 
-/** What one image costs a vision model, roughly (Anthropic: about 1,600 tokens for a 1092x1092). */
+/** What one image costs a vision model, roughly (about 1,600 tokens for a 1092x1092). */
 export const IMAGE_TOKENS = 1_600;
 
 export function messageTokens(m: Message): number {

@@ -3,7 +3,7 @@ import { userHome } from "./home.ts";
 
 export type ReasoningEffort = "off" | "low" | "medium" | "high";
 
-export type ProviderName = "openai-compat" | "anthropic";
+export type ProviderName = "openai-compat";
 
 export interface Config {
   provider: ProviderName;
@@ -69,7 +69,7 @@ const FILE_KEYS: ReadonlySet<string> = new Set([
 ]);
 const REPLAYS: ReadonlySet<string> = new Set(["turn", "none"]);
 const EFFORTS: ReadonlySet<string> = new Set(["off", "low", "medium", "high"]);
-const PROVIDERS: ReadonlySet<string> = new Set(["openai-compat", "anthropic"]);
+const PROVIDERS: ReadonlySet<string> = new Set(["openai-compat"]);
 
 type Loose = Record<string, string | number | boolean>;
 

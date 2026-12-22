@@ -75,11 +75,11 @@ export class Bridge {
   async run(signal: AbortSignal): Promise<void> {
     let failing = false;
     while (!signal.aborted) {
-      // oxlint-disable-next-line no-await-in-loop -- one poll round at a time
+      // one poll round at a time
       const t = await this.#current();
       const api = this.#api;
       if (t === undefined || api === undefined) {
-        // oxlint-disable-next-line no-await-in-loop -- waiting for the bot to be set up
+        // waiting for the bot to be set up
         await sleep(this.#o.idleMs ?? 5000, signal);
         continue;
       }
@@ -90,19 +90,19 @@ export class Bridge {
         void api.setMyCommands(list.map(([command, description]) => ({ command: command!, description: description! })), signal).catch(() => undefined);
       }
       try {
-        // oxlint-disable-next-line no-await-in-loop -- long polling: one request at a time
+        // long polling: one request at a time
         const updates = await api.getUpdates(this.#offset, this.#o.poll ?? 50, signal);
         failing = false;
         for (const u of updates) {
           this.#offset = u.update_id + 1;
-          // oxlint-disable-next-line no-await-in-loop -- in the order they were sent
+          // in the order they were sent
           await this.#update(u, t, api, signal).catch((e: unknown) => this.#o.log(`telegram: ${e instanceof Error ? e.message : String(e)}`));
         }
       } catch (e) {
         if (signal.aborted) return;
         if (!failing) this.#o.log(`telegram: ${e instanceof Error ? e.message : String(e)} (trying again)`);
         failing = true;
-        // oxlint-disable-next-line no-await-in-loop -- a pause before trying again
+        // a pause before trying again
         await sleep(5000, signal);
       }
     }

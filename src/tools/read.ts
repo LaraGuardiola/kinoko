@@ -116,7 +116,7 @@ async function readManyRun(rawPaths: string[], args: Record<string, unknown>, ct
     }
     const remaining = Math.max(1000, MAX_CHARS - totalChars);
     const body = formatSlice(text, offset, limit, Math.min(perFileBudget, remaining));
-    // oxlint-disable-next-line no-await-in-loop -- records each read in the file tracker
+    // records each read in the file tracker
     await remember(abs, text);
     const section = `=== ${rel} ===\n${body}`;
     sections.push(section);

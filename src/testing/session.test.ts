@@ -28,7 +28,7 @@ function fakeProvider(script: StreamEvent[][]): {
         for (const ev of events) {
           if (req.signal.aborted) break;
           yield ev;
-          // oxlint-disable-next-line no-await-in-loop -- the fake engine streams slowly on purpose
+          // the fake engine streams slowly on purpose
           if (ev.type === "text") await new Promise((r) => setTimeout(r, 1));
         }
       },
@@ -165,14 +165,14 @@ describe("session log", () => {
       { id: "m3", role: "tool", content: "1: a", toolCallId: "c1" },
       { id: "m4", role: "assistant", content: "it says a", usage: { input: 1, output: 2 } as Usage },
     ];
-    // oxlint-disable-next-line no-await-in-loop -- appends must land in order
+    // appends must land in order
     for (const m of history) await session.append(m);
 
     const reloaded = await Session.load(session.path);
     const provider = openaiCompat({ baseUrl: `http://localhost:${server.port}/v1`, apiKey: "k" });
     const req = { model: "m", system: "sys", tools: [], signal: new AbortController().signal };
     const replay = async (): Promise<void> => {
-      // oxlint-disable-next-line no-await-in-loop -- one request per pass, deliberately sequential
+      // one request per pass, deliberately sequential
       for await (const ev of provider.stream({ ...req, messages: reloaded.view() })) void ev;
     };
     await replay();
@@ -204,7 +204,7 @@ describe("session log", () => {
   test("6. compaction record turns the log into summary + verbatim tail", async () => {
     const session = await Session.create({ cwd: CWD, model: "m", home: HOME });
     for (const id of ["m1", "m2", "m3", "m4"]) {
-      // oxlint-disable-next-line no-await-in-loop -- appends must land in order
+      // appends must land in order
       await session.append({ id, role: "user", content: `body ${id}` });
     }
     const summary = await session.markCompaction({ id: "s1", role: "user", content: "<compacted_summary>" }, "m3");
@@ -221,7 +221,7 @@ describe("session log", () => {
   test("6b. messages appended after a compaction stay at the end when resumed", async () => {
     const session = await Session.create({ cwd: CWD, model: "m", home: HOME });
     for (const id of ["m1", "m2", "m3", "m4"]) {
-      // oxlint-disable-next-line no-await-in-loop -- appends must land in order
+      // appends must land in order
       await session.append({ id, role: "user", content: `body ${id}` });
     }
     await session.markCompaction({ id: "s1", role: "user", content: "<compacted_summary>first" }, "m3");
@@ -242,7 +242,7 @@ describe("session log", () => {
   test("6c. multiple compactions replay in order and keep everything after the last one", async () => {
     const session = await Session.create({ cwd: CWD, model: "m", home: HOME });
     for (const id of ["a1", "a2", "a3", "a4", "a5", "a6"]) {
-      // oxlint-disable-next-line no-await-in-loop -- appends must land in order
+      // appends must land in order
       await session.append({ id, role: "user", content: `body ${id}` });
     }
     // First compaction keeps a4..a6.

@@ -20,7 +20,7 @@ Pi-style: small core, six tools (read, write, edit, bash, search, todo), everyth
 
 ## Hard rules
 - Kino + strict TypeScript (`.ts`, `src/kino.d.ts` ambient declarations for Kino APIs). ZERO runtime dependencies.
-  devDependencies allowed ONLY: typescript, @types/node (Node compatibility types), oxlint.
+  devDependencies allowed ONLY: typescript, @types/node (Node compatibility types).
 - No agent frameworks, no AI SDKs, no TUI libraries.
 - No RAG/embeddings, no MCP, no multi-agent, no sandbox in the core.
 - Small: each file under ~300 lines, one responsibility per file, core ~2000 lines total.
@@ -31,10 +31,10 @@ Pi-style: small core, six tools (read, write, edit, bash, search, todo), everyth
   so the user can always cut the model.
 
 ## Checks (all must pass with zero warnings before you report)
-- `kino run lint`      (oxlint, with --deny-warnings)
+- `kino run lint`      (kino-lint src, configured via kino.json)
 - `kino run typecheck` (tsc --noEmit, and tsc --noEmit -p src/serve/lab: Kinoko Lab's page, with DOM types)
 - `kino test src/testing`
-`kino run check` runs all three. oxlint is the only linter: add no other linter or formatter.
+`kino run check` runs all three. `kino-lint` (`mycelium lint`) is the only linter: add no other linter.
 Never disable a rule just to make code pass; fix the code. A disable comment needs a one-line reason.
 
 ## Conventions

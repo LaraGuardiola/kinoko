@@ -149,7 +149,7 @@ export class Jobs {
 
 /** The last `n` lines of output, carriage returns resolved, colours and trailing blanks out. */
 export function lastLines(text: string, n: number): string[] {
-  // oxlint-disable-next-line no-control-regex -- terminal escape sequences are exactly what is cut
+  // terminal escape sequences are exactly what is cut
   const plain = text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
   const lines = plain.split("\n").map((line) => line.slice(line.lastIndexOf("\r") + 1).trimEnd());
   while (lines.length > 0 && lines.at(-1) === "") lines.pop();

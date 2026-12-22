@@ -1,4 +1,4 @@
-# The checks (oxlint, tsc, kino test) on Linux, macOS and Windows: kinoko runs on Kino.
+# The checks (kino-lint, tsc, kino test) on Linux, macOS and Windows: kinoko runs on Kino.
 name: check
 
 on:
