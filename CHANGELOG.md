@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.1
+
+Mycelium AOT runtime fixes so Kinoko 0.7.0's TUI renders correctly (spaces, ANSI widths, status numbers, emoji and error bands).
+
+### Runtime (Kino / Mycelium core)
+- Fixed `String.split` with regular expressions to include capture groups, honor `limit`, and follow empty-match rules (restores word wrapping and spaces in the TUI).
+- Fixed `startsWith` / `endsWith` / `includes` position arguments so ANSI width measurement and wrapped bands stay aligned.
+- Added `Number.toLocaleString`, `String.lastIndexOf`, `String.normalize` (passthrough fallback), `toLocaleUpperCase` / `toLocaleLowerCase` and `Date.toLocale*String`.
+- Fixed `slice` vs `substring`, JS whitespace trimming (including BOM), code-point iteration for emoji widths (`codePointAt` / `fromCodePoint` / `fromCharCode`), `parseInt` / `parseFloat`, and added URI `encodeURIComponent` / `decodeURIComponent` / `encodeURI` / `decodeURI`.
+- Added the Mycelium regression suite (`tests/mycelium/tui_fixes.ts`), verified the TUI against V8 in tmux, and rebuilt/reinstalled the Mycelium AOT binary (`mycelium build`).
+
 ## 0.7.0
 
 Post-Quantum DB-backed sessions, semantic memory CLI & agent tools, and Hub-First WebSocket pub/sub in `kinoko serve` — compiled natively with **Mycelium AOT**.
