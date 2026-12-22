@@ -8,7 +8,7 @@
  * - Asset module imports (`*.html`, `*.svg`, `*.txt`, `*.css`, `*.md`, `*.json`)
  * - Global `Kino` namespace (HTTP/WS server, TCP/UDP/Unix sockets, FS, spawn, build, Glob, CryptoHasher, Image, Database, pq)
  * - Global `Mycelium` namespace (`gc`, `memory`, `serve`, `env`, `args`, `version`, `workerId`, `workerCount`)
- * - Built-in modules: `kino:db`, `kino:sqlite`, `bun:sqlite`, `kino:pq`, `kino:code`, `kino:test`
+ * - Built-in modules: `kino:db`, `kino:sqlite`, `bun:sqlite`, `kino:pq`, `kino:code`, `kino:test`, `bun:test`
  *
  * @see https://github.com/kino-runtime/kino
  */
@@ -73,7 +73,7 @@ interface ImportMeta {
 
 interface RequestInit {
   /**
-   * Kino TLS configuration for `fetch()` requests.
+   * Kino TLS configuration for `fetch()` requests (powered by `rustls`, TLS 1.2/1.3).
    *
    * @example
    * ```ts
@@ -90,6 +90,165 @@ interface RequestInit {
     rejectUnauthorized?: boolean;
   };
 }
+
+/**
+ * Options passed to the global `new WebSocket(url, options)` client constructor.
+ *
+ * Supports `ws://` and `wss://` (TLS 1.2/1.3 via `rustls`), custom handshake headers,
+ * subprotocol negotiation, and self-signed certificate opt-out for local development/testing.
+ *
+ * @example
+ * ```ts
+ * const ws = new WebSocket("wss://127.0.0.1:8443/chat", {
+ *   protocols: ["chat.v1"],
+ *   headers: { authorization: "Bearer token" },
+ *   tls: { rejectUnauthorized: false },
+ * });
+ * ```
+ */
+interface KinoWebSocketClientOptions {
+  /** Requested WebSocket subprotocol(s) sent via `Sec-WebSocket-Protocol`. */
+  protocols?: string | string[];
+  /** Custom HTTP headers sent during the WebSocket upgrade handshake. */
+  headers?: Record<string, string>;
+  /**
+   * TLS configuration for `wss://` connections (powered by `rustls`, TLS 1.2/1.3).
+   */
+  tls?: {
+    /**
+     * When `false`, skips TLS certificate verification (useful for self-signed dev certs).
+     * @default true
+     */
+    rejectUnauthorized?: boolean;
+  };
+}
+
+/**
+ * Fallback WebSocket client surface used when neither TypeScript's `DOM` lib nor
+ * `@types/node` globals are loaded.
+ */
+interface KinoWebSocketBase {
+  /** Resolved `ws://` or `wss://` endpoint URL. */
+  readonly url: string;
+  /** Connection state: `0` CONNECTING, `1` OPEN, `2` CLOSING, `3` CLOSED. */
+  readonly readyState: number;
+  /** Negotiated subprotocol selected by the server (or `""`). */
+  readonly protocol: string;
+  /** Negotiated WebSocket extensions (or `""`). */
+  readonly extensions: string;
+  /** Number of bytes queued by `send()` not yet written to the socket. */
+  readonly bufferedAmount: number;
+  /** Binary payload representation for incoming frames (`"blob"` or `"arraybuffer"`). */
+  binaryType: "blob" | "arraybuffer";
+  /** Ready state constant: handshake in progress (`0`). */
+  readonly CONNECTING: 0;
+  /** Ready state constant: connection open and ready (`1`). */
+  readonly OPEN: 1;
+  /** Ready state constant: close handshake in progress (`2`). */
+  readonly CLOSING: 2;
+  /** Ready state constant: connection closed (`3`). */
+  readonly CLOSED: 3;
+  /** Invoked when the WebSocket handshake completes and the connection opens. */
+  onopen: ((ev: any) => any) | null;
+  /** Invoked when a text or binary message arrives from the server. */
+  onmessage: ((ev: { data: any }) => any) | null;
+  /** Invoked when the connection closes. */
+  onclose: ((ev: { code: number; reason: string; wasClean: boolean }) => any) | null;
+  /** Invoked when a connection or protocol error occurs. */
+  onerror: ((ev: any) => any) | null;
+
+  /**
+   * Send a UTF-8 text or binary WebSocket frame to the server.
+   *
+   * @param data - Message payload.
+   */
+  send(data: string | ArrayBufferLike | ArrayBufferView): void;
+
+  /**
+   * Initiate a WebSocket close handshake.
+   *
+   * @param code - Optional WebSocket close code (default `1000`).
+   * @param reason - Optional UTF-8 close reason.
+   */
+  close(code?: number, reason?: string): void;
+
+  /** Register an event listener (`"open"`, `"message"`, `"close"`, `"error"`, `"pong"`). */
+  addEventListener(type: string, listener: (...args: any[]) => void, options?: any): void;
+  /** Remove a previously registered event listener. */
+  removeEventListener(type: string, listener: (...args: any[]) => void, options?: any): void;
+}
+
+type _KinoWebSocketFallback = typeof globalThis extends { onmessage: any }
+  ? {}
+  : typeof globalThis extends { process: any }
+    ? {}
+    : KinoWebSocketBase;
+
+/**
+ * Kino RFC 6455 WebSocket client instance (supports `ws://` and `wss://` via `rustls`).
+ *
+ * Augments standard DOM / Node `WebSocket` without conflicting when either library is active.
+ */
+interface WebSocket extends _KinoWebSocketFallback {
+  /**
+   * Send a WebSocket ping control frame (RFC 6455 opcode `0x9`).
+   *
+   * @param data - Optional application payload (up to 125 bytes).
+   */
+  ping(data?: string | Uint8Array | ArrayBuffer | ArrayBufferView): void;
+}
+
+/** Augments Node/undici `WebSocketInit` with Kino's `tls` option when `@types/node` is active. */
+interface WebSocketInit {
+  /** TLS configuration for `wss://` connections (powered by `rustls`, TLS 1.2/1.3). */
+  tls?: {
+    /**
+     * When `false`, skips TLS certificate verification (useful for self-signed dev certs).
+     * @default true
+     */
+    rejectUnauthorized?: boolean;
+  };
+}
+
+/**
+ * Global RFC 6455 `WebSocket` client constructor supporting `ws://` and `wss://` (`rustls`).
+ *
+ * @example
+ * ```ts
+ * const ws = new WebSocket("wss://127.0.0.1:8443/ws", {
+ *   tls: { rejectUnauthorized: false },
+ * });
+ * ws.onopen = () => {
+ *   ws.ping("keepalive");
+ *   ws.send("hello");
+ * };
+ * ```
+ */
+declare var WebSocket: typeof globalThis extends { onmessage: any; WebSocket: infer T }
+  ? T
+  : typeof globalThis extends { process: any }
+    ? {
+        prototype: WebSocket;
+        new (
+          url: string | URL,
+          protocols?: string | string[] | WebSocketInit,
+        ): WebSocket;
+        readonly CLOSED: number;
+        readonly CLOSING: number;
+        readonly CONNECTING: number;
+        readonly OPEN: number;
+      }
+    : {
+        prototype: WebSocket;
+        new (
+          url: string | URL,
+          protocolsOrOptions?: string | string[] | KinoWebSocketClientOptions,
+        ): WebSocket;
+        readonly CONNECTING: 0;
+        readonly OPEN: 1;
+        readonly CLOSING: 2;
+        readonly CLOSED: 3;
+      };
 
 /**
  * Bundled or imported HTML asset as a UTF-8 string.
@@ -248,7 +407,7 @@ interface KinoStat {
  * }
  * ```
  */
-interface KinoFile {
+interface KinoFile extends Blob {
   /** File path string or numeric file descriptor backing this handle. */
   readonly name: string | number;
   /** File size in bytes (`0` if the file does not exist). */
@@ -306,16 +465,16 @@ interface KinoFile {
    * @param start - Inclusive start byte offset (default `0`).
    * @param end - Exclusive end byte offset (default `size`).
    * @param type - Optional MIME type override for the returned slice.
-   * @returns A `Blob`-like slice supporting `.text()`, `.arrayBuffer()`, and `.bytes()`.
+   * @returns A `Blob` slice supporting `.size`, `.type`, `.text()`, `.arrayBuffer()`, `.bytes()`, `.stream()`, and `.slice()`.
    */
-  slice(start?: number, end?: number, type?: string): Pick<Blob, "type" | "text" | "arrayBuffer" | "bytes">;
+  slice(start?: number, end?: number, type?: string): Blob;
 
   /**
-   * Open a web `ReadableStream<Uint8Array>` over the file's contents.
+   * Open a web `ReadableStream<Uint8Array<ArrayBuffer>>` over the file's contents.
    *
    * @returns A readable byte stream of the file.
    */
-  stream(): ReadableStream<Uint8Array>;
+  stream(): ReadableStream<Uint8Array<ArrayBuffer>>;
 
   /**
    * Open a buffered writable sink for this file or file descriptor.
@@ -427,20 +586,51 @@ interface KinoSyncSubprocess {
 }
 
 /**
- * Server-side WebSocket connection passed to {@link KinoWebSocketHandler} callbacks.
+ * Server-side RFC 6455 WebSocket connection passed to {@link KinoWebSocketHandler} callbacks.
+ *
+ * Supports text/binary frames, control pings, typed per-connection `data`, and
+ * zero-copy topic pub/sub (`subscribe`, `unsubscribe`, `isSubscribed`, `publish`)
+ * across both `ws://` and `wss://` (`rustls`) listeners.
+ *
+ * @example
+ * ```ts
+ * websocket: {
+ *   open(ws) {
+ *     ws.subscribe("room:general");
+ *     ws.send(JSON.stringify({ joined: ws.data.userId }));
+ *   },
+ *   message(ws, msg) {
+ *     ws.publish("room:general", msg);
+ *   },
+ * }
+ * ```
  */
 interface KinoServerWebSocket<T = undefined> {
-  /** Custom per-connection state supplied to {@link KinoServer.upgrade}. */
+  /**
+   * Custom per-connection state supplied to {@link KinoServer.upgrade}.
+   *
+   * @example
+   * ```ts
+   * // Inside fetch: server.upgrade(req, { data: { userId: "u_1" } })
+   * console.log(ws.data.userId);
+   * ```
+   */
   data: T;
-  /** Current WebSocket connection state (`1` = OPEN, `3` = CLOSED). */
+  /**
+   * Current RFC 6455 WebSocket connection state (`0` = CONNECTING, `1` = OPEN, `2` = CLOSING, `3` = CLOSED).
+   */
   readonly readyState: number;
 
   /**
-   * Send a text or binary WebSocket frame to this client.
+   * Send a UTF-8 text or binary WebSocket frame to this client.
    *
-   * @param data - Message payload.
+   * @param data - Text or binary message payload.
    * @param compress - Optional per-message compression hint.
-   * @returns Number of bytes queued or sent.
+   * @returns Number of bytes queued or sent (`-1` if closed).
+   * @example
+   * ```ts
+   * ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+   * ```
    */
   send(data: string | Uint8Array | ArrayBuffer, compress?: boolean): number;
 
@@ -461,48 +651,74 @@ interface KinoServerWebSocket<T = undefined> {
   sendBinary?(data: Uint8Array | ArrayBuffer): number;
 
   /**
-   * Initiate a WebSocket close handshake.
+   * Initiate an RFC 6455 WebSocket close handshake.
    *
-   * @param code - WebSocket close code (default `1000`).
-   * @param reason - Optional close reason string.
+   * @param code - WebSocket close code (default `1000` normal closure).
+   * @param reason - Optional UTF-8 close reason string.
+   * @example
+   * ```ts
+   * ws.close(1000, "Session ended");
+   * ```
    */
   close(code?: number, reason?: string): void;
 
   /**
-   * Send a WebSocket ping control frame.
+   * Send a WebSocket ping control frame (opcode `0x9`).
    *
-   * @param data - Optional application payload.
+   * @param data - Optional application payload (up to 125 bytes).
+   * @example
+   * ```ts
+   * ws.ping("heartbeat");
+   * ```
    */
-  ping(data?: string | Uint8Array): void;
+  ping(data?: string | Uint8Array | ArrayBuffer): void;
 
   /**
-   * Subscribe this socket to a pub/sub topic on its owning server.
+   * Subscribe this socket to a pub/sub topic on its owning {@link KinoServer}.
    *
-   * @param topic - Topic name.
+   * @param topic - Topic name to subscribe to.
+   * @example
+   * ```ts
+   * ws.subscribe("chat:lobby");
+   * ```
    */
   subscribe(topic: string): void;
 
   /**
    * Unsubscribe this socket from a pub/sub topic.
    *
-   * @param topic - Topic name.
+   * @param topic - Topic name to leave.
+   * @example
+   * ```ts
+   * ws.unsubscribe("chat:lobby");
+   * ```
    */
   unsubscribe(topic: string): void;
 
   /**
-   * Check whether this socket is currently subscribed to a topic.
+   * Check whether this socket is currently subscribed to `topic`.
    *
-   * @param topic - Topic name.
-   * @returns `true` if subscribed.
+   * @param topic - Topic name to inspect.
+   * @returns `true` if currently subscribed.
+   * @example
+   * ```ts
+   * if (ws.isSubscribed("chat:lobby")) ws.send("welcome back");
+   * ```
    */
   isSubscribed(topic: string): boolean;
 
   /**
-   * Publish a message to all other sockets subscribed to `topic`.
+   * Publish a message to all other sockets subscribed to `topic` (excludes `ws` itself).
    *
-   * @param topic - Topic name.
+   * To include the sender or broadcast from outside a WS callback, use {@link KinoServer.publish}.
+   *
+   * @param topic - Pub/sub topic name.
    * @param data - Text or binary message payload.
-   * @returns Number of recipients or bytes published.
+   * @returns Number of recipient sockets or bytes published.
+   * @example
+   * ```ts
+   * ws.publish("chat:lobby", `${ws.data.user}: ${message}`);
+   * ```
    */
   publish(topic: string, data: string | Uint8Array | ArrayBuffer): number;
 
@@ -565,11 +781,22 @@ interface KinoServer<T = undefined> {
   readonly qr: string | null;
 
   /**
-   * Upgrade an incoming HTTP `Request` to a WebSocket connection handled by `options.websocket`.
+   * Upgrade an incoming HTTP `Request` to an RFC 6455 WebSocket connection handled by
+   * {@link KinoServeOptions.websocket} (supports both `ws://` and `wss://` TLS connections).
    *
-   * @param req - Incoming `Request` passed to `fetch`.
-   * @param options - Optional per-socket `data` and extra response `headers`.
-   * @returns `true` if the upgrade succeeded.
+   * When `upgrade()` returns `true`, return `undefined` from `fetch()` so Kino takes over
+   * the connection and invokes `websocket.open(ws)`.
+   *
+   * @param req - Incoming HTTP `Request` passed to `fetch`.
+   * @param options - Optional per-socket `data` (accessible via `ws.data`) and extra `101` response `headers`.
+   * @returns `true` if the request was upgraded to a WebSocket; `false` otherwise.
+   * @example
+   * ```ts
+   * fetch(req, server) {
+   *   if (server.upgrade(req, { data: { room: "lobby" } })) return undefined;
+   *   return new Response("Expected WebSocket upgrade", { status: 426 });
+   * }
+   * ```
    */
   upgrade(
     req: Request,
@@ -580,11 +807,16 @@ interface KinoServer<T = undefined> {
   ): boolean;
 
   /**
-   * Broadcast a message to every WebSocket client subscribed to `topic`.
+   * Broadcast a text or binary message to every WebSocket client subscribed to `topic`
+   * via {@link KinoServerWebSocket.subscribe}.
    *
-   * @param topic - Topic name.
-   * @param data - Text or binary payload.
-   * @returns Number of clients or bytes published.
+   * @param topic - Pub/sub topic name.
+   * @param data - Text or binary payload to broadcast.
+   * @returns Number of subscribed clients or bytes published.
+   * @example
+   * ```ts
+   * server.publish("notifications", JSON.stringify({ event: "deploy" }));
+   * ```
    */
   publish(topic: string, data: string | Uint8Array | ArrayBuffer): number;
 
@@ -630,8 +862,27 @@ interface KinoServeOptions<T = undefined> {
   reusePort?: boolean;
   /** Enable development diagnostics. */
   development?: boolean;
-  /** TLS certificate & private key (PEM strings, file paths, bytes, or {@link KinoFile}). */
-  tls?: { cert: string | Uint8Array | KinoFile; key: string | Uint8Array | KinoFile };
+  /**
+   * Enable TLS 1.2 / 1.3 via `rustls` so the server accepts `https://` and `wss://` connections.
+   *
+   * Both `cert` and `key` accept inline PEM strings or filesystem paths to PEM files
+   * (as well as raw bytes or {@link KinoFile}).
+   *
+   * @example
+   * ```ts
+   * const server = Kino.serve({
+   *   port: 8443,
+   *   tls: { cert: "./certs/cert.pem", key: "./certs/key.pem" },
+   *   fetch: () => new Response("Secure OK"),
+   * });
+   * ```
+   */
+  tls?: {
+    /** Server certificate chain as a PEM string, file path, bytes, or {@link KinoFile}. */
+    cert: string | Uint8Array | KinoFile;
+    /** Private key (PKCS#8, RSA, or EC) as a PEM string, file path, bytes, or {@link KinoFile}. */
+    key: string | Uint8Array | KinoFile;
+  };
   /**
    * Enable zero-config HTTPS + mDNS + QR code on your local network.
    * Pass `{ name: "myapp", silent: true }` to customize the `.local` name or suppress banner logs.
@@ -641,8 +892,17 @@ interface KinoServeOptions<T = undefined> {
   lanName?: string;
   /** Suppress startup banner output when `lan: true`. */
   silent?: boolean;
-  /** Static route table served directly in Rust without hitting the JS `fetch` callback. */
-  routes?: Record<string, Response | string | Uint8Array | object>;
+  /**
+   * Route table mapping URL paths (static paths, `:param` segments, or wildcards)
+   * to static `Response` values or dynamic `(req, server) => Response | Promise<Response>` handlers.
+   */
+  routes?: Record<
+    string,
+    | Response
+    | string
+    | ((req: Request, server: KinoServer<T>) => Response | Promise<Response>)
+    | Record<string, (req: Request, server: KinoServer<T>) => Response | Promise<Response>>
+  >;
   /**
    * Request handler invoked for non-static HTTP requests.
    * Return a `Response` (or `Promise<Response>`), or `undefined` after calling `server.upgrade(req)`.
@@ -650,7 +910,18 @@ interface KinoServeOptions<T = undefined> {
   fetch(this: KinoServer<T>, req: Request, server: KinoServer<T>): Response | undefined | Promise<Response | undefined>;
   /** Optional error handler invoked when `fetch` throws or rejects. */
   error?(error: Error): Response | Promise<Response>;
-  /** WebSocket handler configuration for upgraded connections. */
+  /**
+   * RFC 6455 WebSocket lifecycle handler configuration (`open`, `message`, `close`, `drain`)
+   * with built-in topic pub/sub (`ws.subscribe`, `ws.publish`, `server.publish`) over `ws://` & `wss://`.
+   *
+   * @example
+   * ```ts
+   * websocket: {
+   *   open(ws) { ws.subscribe("chat"); },
+   *   message(ws, msg) { ws.publish("chat", msg); },
+   * }
+   * ```
+   */
   websocket?: KinoWebSocketHandler<T>;
 }
 
@@ -1880,7 +2151,11 @@ declare module "kino:pq" {
  * ```
  */
 declare module "kino:db" {
-  import type { HybridKeyPair } from "kino:pq";
+  import type {
+    EncapsulateResult,
+    HybridKeyPair,
+    PqCipher,
+  } from "kino:pq";
 
   export {
     ALGORITHM,
@@ -2249,7 +2524,6 @@ declare module "kino:db" {
  */
 declare module "kino:sqlite" {
   export {
-    Database as default,
     Database,
     Statement,
     type DbCipher,
@@ -2262,6 +2536,8 @@ declare module "kino:sqlite" {
     type SqlColumnValue,
     type TransactionFn,
   } from "kino:db";
+  import { Database } from "kino:db";
+  export default Database;
 }
 
 /**
@@ -2275,7 +2551,6 @@ declare module "kino:sqlite" {
  */
 declare module "bun:sqlite" {
   export {
-    Database as default,
     Database,
     Statement,
     type DbCipher,
@@ -2288,6 +2563,8 @@ declare module "bun:sqlite" {
     type SqlColumnValue,
     type TransactionFn,
   } from "kino:db";
+  import { Database } from "kino:db";
+  export default Database;
 }
 
 // =============================================================================
@@ -2777,5 +3054,45 @@ declare module "kino:test" {
     jest: typeof jest;
     vi: typeof vi;
   };
+  export default testDefault;
+}
+
+/**
+ * `bun:test`-compatible module alias backed by Kino's built-in test runner (`kino:test`).
+ *
+ * @example
+ * ```ts
+ * import { describe, test, expect } from "bun:test";
+ *
+ * describe("math", () => {
+ *   test("adds numbers", () => {
+ *     expect(1 + 2).toBe(3);
+ *   });
+ * });
+ * ```
+ */
+declare module "bun:test" {
+  export {
+    describe,
+    test,
+    it,
+    expect,
+    beforeAll,
+    afterAll,
+    beforeEach,
+    afterEach,
+    mock,
+    spyOn,
+    jest,
+    vi,
+    type TestFn,
+    type Matchers,
+    type Expect,
+    type MockState,
+    type MockFn,
+    type DescribeFunction,
+    type TestFunction,
+  } from "kino:test";
+  import testDefault from "kino:test";
   export default testDefault;
 }

@@ -21,6 +21,7 @@ import { Bridge } from "./bridge.ts";
 import { projects } from "./projects.ts";
 import { expose, tailnet, unexpose } from "./tailscale.ts";
 import { userHome } from "../home.ts";
+import { hubStatePath, writeHubState } from "./auto.ts";
 import { hubSocket } from "./link.ts";
 
 const HOME = join(userHome(), ".kinoko");
@@ -215,6 +216,7 @@ export async function runServe(argv: string[], opts: { command: string[]; versio
   // No tailnet: the local network is the address the app is given first.
   if (lan && !shared) url = lan.url;
   await Kino.write(STATE, JSON.stringify({ pid: process.pid, port, url, funnel, ...(lan ? { lan } : {}) } satisfies State));
+  await writeHubState(userHome(), { pid: process.pid, port, socket: SOCKET, startedAt: Date.now(), url }).catch(() => undefined);
 
   const paired = await devices.list();
   out(`  devices  ${paired.length === 0 ? "none yet" : paired.map((d) => `${d.name} (seen ${ago(d.seen)})`).join(", ")}`);
@@ -230,6 +232,7 @@ export async function runServe(argv: string[], opts: { command: string[]; versio
     hub.stop();
     if (shared) await unexpose({ publicPort, funnel }, new AbortController().signal);
     await unlink(STATE).catch(() => undefined);
+    await unlink(hubStatePath(userHome())).catch(() => undefined);
     out(dim("stopped; the share is down"));
     process.exit(0);
   };

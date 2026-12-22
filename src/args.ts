@@ -38,6 +38,10 @@ export function parseArgs(argv: string[]): {
   session?: string;
   mode: "tui" | "print" | "rpc";
   explicitMode: boolean;
+  noServe: boolean;
+  ephemeral: boolean;
+  plainDb: boolean;
+  dbPath?: string;
 } {
   const flags: Record<string, string> = {};
   let prompt: string | undefined;
@@ -46,12 +50,36 @@ export function parseArgs(argv: string[]): {
   // Bare `kinoko` means the interactive mode; `-p` and `--mode` are how you ask for the others.
   let mode: "tui" | "print" | "rpc" = "tui";
   let explicitMode = false;
+  let noServe = false;
+  let ephemeral = false;
+  let plainDb = false;
+  let dbPath: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === undefined) continue;
     if (arg === "--tui") {
       mode = "tui";
       explicitMode = true;
+      continue;
+    }
+    if (arg === "--no-serve" || arg === "--standalone") {
+      noServe = true;
+      continue;
+    }
+    if (arg === "--ephemeral") {
+      ephemeral = true;
+      continue;
+    }
+    if (arg === "--plain") {
+      plainDb = true;
+      continue;
+    }
+    if (arg === "--db") {
+      const next = argv[i + 1];
+      if (next !== undefined) {
+        dbPath = next;
+        i++;
+      }
       continue;
     }
     if (arg === "--mode") {
@@ -95,5 +123,5 @@ export function parseArgs(argv: string[]): {
       prompt = arg;
     }
   }
-  return { prompt, flags, resume, session, mode, explicitMode };
+  return { prompt, flags, resume, session, mode, explicitMode, noServe, ephemeral, plainDb, dbPath };
 }

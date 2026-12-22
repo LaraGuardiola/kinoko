@@ -11,6 +11,7 @@ import { stat } from "node:fs/promises";
 import type { AgentEvent } from "../agent-events.ts";
 import type { Image } from "../types.ts";
 import { withoutImageBytes } from "../inspect.ts";
+import { isNativeDbAvailable } from "../session.ts";
 import { Agents, lineQueue } from "./agents.ts";
 import type { Child, Hello, Spawn } from "./agents.ts";
 import type { Device, Devices } from "./devices.ts";
@@ -27,9 +28,130 @@ export const PROTOCOL = 1;
 /** Told of every agent's events (the bridge). */
 export type Watcher = (agent: string, event: AgentEvent) => void;
 
-interface Socket {
+interface DeviceSocket {
+  kind: "device";
   device: Device;
   attached: Set<string>;
+}
+
+interface PubSubSocket {
+  kind: "pubsub";
+  topics: string[];
+  nativePubSub?: boolean;
+}
+
+type Socket = DeviceSocket | PubSubSocket;
+
+export interface HubPubSubSocket {
+  data: { topics: string[]; nativePubSub?: boolean };
+  send(data: string): unknown;
+  subscribe?(topic: string): void;
+  unsubscribe?(topic: string): void;
+}
+
+export type HubWsReply =
+  | { type: "pong"; at: number }
+  | { type: "subscribed"; topic: string }
+  | { type: "unsubscribed"; topic: string }
+  | { type: "error"; detail: string };
+
+export interface HubPublishTarget {
+  publish?: (topic: string, data: string | Uint8Array | ArrayBuffer) => number;
+  sockets?: Iterable<HubPubSubSocket>;
+}
+
+const activePublishers = new Set<(topic: string, event: unknown) => number>();
+
+function sendHubReply(ws: HubPubSubSocket, reply: HubWsReply): HubWsReply {
+  ws.send(JSON.stringify(reply));
+  return reply;
+}
+
+/**
+ * Pure protocol handler for `/ws` & `/ws/sessions` pub/sub commands:
+ * `{ type: "subscribe", topic }`, `{ type: "unsubscribe", topic }`, and `{ type: "ping" }`.
+ */
+export function handleHubWsMessage(ws: HubPubSubSocket, raw: string | Uint8Array): HubWsReply {
+  const text = typeof raw === "string" ? raw : new TextDecoder().decode(raw);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return sendHubReply(ws, { type: "error", detail: "invalid JSON" });
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return sendHubReply(ws, { type: "error", detail: "expected a JSON object" });
+  }
+
+  const msg = parsed as { type?: unknown; topic?: unknown };
+  switch (msg.type) {
+    case "ping":
+      return sendHubReply(ws, { type: "pong", at: Date.now() });
+    case "subscribe": {
+      const topic = typeof msg.topic === "string" ? msg.topic.trim() : "";
+      if (topic === "") {
+        return sendHubReply(ws, { type: "error", detail: "subscribe requires a non-empty topic" });
+      }
+      if (!ws.data.topics.includes(topic)) {
+        ws.data.topics.push(topic);
+      }
+      if (typeof ws.subscribe === "function") {
+        ws.subscribe(topic);
+        ws.data.nativePubSub = true;
+      } else {
+        ws.data.nativePubSub = false;
+      }
+      return sendHubReply(ws, { type: "subscribed", topic });
+    }
+    case "unsubscribe": {
+      const topic = typeof msg.topic === "string" ? msg.topic.trim() : "";
+      if (topic === "") {
+        return sendHubReply(ws, { type: "error", detail: "unsubscribe requires a non-empty topic" });
+      }
+      const idx = ws.data.topics.indexOf(topic);
+      if (idx >= 0) ws.data.topics.splice(idx, 1);
+      if (typeof ws.unsubscribe === "function") {
+        ws.unsubscribe(topic);
+      }
+      return sendHubReply(ws, { type: "unsubscribed", topic });
+    }
+    default:
+      return sendHubReply(ws, { type: "error", detail: `unknown message type: ${String(msg.type)}` });
+  }
+}
+
+function deliverToTarget(target: HubPublishTarget, topic: string, payload: string): number {
+  let delivered = 0;
+  const hasNativePublish = typeof target.publish === "function";
+  if (hasNativePublish) {
+    delivered += target.publish!(topic, payload);
+  }
+  if (target.sockets) {
+    for (const ws of target.sockets) {
+      if (hasNativePublish && ws.data.nativePubSub === true) continue;
+      if (!ws.data.topics.includes(topic)) continue;
+      ws.send(payload);
+      delivered++;
+    }
+  }
+  return delivered;
+}
+
+/**
+ * Broadcast a real-time hub/session event to subscribers of `topic`.
+ * Uses native `server.publish(topic, payload)` when available and falls back safely
+ * to iterating subscribed sockets on runtimes without native pub/sub.
+ */
+export function broadcastHubEvent(topic: string, event: unknown, target?: HubPublishTarget): number {
+  const payload = JSON.stringify({ type: "event", topic, event, at: Date.now() });
+  if (target) {
+    return deliverToTarget(target, topic, payload);
+  }
+  let delivered = 0;
+  for (const publisher of activePublishers) {
+    delivered += publisher(topic, event);
+  }
+  return delivered;
 }
 
 export interface ServeOptions {
@@ -76,8 +198,10 @@ type Incoming = {
   what?: string; // inspect: request, system or tools
 };
 
-export function serve(opts: ServeOptions): { server: KinoServer<Socket>; lan?: KinoServer<Socket>; agents: Agents; watch: (listener: Watcher) => () => void; announce: (msg: object) => void; stop: () => void } {
-  const sockets = new Set<KinoServerWebSocket<Socket>>();
+export function serve(opts: ServeOptions): { server: KinoServer<Socket>; lan?: KinoServer<Socket>; agents: Agents; watch: (listener: Watcher) => () => void; announce: (msg: object) => void; broadcastHubEvent: (topic: string, event: unknown) => number; stop: () => void } {
+  const startedAt = Date.now();
+  const sockets = new Set<KinoServerWebSocket<DeviceSocket>>();
+  const pubsubSockets = new Set<KinoServerWebSocket<PubSubSocket>>();
   // Every agent's events, attached or not: the Telegram bridge listens here.
   const watchers = new Set<Watcher>();
   const log = opts.log ?? (() => undefined);
@@ -86,21 +210,48 @@ export function serve(opts: ServeOptions): { server: KinoServer<Socket>; lan?: K
     for (const ws of sockets) send(ws, msg);
   };
 
+  let server!: KinoServer<Socket>;
+  let lanServer: KinoServer<Socket> | undefined;
+
+  const publishHub = (topic: string, event: unknown): number => {
+    const payload = JSON.stringify({ type: "event", topic, event, at: Date.now() });
+    let delivered = deliverToTarget(
+      {
+        publish: typeof server?.publish === "function" ? (t, d) => server.publish(t, d) : undefined,
+        sockets: pubsubSockets,
+      },
+      topic,
+      payload,
+    );
+    if (lanServer && typeof lanServer.publish === "function") {
+      delivered += lanServer.publish(topic, payload);
+    }
+    return delivered;
+  };
+
   const agents: Agents = new Agents({
     command: opts.command,
     spawn: opts.spawn,
-    onChange: () => broadcast({ type: "agents", agents: agents.list() }),
+    onChange: () => {
+      const list = agents.list();
+      broadcast({ type: "agents", agents: list });
+      publishHub("hub:agents", { agents: list });
+    },
     onEvent: (id: string, event: AgentEvent) => {
       for (const w of watchers) w(id, event);
-      const msg = JSON.stringify({ type: "event", agent: id, event: event.type === "message_end" ? { ...event, message: withoutImageBytes(event.message) } : event });
+      const sanitized = event.type === "message_end" ? { ...event, message: withoutImageBytes(event.message) } : event;
+      const msg = JSON.stringify({ type: "event", agent: id, event: sanitized });
       for (const ws of sockets) if (ws.data.attached.has(id)) ws.send(msg);
+      publishHub(`agent:${id}`, sanitized);
+      const sessionId = agents.info(id)?.session;
+      if (sessionId) publishHub(`session:${sessionId}`, { agent: id, event: sanitized });
     },
   });
 
   // A burst of wrong pairing codes (Funnel puts the server on the internet) is slowed down.
   let failures: number[] = [];
 
-  async function handle(ws: KinoServerWebSocket<Socket>, msg: Incoming): Promise<void> {
+  async function handle(ws: KinoServerWebSocket<DeviceSocket>, msg: Incoming): Promise<void> {
     const ok = (extra: object = {}): void => send(ws, { type: "ok", id: msg.id, ...extra });
     const fail = (detail: string): void => send(ws, { type: "error", id: msg.id, detail });
     const agent = msg.agent ?? "";
@@ -184,7 +335,7 @@ export function serve(opts: ServeOptions): { server: KinoServer<Socket>; lan?: K
   const lan = opts.lan ? { urls: opts.lan.urls, fingerprint: opts.lan.identity.fingerprint } : undefined;
 
   // The same hub on each address it listens on: here (Tailscale brings the phone in), and the LAN.
-  const listen = (where: { hostname: string; port: number; tls?: { cert: string; key: string } }): KinoServer<Socket> =>
+  const listen = (where: { hostname: string; port: number; tls?: { cert: string; key: string } }, isLan = false): KinoServer<Socket> =>
     Kino.serve<Socket>({
       ...where,
       // Kinoko Lab: a page anyone may load (it holds nothing); it pairs like any device to see agents.
@@ -194,6 +345,27 @@ export function serve(opts: ServeOptions): { server: KinoServer<Socket>; lan?: K
       async fetch(req, srv) {
         const url = new URL(req.url);
         if (url.pathname === "/v1/health") return Response.json({ name: "kinoko", version: opts.version, protocol: PROTOCOL });
+        if (url.pathname === "/api/hub/status") {
+          return Response.json({
+            ok: true,
+            pid: process.pid,
+            uptimeMs: Date.now() - startedAt,
+            dbAvailable: isNativeDbAvailable(),
+            wsEnabled: typeof srv?.upgrade === "function",
+          });
+        }
+        if (url.pathname === "/ws" || url.pathname === "/ws/sessions") {
+          if (isLan) {
+            const lanToken = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? url.searchParams.get("token") ?? "";
+            const lanDevice = await opts.devices.check(lanToken);
+            if (lanDevice === undefined) return Response.json({ error: "not paired: scan the code from `kinoko serve pair`" }, { status: 401 });
+          }
+          if (typeof srv?.upgrade !== "function") {
+            return Response.json({ error: "WebSocket upgrade not supported" }, { status: 501 });
+          }
+          if (srv.upgrade(req, { data: { kind: "pubsub", topics: [] } })) return undefined;
+          return Response.json({ error: "expected a WebSocket" }, { status: 400 });
+        }
         if (url.pathname === "/v1/pair" && req.method === "POST") {
           const now = Date.now();
           failures = failures.filter((t) => now - t < 60_000);
@@ -211,7 +383,7 @@ export function serve(opts: ServeOptions): { server: KinoServer<Socket>; lan?: K
         const device = await opts.devices.check(token);
         if (device === undefined) return Response.json({ error: "not paired: scan the code from `kinoko serve pair`" }, { status: 401 });
         if (url.pathname === "/v1/ws") {
-          if (srv.upgrade(req, { data: { device, attached: new Set<string>() } })) return undefined;
+          if (typeof srv?.upgrade === "function" && srv.upgrade(req, { data: { kind: "device", device, attached: new Set<string>() } })) return undefined;
           return Response.json({ error: "expected a WebSocket" }, { status: 400 });
         }
         if (url.pathname === "/v1/agents") return Response.json({ agents: agents.list() });
@@ -230,36 +402,56 @@ export function serve(opts: ServeOptions): { server: KinoServer<Socket>; lan?: K
         idleTimeout: 120,
         sendPings: true,
         open(ws) {
-          sockets.add(ws);
-          log(`${ws.data.device.name} connected`);
-          send(ws, { type: "hello", version: opts.version, protocol: PROTOCOL, device: { id: ws.data.device.id, name: ws.data.device.name }, agents: agents.list(), ...(lan ? { lan } : {}), ...(opts.profile?.() ? { profile: opts.profile() } : {}) });
+          if (ws.data.kind === "pubsub") {
+            pubsubSockets.add(ws as KinoServerWebSocket<PubSubSocket>);
+            send(ws, { type: "welcome", protocol: PROTOCOL, version: opts.version });
+            return;
+          }
+          const deviceWs = ws as KinoServerWebSocket<DeviceSocket>;
+          sockets.add(deviceWs);
+          log(`${deviceWs.data.device.name} connected`);
+          send(deviceWs, { type: "hello", version: opts.version, protocol: PROTOCOL, device: { id: deviceWs.data.device.id, name: deviceWs.data.device.name }, agents: agents.list(), ...(lan ? { lan } : {}), ...(opts.profile?.() ? { profile: opts.profile() } : {}) });
         },
         message(ws, raw) {
+          if (ws.data.kind === "pubsub") {
+            handleHubWsMessage(ws as KinoServerWebSocket<PubSubSocket>, raw);
+            return;
+          }
+          const deviceWs = ws as KinoServerWebSocket<DeviceSocket>;
           let msg: Incoming;
           try {
             msg = JSON.parse(String(raw)) as Incoming;
           } catch {
-            send(ws, { type: "error", detail: "not JSON" });
+            send(deviceWs, { type: "error", detail: "not JSON" });
             return;
           }
-          handle(ws, msg).catch((e: unknown) => send(ws, { type: "error", id: msg.id, detail: e instanceof Error ? e.message : String(e) }));
+          handle(deviceWs, msg).catch((e: unknown) => send(deviceWs, { type: "error", id: msg.id, detail: e instanceof Error ? e.message : String(e) }));
         },
         close(ws) {
-          sockets.delete(ws);
-          log(`${ws.data.device.name} disconnected`);
+          if (ws.data.kind === "pubsub") {
+            const pubWs = ws as KinoServerWebSocket<PubSubSocket>;
+            for (const topic of pubWs.data.topics) {
+              if (typeof pubWs.unsubscribe === "function") pubWs.unsubscribe(topic);
+            }
+            pubsubSockets.delete(pubWs);
+            return;
+          }
+          const deviceWs = ws as KinoServerWebSocket<DeviceSocket>;
+          sockets.delete(deviceWs);
+          log(`${deviceWs.data.device.name} disconnected`);
         },
       },
     });
 
-  const server = listen({ hostname: opts.host ?? "127.0.0.1", port: opts.port });
-  let lanServer: KinoServer<Socket> | undefined;
+  server = listen({ hostname: opts.host ?? "127.0.0.1", port: opts.port }, false);
   if (opts.lan) {
     try {
-      lanServer = listen({ hostname: opts.lan.host ?? "0.0.0.0", port: opts.lan.port, tls: { cert: opts.lan.identity.cert, key: opts.lan.identity.key } });
+      lanServer = listen({ hostname: opts.lan.host ?? "0.0.0.0", port: opts.lan.port, tls: { cert: opts.lan.identity.cert, key: opts.lan.identity.key } }, true);
     } catch (e) {
       log(`the local network: cannot listen on port ${opts.lan.port} (${e instanceof Error ? e.message : String(e)})`);
     }
   }
+  activePublishers.add(publishHub);
 
   // Terminals linking in are a bonus: a socket that cannot be opened (a path too long for one,
   // a read-only home) leaves the phone side working, and says so.
@@ -282,7 +474,10 @@ export function serve(opts: ServeOptions): { server: KinoServer<Socket>; lan?: K
     },
     /** Said to every device connected (the profile changed). */
     announce: broadcast,
+    /** Publish an event over the `/ws` pub/sub bus. */
+    broadcastHubEvent: publishHub,
     stop: () => {
+      activePublishers.delete(publishHub);
       agents.stopAll();
       links?.stop();
       void server.stop(true);
