@@ -4,10 +4,9 @@ import type { Provider } from "./types.ts";
 import { isLocal, listModels, openaiCompat } from "./providers/openai-compat.ts";
 import { Agent } from "./loop.ts";
 import type { AgentEvent } from "./agent-events.ts";
-import { Session, findSession, latestSession } from "./session.ts";
-import { readdirSync, rmSync } from "node:fs";
-import { rm } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { Session, findDbSession, findSession, isNativeDbAvailable, latestDbSession, latestSession } from "./session.ts";
+import type { SessionOptions } from "./session.ts";
+import { basename, join } from "node:path";
 import { Extensions } from "./ext.ts";
 import { extensionName, loadExtensions, loadOne } from "./ext-load.ts";
 import { EXTENSIONS, SKILLS, catalog } from "./catalog.ts";
@@ -114,7 +113,7 @@ if (process.argv[2] === "memory") {
   process.exit(await runMemoryCommand(process.argv.slice(3)));
 }
 
-const { prompt, flags, resume, session: sessionId, mode: askedMode, explicitMode, noServe, ephemeral } = parseArgs(process.argv.slice(2));
+const { prompt, flags, resume, session: sessionId, mode: askedMode, explicitMode, noServe, ephemeral, plainDb, dbPath } = parseArgs(process.argv.slice(2));
 // No prompt and no explicit mode: the interactive one, if there is a terminal to draw on.
 const mode = explicitMode || prompt !== undefined ? askedMode : process.stdin.isTTY ? "tui" : "print";
 const tui = mode === "tui";
@@ -175,13 +174,34 @@ if (noModel) config.model = "";
 
 // Sessions are kept per directory: `--session <id>` (or a unique prefix) is looked up in this
 // directory's sessions only, `--continue` takes its newest one.
-const previous = sessionId !== undefined ? findSession(cwd, sessionId) : resume ? latestSession(cwd) : undefined;
+const sessionStoreOpts: Partial<SessionOptions> = ephemeral
+  ? { ephemeral: true, ...(plainDb ? { dbMode: "plain" } : {}) }
+  : dbPath !== undefined || plainDb || process.env.KINOKO_DB === "1"
+    ? {
+        store: "auto",
+        ...(dbPath !== undefined ? { dbPath } : {}),
+        ...(plainDb ? { dbMode: "plain" } : {}),
+        migrateJsonl: true,
+      }
+    : {};
+const preferDbLookup =
+  !ephemeral &&
+  isNativeDbAvailable() &&
+  (process.env.KINOKO_DB === "1" || dbPath !== undefined || plainDb);
+const previous =
+  sessionId !== undefined
+    ? (preferDbLookup ? await findDbSession(cwd, sessionId, sessionStoreOpts) : undefined) ?? findSession(cwd, sessionId)
+    : resume
+      ? (preferDbLookup ? await latestDbSession(cwd, sessionStoreOpts) : undefined) ?? latestSession(cwd)
+      : undefined;
 if (sessionId !== undefined && previous === undefined) {
   process.stderr.write(`no session "${sessionId}" in ${cwd}: sessions are kept per directory, run kinoko where you started it\n`);
   process.exit(1);
 }
 // `let`: /new starts another one (the prompt below reads the current one's date).
-let session = previous ? await Session.load(previous) : await Session.create({ cwd, model: config.model });
+let session = previous
+  ? await Session.load(previous, sessionStoreOpts)
+  : await Session.open({ cwd, model: config.model, ...sessionStoreOpts });
 if (previous && !tui) process.stderr.write(`[resumed ${session.meta.id}]\n`);
 
 // Everything the prompt needs is read once here: the date is frozen and the context never
@@ -365,24 +385,26 @@ if (tui) {
     resumeSession: async (path) => {
       // Another of this directory's sessions, in place of this one: the model in use stays.
       const last = session;
-      session = await Session.load(path);
+      session = await Session.load(path, sessionStoreOpts);
       skills = await discoverSkills(cwd);
       tracker.reset();
       agent.restart(session);
       await restoreTracker(agent.messages, cwd);
-      if (last.empty) await rm(last.path, { force: true });
+      if (last.empty) await last.deleteIfEmpty();
+      last.close();
       return { session, intro: startupPanel({ context, skills, extensions: [...loadedExtensions], version: VERSION, profile: await profileLine(), ...(await faceOf()), integrations: await integrationsLine() }) };
     },
     newSession: async () => {
       // A new conversation: a new session file, the skills read again (installed ones join the
       // prompt), and no file counts as read until the model reads it in this conversation.
       const last = session;
-      session = await Session.create({ cwd, model: agent.model });
+      session = await Session.open({ cwd, model: agent.model, ...sessionStoreOpts });
       skills = await discoverSkills(cwd);
       tracker.reset();
       agent.restart(session);
       // The last one: deleted when nothing was said in it (as on quit), else how to come back to it.
-      if (last.empty) await rm(last.path, { force: true });
+      if (last.empty) await last.deleteIfEmpty();
+      last.close();
       const back = last.empty ? "" : `\n\n${ANSI.dim}the last session:${ANSI.reset} ${ANSI.cream}kinoko --session ${last.meta.id}${ANSI.reset}`;
       return { session, intro: startupPanel({ context, skills, extensions: [...loadedExtensions], version: VERSION, profile: await profileLine(), ...(await faceOf()), integrations: await integrationsLine() }) + back };
     },
@@ -448,11 +470,12 @@ if (tui) {
     apply: (kind, name, change) => (kind === "extensions" ? applyExtension(name, change) : applySkill(name, change)),
     newSession: async () => {
       const last = session;
-      session = await Session.create({ cwd, model: agent.model });
+      session = await Session.open({ cwd, model: agent.model, ...sessionStoreOpts });
       skills = await discoverSkills(cwd);
       tracker.reset();
       agent.restart(session);
-      if (last.empty) await rm(last.path, { force: true });
+      if (last.empty) await last.deleteIfEmpty();
+      last.close();
     },
     thinking: {
       current: () => profile,
@@ -558,12 +581,12 @@ function startupPanel(parts: { context: { path: string }[]; skills: { name: stri
  */
 function farewell(ended: Session): string {
   if (ended.empty) {
-    rmSync(ended.path, { force: true });
-    // And this directory's folder, when that session was all it held.
-    const folder = dirname(ended.path);
-    if (readdirSync(folder).length === 0) rmSync(folder, { recursive: true, force: true });
+    ended.deleteIfEmptySync();
+    ended.close();
     return "";
   }
+  ended.close();
+  if (ended.backend === "memory") return "";
   return `\n${ANSI.dim}resume this session with${ANSI.reset}  ${ANSI.cream}kinoko --session ${ended.meta.id}${ANSI.reset}\n`;
 }
 
