@@ -1,4 +1,4 @@
-/* oxlint-disable no-await-in-loop -- the agent loop is linear by design: one provider request at
+/* The agent loop is linear by design: one provider request at
    a time, tools and log appends in order. Parallelism here would be a bug, not a speed-up. */
 import type { AgentEvent, AppendKind, GuardKind, RunResult } from "./agent-events.ts";
 import { Approvals } from "./approvals.ts";
@@ -322,7 +322,7 @@ export class Agent {
       let looping = false;
       const guards = { text: new RepeatGuard(), thinking: new RepeatGuard() };
 
-      // oxlint-disable-next-line no-await-in-loop -- consume SSE frames sequentially to preserve message/tool-call ordering
+      // consume SSE frames sequentially to preserve message/tool-call ordering
       for await (const ev of this.#provider.stream(req)) {
         if (this.#abortController!.signal.aborted) {
           // Awaited: the partial message must reach the log (and the UI) before run_end.
@@ -477,7 +477,7 @@ export class Agent {
             await this.#push({ id: crypto.randomUUID(), role: "tool", content: NOT_RUN_FOR_STEER, toolCallId: tc.id }, "result");
             continue;
           }
-          // oxlint-disable-next-line no-await-in-loop -- sequential execution required so the next model request sees tool results in order
+          // sequential execution required so the next model request sees tool results in order
           const msg = await this.#runTool(tc, toolsCut.signal);
           const repeats = this.#calls.record(tc, msg.content);
           const failures = this.#calls.failures(tc, msg.content);
@@ -591,7 +591,7 @@ export class Agent {
       if (signal.aborted) {
         throw new Error("Aborted by user");
       }
-      // oxlint-disable-next-line no-await-in-loop -- sequential execution required so the next model request sees tool results in order
+      // sequential execution required so the next model request sees tool results in order
       const answer = await tool.run(tc.args, ctx);
       if (signal.aborted) {
         throw new Error("Aborted by user");

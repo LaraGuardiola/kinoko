@@ -2,7 +2,6 @@ import { DEFAULTS, loadConfig, loadSavedModels, loadSavedThinking, removeModel, 
 import type { SavedModel } from "./config.ts";
 import type { Provider } from "./types.ts";
 import { isLocal, listModels, openaiCompat } from "./providers/openai-compat.ts";
-import { anthropic, modelInfo } from "./providers/anthropic.ts";
 import { Agent } from "./loop.ts";
 import type { AgentEvent } from "./agent-events.ts";
 import { Session, findSession, latestSession } from "./session.ts";
@@ -143,14 +142,6 @@ if (prompt !== undefined && prompt.startsWith("/")) {
   process.exit(0);
 }
 
-if (config.provider === "anthropic") {
-  // Values still at the generic defaults take the provider's and the model's own.
-  if (config.baseUrl === DEFAULTS.baseUrl) config.baseUrl = "https://api.anthropic.com";
-  if (!config.apiKey) config.apiKey = process.env.ANTHROPIC_API_KEY ?? "";
-  const info = modelInfo(config.model);
-  if (info && config.contextWindow === DEFAULTS.contextWindow) config.contextWindow = info.contextWindow;
-  if (info && config.maxOutputTokens === DEFAULTS.maxOutputTokens) config.maxOutputTokens = Math.min(info.maxOutput, 64_000);
-}
 // Nothing set up (no config.json or flag names a model, endpoint or key): the model last added in
 // /models, so what is set up from the TUI holds from then on. Nothing there either: the TUI starts
 // without a model and leads to /models; the other modes cannot, and say how.
@@ -221,7 +212,7 @@ let configured: SavedModel = {
 };
 const saved = await loadSavedModels();
 const connect = (entry: SavedModel): Provider =>
-  (entry.provider === "anthropic" ? anthropic : openaiCompat)({ ...providerOptions, baseUrl: entry.baseUrl, apiKey: entry.apiKey });
+  openaiCompat({ ...providerOptions, baseUrl: entry.baseUrl, apiKey: entry.apiKey });
 // A resumed session starts with the model it last switched to (endpoint and window too), not the default.
 const start = resumeModel(session.model, [configured, ...saved]) ?? configured;
 // The engine takes a thinking budget: a configured one says so, and local engines (llama.cpp, Strata) do.
@@ -229,7 +220,7 @@ const budgets = config.thinkingBudget !== undefined || isLocal(start.baseUrl);
 // A local server's live /v1/models (or /props) knows the real allocated n_ctx (e.g. 262,144 instead
 // of the 128k default when config.json omitted contextWindow or the server restarted larger/smaller).
 let liveWindow: number | undefined;
-if (!noModel && start.provider !== "anthropic" && flags.contextWindow === undefined && isLocal(start.baseUrl)) {
+if (!noModel && flags.contextWindow === undefined && isLocal(start.baseUrl)) {
   const listed = await listModels(start.baseUrl, start.apiKey, AbortSignal.timeout(1_500)).catch(() => []);
   liveWindow = listed.find((s) => s.id === start.model)?.contextWindow;
   if (liveWindow && start === configured) configured.contextWindow = liveWindow;

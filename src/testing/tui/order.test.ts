@@ -2,7 +2,6 @@ import { expect, test, describe } from "kino:test";
 import { App } from "../../tui/app.ts";
 
 // The fake streams below pace themselves one frame at a time on purpose: the order is the test.
-/* oxlint-disable no-await-in-loop */
 
 const CSI = new RegExp(`^${String.fromCharCode(27)}\\[([0-9;?]*)([A-Za-z])`);
 const noop = (): void => undefined;

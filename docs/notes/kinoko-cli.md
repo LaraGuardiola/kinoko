@@ -21,7 +21,7 @@ Kebab-case and camelCase both work. Unknown keys are dropped, not applied.
 
 | flag | what it does |
 | --- | --- |
-| `--provider <name>` | `openai-compat` (default) or `anthropic` (config key `provider`). |
+| `--provider <name>` | `openai-compat` (default, config key `provider`). |
 | `--base-url <url>` | provider endpoint (config key `baseUrl`). |
 | `--api-key <key>` | API key; falls back to `$KINOKO_API_KEY`, then to config files. Missing means exit 1. |
 | `--model <name>` | model id to send to the provider. |
@@ -50,7 +50,7 @@ One object per line in, one per line out. `steer`, `follow_up` and `abort` work 
 | --- | --- |
 | `kino run src/main.ts --tui` | run from source without building. |
 | `kino run build` | compile to `kinoko-out/kinoko`. |
-| `kino run lint` | `oxlint --deny-warnings`. |
+| `kino run lint` | `kino-lint src` (`mycelium lint`). |
 | `kino run typecheck` | `tsc --noEmit` and the Lab page's `tsc --noEmit -p src/serve/lab`. |
 | `kino test src/testing` | run the `*.test.ts` files. |
 | `kino run check` | lint + `tsc --noEmit` + `tsc --noEmit -p src/serve/lab` + tests, all must pass clean. |

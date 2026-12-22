@@ -124,7 +124,7 @@ describe("saved models", () => {
     await setDefaultModel({ model: "new", baseUrl: "http://b/v1", apiKey: "" }, HOME);
     expect(await Kino.file(`${HOME}/.kinoko/config.json`).json()).toEqual({ model: "new", baseUrl: "http://b/v1", apiKey: "", maxTurns: 9 });
     if (process.platform !== "win32") expect(statSync(`${HOME}/.kinoko/config.json`).mode & 0o777).toBe(0o600);
-    await setDefaultModel({ model: "x", baseUrl: "http://c/v1", apiKey: "", contextWindow: 8000, provider: "anthropic" }, `${HOME}/fresh`);
-    expect(await Kino.file(`${HOME}/fresh/.kinoko/config.json`).json()).toEqual({ model: "x", baseUrl: "http://c/v1", apiKey: "", provider: "anthropic", contextWindow: 8000 });
+    await setDefaultModel({ model: "x", baseUrl: "http://c/v1", apiKey: "", contextWindow: 8000, provider: "openai-compat" }, `${HOME}/fresh`);
+    expect(await Kino.file(`${HOME}/fresh/.kinoko/config.json`).json()).toEqual({ model: "x", baseUrl: "http://c/v1", apiKey: "", provider: "openai-compat", contextWindow: 8000 });
   });
 });

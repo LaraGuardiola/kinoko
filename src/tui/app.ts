@@ -335,7 +335,7 @@ export class App {
     this.#scrollback.defer(async () => {
       for (const image of images) {
         try {
-          // oxlint-disable-next-line no-await-in-loop -- pictures must print in their order
+          // pictures must print in their order
           const prepared = await prepareImage(image, this.#imageTarget());
           this.#scrollback.printImageNow(prepared, this.#scrollback.printedAny);
         } catch {

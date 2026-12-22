@@ -1,0 +1,14 @@
+{
+  "lint": {
+    "rules": {
+      "no-unused-vars": "off",
+      "no-non-null-assertion": "off",
+      "no-unnecessary-boolean-literal-compare": "off",
+      "no-shadow": "off",
+      "no-empty-function": "off",
+      "consistent-return": "off",
+      "prefer-template": "off",
+      "no-explicit-any": "off"
+    }
+  }
+}

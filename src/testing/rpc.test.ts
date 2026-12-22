@@ -24,7 +24,7 @@ function scripted(turns: StreamEvent[][], pace = 20): { stream: (req: { signal: 
       for (const ev of events) {
         if (req.signal.aborted) return;
         yield ev;
-        // oxlint-disable-next-line no-await-in-loop -- the fake engine streams on purpose
+        // the fake engine streams on purpose
         if (ev.type !== "done") await new Promise((r) => setTimeout(r, pace));
       }
     },
@@ -54,7 +54,7 @@ function rig(turns: StreamEvent[][], tools: Tool[] = [], pace = 20): Rig {
     events: () => lines.filter((l) => l.type === "event").map((l) => l.event?.type ?? "?"),
     replies: () => lines.filter((l) => l.type !== "event") as RpcReply[],
     settle: async () => {
-      // oxlint-disable-next-line no-await-in-loop -- polling is the point
+      // polling is the point
       for (let i = 0; i < 60 && agent.state === "running"; i++) await new Promise((r) => setTimeout(r, 5));
     },
   };
@@ -163,7 +163,7 @@ describe("rpc mode", () => {
     const rpc = new Rpc({ agent, model: "m", session: "s-9", cwd: "/p", write: (text) => lines.push(...parse(text)) });
     const img = { mime: "image/png", data: "QUJD" };
     rpc.handle(JSON.stringify({ type: "prompt", text: "what is this?", images: [img, { bad: 1 }] }));
-    // oxlint-disable-next-line no-await-in-loop -- polling is the point
+    // polling is the point
     for (let i = 0; i < 60 && agent.state === "running"; i++) await new Promise((r) => setTimeout(r, 5));
     rpc.handle(JSON.stringify({ type: "get_messages", id: "m" }));
     rpc.handle(JSON.stringify({ type: "get_state", id: "s" }));
@@ -223,14 +223,14 @@ describe("rpc approve", () => {
     rpc.handle(JSON.stringify({ type: "prompt", text: "go" }));
     let request: { id?: string } | undefined;
     for (let i = 0; i < 100 && request === undefined; i++) {
-      // oxlint-disable-next-line no-await-in-loop -- polling for the event is the point
+      // polling for the event is the point
       await new Promise((r) => setTimeout(r, 2));
       request = lines.find((l) => l.event?.type === "approval_request")?.event as { id?: string } | undefined;
     }
     rpc.handle(JSON.stringify({ type: "approve", id: "x" }));
     rpc.handle(JSON.stringify({ type: "approve", id: "a1", request: request?.id, allow: true }));
     rpc.handle(JSON.stringify({ type: "approve", id: "a2", request: request?.id, allow: false }));
-    // oxlint-disable-next-line no-await-in-loop -- polling is the point
+    // polling is the point
     for (let i = 0; i < 60 && agent.state === "running"; i++) await new Promise((r) => setTimeout(r, 5));
     expect(lines.find((l) => l.id === "x")?.detail).toBe("approve needs request and allow");
     expect(lines.find((l) => l.id === "a1")).toMatchObject({ type: "ok", text: "allowed" });

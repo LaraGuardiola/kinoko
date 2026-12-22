@@ -52,7 +52,7 @@ async function requested(events: AgentEvent[], nth = 0): Promise<string> {
     const asks = events.filter((e) => e.type === "approval_request");
     const ask = asks[nth];
     if (ask?.type === "approval_request") return ask.id;
-    // oxlint-disable-next-line no-await-in-loop -- polling for the event is the point
+    // polling for the event is the point
     await new Promise((r) => setTimeout(r, 2));
   }
   throw new Error("no approval_request");

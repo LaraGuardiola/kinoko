@@ -73,7 +73,7 @@ async function setup(list: AgentInfo[], settings: Partial<TelegramSettings> = {}
 const texts = (): string[] => tg.calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
 
 async function until(check: () => boolean): Promise<void> {
-  // oxlint-disable-next-line no-await-in-loop -- polling is the point
+  // polling is the point
   for (let i = 0; i < 200 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
   expect(check()).toBe(true);
 }

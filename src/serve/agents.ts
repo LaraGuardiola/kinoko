@@ -80,7 +80,7 @@ export function lineQueue(): { push: (line: string) => void; end: () => void; li
         for (;;) {
           while (queue.length > 0) yield queue.shift() ?? "";
           if (done) return;
-          // oxlint-disable-next-line no-await-in-loop -- a stream waits for its next line
+          // a stream waits for its next line
           await new Promise<void>((resolve) => (wake = resolve));
         }
       },

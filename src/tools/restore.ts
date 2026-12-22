@@ -64,10 +64,10 @@ export async function restoreTracker(messages: Message[], cwd: string): Promise<
   for (const [path, content] of known) {
     if (content === undefined) continue;
     const file = Kino.file(path);
-    // oxlint-disable-next-line no-await-in-loop -- a handful of small files, once, at resume
+    // a handful of small files, once, at resume
     const disk = await file.text().catch(() => undefined);
     if (disk === undefined || body(disk) !== body(content)) continue;
-    // oxlint-disable-next-line no-await-in-loop -- same pass
+    // same pass
     const st = await file.stat();
     tracker.record(path, { mtimeMs: st.mtimeMs, size: st.size, hash: hashOf(disk) });
     restored++;

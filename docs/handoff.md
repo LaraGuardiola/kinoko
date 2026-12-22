@@ -28,8 +28,7 @@ Each repo has its own AGENTS.md. kinoko-android: `./gradlew testDebugUnitTest as
 - **One branch at a time.** Finish, report, let them test, merge only when they say so
   (`--no-ff`, "Merge branch '<name>': <what>"), push main, then start the next. If they ask for
   several things at once, do the first and say what comes next.
-- **The test checklist**: the artifact "Kinoko: qué probar"
-  (https://claude.ai/artifact/2qHkcfc3vr5pQPWHfz23io), collection `items`, docs
+- **The test checklist**: the artifact "Kinoko: qué probar", collection `items`, docs
   `{order, n, group, kind, title, how, cmd, done, note}`. Add a row in the same turn as every fix or
   feature that needs their test (last one: n 75, order 157). `cmd` is ONLY what to paste into
   kinoko (the model runs whatever is in it); instructions go in `how`. Pin writes with

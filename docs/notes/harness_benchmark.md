@@ -28,7 +28,7 @@ gastó unas 2,8 veces más tokens de prompt y necesitó dos intervenciones tuyas
 
 | Comprobación | kinoko-bird | pi-bird |
 |---|---|---|
-| `bun run check` (tsc + oxlint + build) | ✅ 0 errores / 0 warnings | ✅ 0 errores / 0 warnings |
+| `bun run check` (tsc + lint + build) | ✅ 0 errores / 0 warnings | ✅ 0 errores / 0 warnings |
 | `bun run dev` sirve el juego | ✅ sí (`/dist/main.js` 200) | ❌ **no**: el HTML pide `/src/main.ts`, que da 404 (y aunque se sirviera sería TS crudo, que el navegador no ejecuta) |
 | `bun run start` sirve el juego | ❌ `/dist/main.js` da 404 (busca `dist/dist/main.js`) | ❌ JS y CSS dan 404, y `index.html` sale como `application/octet-stream` (la tabla MIME usa `".html"` pero busca `"html"`) |
 | La página se ve | ✅ menú | ❌ un overlay `#loading` con z-index 100 que nunca se quita (tapa el juego aunque se sirva bien) |
@@ -102,7 +102,7 @@ Los dos verificaron con curl, pero mal:
    casi todo el ×2,8. Ayuda que el `edit` de pi acepte un array de ediciones (`edits[1]` aparece en
    sus errores) y que la persona/tooling de pi empuje a agrupar.
 2. **Escribió todo sin compilar y lo arregló después:** del turno 50 al 128 son ~78 turnos de arreglar
-   errores de `tsc` y `oxlint`, uno por uno, con 80–100k de contexto cada uno. pi hizo lo mismo
+   errores de `tsc` y lint, uno por uno, con 80–100k de contexto cada uno. pi hizo lo mismo
    (escribió los 45 archivos y luego compiló), pero arregló 5–8 archivos por turno y salió del bucle
    en ~35 turnos.
 3. **Ojo con la contabilidad:** kinoko guarda `input` = prompt **total** (incluida la caché), mientras

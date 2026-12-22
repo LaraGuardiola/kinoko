@@ -25,23 +25,23 @@ describe("context discovery", () => {
   test("1. walks up to the root and returns instruction files ROOT-FIRST", async () => {
     rmSync(ROOT, { recursive: true, force: true });
     write(join(ROOT, "AGENTS.md"), "root rules\n");
-    write(join(ROOT, "mid/CLAUDE.md"), "mid rules\n");
+    write(join(ROOT, "mid/AGENTS.md"), "mid rules\n");
     write(join(ROOT, "mid/deep/AGENTS.md"), "deep rules\n");
     write(join(ROOT, "mid/deep/src/notes.md"), "not instructions\n");
 
     const fromDeep = await discoverContext(join(ROOT, "mid/deep/src"));
-    expect(underRoot(fromDeep)).toEqual(["AGENTS.md", "mid/CLAUDE.md", "mid/deep/AGENTS.md"]);
+    expect(underRoot(fromDeep)).toEqual(["AGENTS.md", "mid/AGENTS.md", "mid/deep/AGENTS.md"]);
     // The root file is the most general, so it is always first.
     expect(underRoot(fromDeep)[0]).toBe("AGENTS.md");
 
     // Starting higher up drops the deeper files.
-    expect(underRoot(await discoverContext(join(ROOT, "mid")))).toEqual(["AGENTS.md", "mid/CLAUDE.md"]);
+    expect(underRoot(await discoverContext(join(ROOT, "mid")))).toEqual(["AGENTS.md", "mid/AGENTS.md"]);
   });
 
-  test("2. AGENTS.md wins over CLAUDE.md in the same directory", async () => {
+  test("2. only AGENTS.md is read per directory and trailing newlines are trimmed", async () => {
     rmSync(ROOT, { recursive: true, force: true });
     write(join(ROOT, "AGENTS.md"), "agents\n");
-    write(join(ROOT, "CLAUDE.md"), "claude\n");
+    write(join(ROOT, "README.md"), "not instructions\n");
     const found = await discoverContext(ROOT);
     expect(underRoot(found)).toEqual(["AGENTS.md"]);
     expect(found.find((f) => f.path === join(ROOT, "AGENTS.md"))!.body).toBe("agents"); // trailing newline trimmed, so blocks never double-space

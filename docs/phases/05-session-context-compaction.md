@@ -8,8 +8,7 @@ Read first: AGENTS.md, docs/PROGRESS.md, docs/interruption.md, src/loop.ts.
   Functions: create, append, load (resume), activeBranch(). The Agent appends every message as it is
   finalized, including aborted ones and synthetic "Aborted by user" results.
   `--continue` flag resumes the latest session.
-- `src/context.ts`: walk from cwd up to the filesystem root collecting AGENTS.md (fallback CLAUDE.md in the
-  same dir), emit ROOT-FIRST wrapped as <ctx path="...">...</ctx>. Also scan ./.agents/skills/*/SKILL.md
+- `src/context.ts`: walk from cwd up to the filesystem root collecting AGENTS.md, emit ROOT-FIRST wrapped as <ctx path="...">...</ctx>. Also scan ./.agents/skills/*/SKILL.md
   and ~/.agents/skills/*/SKILL.md: parse YAML frontmatter (name, description only) and emit an XML
   index. The model loads skill bodies with the normal `read` tool; do NOT add a skill tool.
 - `src/prompt.ts`: builds the system prompt (persona, tool list, 3-5 short guidelines, context blocks,

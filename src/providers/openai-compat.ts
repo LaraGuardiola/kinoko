@@ -156,7 +156,7 @@ export function openaiCompat(opts: OpenAiCompatOptions): Provider {
 
       try {
         for (;;) {
-          // oxlint-disable-next-line eslint/no-await-in-loop -- SSE frames must be consumed in order.
+          // SSE frames must be consumed in order.
           const step = await reader.read();
           if (step.done) break;
           for (const payload of parser.push(decoder.decode(step.value, { stream: true }))) {

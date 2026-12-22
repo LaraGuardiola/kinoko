@@ -76,7 +76,7 @@ async function chat(body: Record<string, unknown>, abortAfterMs = 0): Promise<Pr
 
   try {
     for (;;) {
-      // oxlint-disable-next-line no-await-in-loop -- SSE frames must be read in order
+      // SSE frames must be read in order
       const step = await reader.read();
       if (step.done) break;
       if (firstByteMs < 0 && step.value.length > 0) firstByteMs = performance.now() - started;

@@ -1,20 +1,20 @@
 {
   "name": "kinoko",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {
     "start": "kino run src/main.ts",
     "build": "kino build --compile --outfile kinoko-out/kinoko src/main.ts",
-    "lint": "oxlint --deny-warnings",
+    "lint": "kino-lint src",
+    "fmt": "kino fmt --check src",
     "typecheck": "tsc --noEmit && tsc --noEmit -p src/serve/lab",
     "test": "kino test src/testing",
-    "check": "oxlint --deny-warnings && tsc --noEmit && tsc --noEmit -p src/serve/lab && kino test src/testing"
+    "check": "kino-lint src && tsc --noEmit && tsc --noEmit -p src/serve/lab && kino test src/testing"
   },
   "devDependencies": {
     "@types/node": "^26.6.4",
-    "oxlint": "^1.0.0",
     "typescript": "^5.6.0"
   }
 }

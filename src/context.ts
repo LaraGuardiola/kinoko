@@ -18,7 +18,7 @@ export interface SkillEntry {
   description: string;
 }
 
-const INSTRUCTION_FILES = ["AGENTS.md", "CLAUDE.md"] as const;
+const INSTRUCTION_FILES = ["AGENTS.md"] as const;
 const SKILLS_REL = ".agents/skills";
 
 /**
@@ -30,7 +30,7 @@ export async function discoverContext(cwd: string): Promise<ContextFile[]> {
   return perLevel.filter((f) => f !== undefined).toReversed();
 }
 
-/** The one instruction file of a directory: AGENTS.md, else CLAUDE.md. */
+/** The instruction file of a directory: AGENTS.md. */
 async function instructionOf(dir: string): Promise<ContextFile | undefined> {
   const found = await Promise.all(
     INSTRUCTION_FILES.map(async (name) => {

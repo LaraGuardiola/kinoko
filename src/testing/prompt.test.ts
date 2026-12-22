@@ -63,10 +63,10 @@ describe("system prompt", () => {
     expect(modelName("/home/u/Downloads/Qwen3.6-35B-A3B-Q4_K_M.gguf")).toBe("Qwen3.6-35B-A3B-Q4_K_M");
     expect(modelName("/m/Qwen3.8-Flash-IQ1_M-00001-of-00002.gguf")).toBe("Qwen3.8-Flash-IQ1_M");
     expect(modelName("C:\\models\\phi.GGUF")).toBe("phi");
-    expect(modelName("claude-opus-5-5")).toBe("claude-opus-5-5");
+    expect(modelName("gpt-4o-mini")).toBe("gpt-4o-mini");
     expect(modelName("qwen3.8-flash-next-coder-iq1_m-120k")).toBe("qwen3.8-flash-next-coder-iq1_m-120k");
     // A model switch changes only the date/model block.
-    const other = buildSystemPrompt({ ...INPUT, model: "claude-opus-5-5" }).split("\n\n");
+    const other = buildSystemPrompt({ ...INPUT, model: "gpt-4o-mini" }).split("\n\n");
     const differing = buildSystemPrompt(INPUT).split("\n\n").filter((block, i) => block !== other[i]);
     expect(differing).toHaveLength(1);
   });

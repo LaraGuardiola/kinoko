@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.6.0
+
+100% Kino ecosystem tooling, a native Post-Quantum encrypted `kino:db` storage layer, and a clean OpenAI-compatible core.
+
+### 100% Kino Ecosystem
+- Replaced `oxlint` and `.oxlintrc.json` with native `kino-lint` (`mycelium lint`, configured via
+  `kino.json`), added the `fmt` script (`kino fmt --check src`), and updated CI workflows to run
+  pure Kino checks.
+- Synced the full `src/kino.d.ts` ambient declarations (including `kino:db`, `kino:pq`,
+  `Kino.Database`, `Kino.pq`, `Kino.Image`, and `Mycelium`) and validated compatibility with
+  **Mycelium AOT** (`mycelium build`).
+
+### Native Encrypted Database Layer (`src/db/`)
+- Added the `KinokoDB` storage layer on `kino:db` with Post-Quantum `X25519-ML-KEM-768` +
+  `AES-256-GCM` / `ChaCha20-Poly1305` page-level encryption, FTS5 full-text session search, hybrid
+  `vec_cosine` + FTS5 semantic memory, key rotation (`rekeyPq`), online `backup`, and idempotent
+  `.jsonl` migration (`src/db/migrate.ts`).
+- Added the ecosystem & Hub-First `kinoko serve` architecture and migration plan in
+  `docs/ecosystem-db-serve-plan.md`.
+
+### Clean OpenAI-Compatible Focus
+- Removed the legacy Anthropic `/v1/messages` provider (`src/providers/anthropic.ts`), the
+  `CLAUDE.md` discovery fallback (keeping `AGENTS.md` as the single instruction file), and
+  outdated provider references across code, tests, and documentation.
+
 ## 0.5.3
 
 Kinoko runs on Kino with TypeScript only: JesuScript and Bun support removed, plus live backend speed refresh.
@@ -292,7 +317,7 @@ to install.
 
 ### The agent
 - Six core tools (read, write, edit, bash, search, todo); everything else is an extension.
-- Any OpenAI-compatible endpoint (llama.cpp, Ollama, LM Studio, vLLM, hosted APIs) and Anthropic's.
+- Any OpenAI-compatible endpoint (llama.cpp, Ollama, LM Studio, vLLM, hosted APIs).
   No configuration needed: a first run leads to `/models`, where a provider is added by its URL and
   the model picked from what it serves; it is kept for the next start.
 - Interruption is first-class: Esc stops the model, a tool, a shell at once; steer while it works.

@@ -39,7 +39,7 @@ export async function saveUploads(dir: string, files: Upload[], now = new Date()
   for (const [i, file] of files.entries()) {
     const bytes = Buffer.from(file.data, "base64");
     const path = join(dir, `${stamp}${files.length > 1 ? `-${i + 1}` : ""}-${safeName(file.name)}`);
-    // oxlint-disable-next-line no-await-in-loop -- one file after the other, in the order sent
+    // one file after the other, in the order sent
     await Kino.write(path, bytes);
     saved.push({ path, size: bytes.length });
     if (file.mime && IMAGES.has(file.mime) && bytes.length <= IMAGE_MAX) images.push({ mime: file.mime, data: file.data });

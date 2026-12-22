@@ -86,7 +86,7 @@ describe("Kinoko Lab: the factory", () => {
     await ext.start("careful", (k) => k.on("tool_call", () => ({ ask: true, reason: "sure?" })));
     const { agent, factory, moves, events } = watch([call("echo", { text: "x" }), say("ok")], ext);
     const run = agent.prompt("go");
-    // oxlint-disable-next-line no-await-in-loop -- waiting for the call to reach the desk is the point
+    // waiting for the call to reach the desk is the point
     for (let i = 0; i < 100 && factory.approval === undefined; i++) await Kino.sleep(1);
     expect(tileOf(factory, "approval")).toEqual({ tone: "waiting", now: "waiting for you" });
     expect(factory.caption).toContain("careful asks you before echo runs");

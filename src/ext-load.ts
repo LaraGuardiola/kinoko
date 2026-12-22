@@ -44,7 +44,7 @@ export async function loadExtensions(k: Extensions, opts: LoadOptions): Promise<
     const path = paths[index];
     if (factory === null || path === undefined) continue;
     try {
-      // oxlint-disable-next-line no-await-in-loop -- factories run in load order on purpose
+      // factories run in load order on purpose
       await k.start(extensionName(path), factory);
       loaded.push(path);
     } catch (e) {

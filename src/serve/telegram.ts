@@ -169,14 +169,14 @@ export async function waitForPairing(api: Telegram, code: string, signal: AbortS
   const old = await api.getUpdates(-1, 0, signal);
   let offset = old.length > 0 ? (old.at(-1)?.update_id ?? 0) + 1 : undefined;
   for (;;) {
-    // oxlint-disable-next-line no-await-in-loop -- long polling: one request at a time
+    // long polling: one request at a time
     const updates = await api.getUpdates(offset, poll, signal);
     for (const u of updates) {
       offset = u.update_id + 1;
       const m = u.message;
       if (m?.chat.type === "private" && pairingCodeIn(m.text ?? "") === code) {
         // Confirms the update, so the bridge will not see it again.
-        // oxlint-disable-next-line no-await-in-loop -- once, on the way out of the loop
+        // once, on the way out of the loop
         await api.getUpdates(offset, 0, signal).catch(() => undefined);
         return m;
       }

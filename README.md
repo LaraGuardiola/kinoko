@@ -31,8 +31,8 @@ URL (a local llama.cpp, Ollama or LM Studio, no key; or an API and its key) and 
 models it serves. It is kept for the next start. Or write `~/.kinoko/config.json` (see [Config](#config)):
 
 ```
-echo '{ "provider": "anthropic", "model": "claude-opus-5-5" }' > ~/.kinoko/config.json
-export ANTHROPIC_API_KEY=sk-ant-...
+echo '{ "baseUrl": "https://api.openai.com/v1", "model": "gpt-4o-mini" }' > ~/.kinoko/config.json
+export KINOKO_API_KEY=sk-...
 ```
 
 ```
@@ -79,7 +79,7 @@ an `AbortSignal`, nothing blocks the event loop, and the keyboard always wins:
 | `Ctrl-O` | unfold the plan over the side column, scroll it with ↑↓ PgUp PgDn, Esc folds it (narrow window: prints it) | same |
 
 `Alt+Enter` is told apart from `Shift+Enter` only by terminals with the kitty keyboard protocol;
-elsewhere both send ESC+Enter, which kinoko reads as a newline (as Claude Code and pi do).
+elsewhere both send ESC+Enter, which kinoko reads as a newline (as pi does).
 
 The status line under the input shows the model, context use, tokens sent and generated, the cache hit
 rate and the cost. For an engine on this machine or the local network it also shows the engine's own
@@ -169,9 +169,9 @@ warning: when a setting seems to do nothing, check its spelling and type first.
 
 | key | default | what it does |
 | --- | --- | --- |
-| `provider` | `"openai-compat"` | `"openai-compat"` or `"anthropic"` |
+| `provider` | `"openai-compat"` | `"openai-compat"` |
 | `baseUrl` | `https://api.openai.com/v1` | the engine's endpoint |
-| `apiKey` | `$KINOKO_API_KEY` | (`$ANTHROPIC_API_KEY` for Anthropic) |
+| `apiKey` | `$KINOKO_API_KEY` | API key for hosted endpoints |
 | `model` | `"gpt-4o-mini"` | |
 | `contextWindow` | `128000` | compaction fires at `contextWindow - 16384` |
 | `maxOutputTokens` | `8192` | |
@@ -185,14 +185,6 @@ warning: when a setting seems to do nothing, check its spelling and type first.
 | `label` | the endpoint's host | the provider's name in `/models` |
 | `extensionsRepo` / `skillsRepo` | kinoko-extensions / kinoko-skills | where `/extensions` and `/skills` install from |
 | `projectExtensions` | `false` | load `./.kinoko/ext` too: code from the checked-out project runs at start (trust it first) |
-
-Anthropic: `"provider": "anthropic"` with a Console API key (`apiKey`, or `$ANTHROPIC_API_KEY`).
-`baseUrl`, `contextWindow` and `maxOutputTokens` left at their defaults come from
-`src/providers/models.json`; `reasoningEffort` maps to the model's effort.
-
-```json
-{ "provider": "anthropic", "model": "claude-opus-5-5", "reasoningEffort": "high" }
-```
 
 ## The six tools
 
@@ -250,8 +242,8 @@ export default function (k: Kinoko): void {
 ```
 
 A tool may answer `{ text, images }` instead of a string: the images (`{ mime, data }`, base64) go to
-the model with the result (Anthropic inside the tool_result; OpenAI-compatible engines, which take no
-images there, in a user message right after the results).
+the model with the result (OpenAI-compatible engines, which take no images in tool results,
+receive them in a user message right after the results).
 
 `registerRenderer(lang, render)` draws a fence of that language (```` ```mermaid ````) in the
 transcript: rows at most `width` wide, or undefined to show the source. It is called once the fence
@@ -335,7 +327,7 @@ output; Del twice stops a job. Esc never stops jobs (it stops the model); quitti
 output is kept in `~/.kinoko/jobs/`.
 
 The `delegate` extension uses them for other coding agents: "ask opencode to write the tests, then
-run them" starts opencode (or pi, Claude Code, Codex, another kinoko: whichever are installed) on
+run them" starts opencode (or pi, Codex, another kinoko: whichever are installed) on
 the task in the background; you watch it under ⚙ shells, and kinoko is woken with its answer.
 
 ## Your shell, inside kinoko
@@ -383,7 +375,7 @@ kinoko heard of the resize stay as the terminal left them.
 ## Development
 
 ```
-kino run check    # oxlint --deny-warnings && tsc checks && kino test src/testing
+kino run check    # kino-lint src && tsc checks && kino test src/testing
 kino run src/tui/demo.ts   # watch the region repaint while the editor stays live
 ```
 

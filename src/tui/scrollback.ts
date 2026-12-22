@@ -114,7 +114,7 @@ export class Scrollback {
         while (queue.length > 0) {
           const next = queue.shift()!;
           try {
-            // oxlint-disable-next-line no-await-in-loop -- queued prints must run in order
+            // queued prints must run in order
             await next();
           } catch {
             // A broken picture never stops the transcript.
