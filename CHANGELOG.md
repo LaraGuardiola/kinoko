@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.0
+
+Post-Quantum DB-backed sessions, semantic memory CLI & agent tools, and Hub-First WebSocket pub/sub in `kinoko serve` — compiled natively with **Mycelium AOT**.
+
+### Post-Quantum Database Sessions & CLI (`src/session.ts`, `src/db/cli.ts`)
+- Connected `Session` (`src/session.ts`) to `KinokoDB` (Post-Quantum `X25519-ML-KEM-768` + `AES-256-GCM` page encryption + FTS5) with `store: "auto" | "db" | "jsonl"`, `openDbSession`, `listDbSessions`, `searchSessions`, `syncSessionToDb`, lazy JSONL migration, and 100% backward-compatible JSONL fallback.
+- Added `kinoko db stats|migrate|rekey|backup|studio` and `kinoko memory search|save|list|delete` CLI subcommands, plus `--db <path>`, `--plain`, `--ephemeral`, `--no-serve`, and `--standalone` flags.
+- Added `memory_save` and `memory_search` agent tools (`src/tools/memory.ts`) with hybrid `vec_cosine` + FTS5 recall.
+
+### Hub-First `kinoko serve` & Real-Time WebSockets (`src/serve/`)
+- Added `src/serve/auto.ts` (`hubSocketPath`, `hubPidPath`, `isHubAlive`, `readHubState`/`writeHubState` for `~/.kinoko/hub.json` with `0600` permissions, `hubUrl`, and `ensureHubRunning`).
+- Added real-time RFC 6455 WebSocket pub/sub (`/ws` and `/ws/sessions`) and `GET /api/hub/status` to `src/serve/server.ts`, broadcasting live session and hub events via `Kino.serve` native pub/sub.
+- Synced `src/kino.d.ts` with Batch 9–10 Kino/Mycelium types (`WebSocket`, TLS 1.2/1.3, `Kino.serve` `routes`/streaming, `KinoFile extends Blob`, `kino:test`) and verified full native compilation with `mycelium build`.
+
 ## 0.6.0
 
 100% Kino ecosystem tooling, a native Post-Quantum encrypted `kino:db` storage layer, and a clean OpenAI-compatible core.

@@ -1640,3 +1640,7 @@ Deferred, for whenever a second wire format is actually needed:
 - Added `src/testing/db/ecosystem.test.ts`; verified `kino-lint`, `tsc`, `kino test src/testing`, and end-to-end `mycelium run src/main.ts db|memory` commands against a temporary `HOME`.
 - NOT done: full `Session` persistence migration (`src/session.ts` -> `KinokoDB`), automatic hub daemon spawn on TUI startup, and adding `memoryTools()` to `defaultTools()`.
 - Assumptions: `kino:db` requires Mycelium AOT (`mycelium run` / `mycelium build`), so V8 `kino test` imports `store.ts` lazily only when `Kino.Database` exists.
+
+## Release 0.7.0 — DONE
+- Done: Post-Quantum DB-backed sessions (`src/session.ts` ↔ `KinokoDB` with FTS5 + lazy JSONL migration + backward-compatible fallback), `kinoko db` / `kinoko memory` CLI subcommands (`src/db/cli.ts`), `memory_save` / `memory_search` tools (`src/tools/memory.ts`), Hub-First helpers (`src/serve/auto.ts` + `~/.kinoko/hub.json` + `ensureHubRunning`), real-time WebSocket pub/sub `/ws` + `GET /api/hub/status` (`src/serve/server.ts`), CLI flags (`--db`, `--plain`, `--ephemeral`, `--no-serve`, `--standalone`), synced `src/kino.d.ts` (Batch 9–10 types), compiled natively with Mycelium AOT (`mycelium build`).
+- Verification: `kino-lint src` (0 errors, 0 warnings), `tsc --noEmit` & `tsc --noEmit -p src/serve/lab` (0 errors), `kino test src/testing` (651 pass, 0 fail).
