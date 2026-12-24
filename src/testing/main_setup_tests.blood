@@ -1,0 +1,25 @@
+namespace kinoko;
+
+test "main setup: thinking profiles and config matching follow commands table" {
+    assert root_thinking_by_name("medium") is .Some(_)
+    assert root_thinking_by_name("nope") is .None
+    let cfg_high: core.Config = core.Config { reasoning_effort: .Some("high"), thinking_budget: .Some(0i64) }
+    assert root_thinking_from_config(cfg_high) == .Some("extreme")
+    let cfg_low: core.Config = core.Config { reasoning_effort: .Some("low"), thinking_budget: .None }
+    assert root_thinking_from_config(cfg_low) == .Some("low")
+    assert root_thinking_from_config(core.Config {}) is .None
+}
+
+test "main setup: routes pick memory, jsonl and db like store.session" {
+    let eph: store.session.SessionRouteOptions = root_route_options(true, false, .None, false)
+    assert eph.ephemeral
+    assert store.session.route_backend(eph) == store.session.SessionBackend.Memory
+    let jsonl: store.session.SessionRouteOptions = root_route_options(false, false, .None, false)
+    assert store.session.route_backend(jsonl) == store.session.SessionBackend.Jsonl
+    let db: store.session.SessionRouteOptions = root_route_options(false, true, .None, false)
+    assert db.db.native_db && store.session.route_backend(db) == store.session.SessionBackend.Db
+    let env_db: store.session.SessionRouteOptions = root_route_options(false, false, .None, true)
+    assert env_db.db.env_db && store.session.route_backend(env_db) == store.session.SessionBackend.Db
+    assert args_after(["a", "b", "c"], 1u64) == ["b", "c"]
+    assert args_after(["a"], 5u64) == []
+}

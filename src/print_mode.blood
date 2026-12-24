@@ -1,0 +1,59 @@
+/// Print mode event stream (src/main.ts `print(agent)`): answers on stdout, activity on stderr.
+namespace kinoko;
+
+priv fn print_stdout(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(text))?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn print_stderr(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn print_excerpt(text: str, max: u64) -> str {
+    if text.len <= max { text.clone() } else { text[0u64..max].clone() }
+}
+
+pub layer Events.Print(started_at: i64): agent.Events needs { std.sys.Stdio } {
+    fn emit(event: core.AgentEvent) {
+        match event {
+            .MessageDelta { delta } => print_stdout(delta),
+            .MessageEnd { message } => match message.thinking {
+                .Some(thinking) => print_stderr("[thinking] ${print_excerpt(thinking, 200u64)}\n"),
+                .None => (),
+            },
+            .ToolStart { call } => {
+                let args_json: str = if call.args.is_null() { "{}" } else { core.jsonx.stringify(call.args) }
+                let shown: str = print_excerpt(args_json, 160u64)
+                print_stderr("[tool] ${call.name} ${shown}\n")
+            },
+            .ToolEnd { call } => {
+                let _ = call
+                print_stderr("[tool done]\n")
+            },
+            .FirstToken { at } => {
+                let after: i64 = if at >= started_at { at - started_at } else { 0i64 }
+                print_stderr("[first token after ${after}ms]\n")
+            },
+            .Compacted { keep } => {
+                if keep >= 0i64 { print_stderr("[compacted: ${keep} messages kept verbatim]\n") }
+            },
+            .Retry { attempt, of, in_ms, error } => {
+                let secs: u64 = (in_ms + 500u64) / 1000u64
+                print_stderr("[${error} · retry ${attempt}/${of} in ${secs}s]\n")
+            },
+            .RunEnd { reason, detail, dropped } => {
+                let _ = dropped
+                let why: str = core.run_reason_name(reason)
+                match detail {
+                    .Some(d) => print_stderr("[${why}: ${d}]\n"),
+                    .None => print_stderr("[${why}]\n"),
+                }
+            },
+            _ => (),
+        }
+    }
+}

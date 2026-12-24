@@ -1,0 +1,169 @@
+namespace ktools;
+
+const TOOL_PROVIDERS_TEST: u64 = 0u64;
+
+test "read: line-numbered, offset/limit, binary refusal, long cut and multi-file" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        tracker_reset();
+        std.sys.Fs.make_dir_all("/r")?;
+        std.sys.Fs.write_atomic("/r/a.txt", "one\ntwo\nthree\n")?;
+        std.sys.Fs.write_atomic("/r/b.bin", "a\0b")?;
+        std.sys.Fs.write_atomic("/r/c.txt", "other\n")?;
+        let big_src: str = "";
+        for i in 0..100u64 {
+            for k in 0..1000u64 { big_src.push("x") };
+            big_src.push("\n")
+        };
+        std.sys.Fs.write_atomic("/r/big.txt", big_src)?;
+        scope {
+            let ctx: core.ToolContext = core.ToolContext { cwd: "/r", cancel: std.tasks.scope_token(), background: false };
+            let out: core.ToolResult = run_tool("read", core.jsonx.parse(r#"{"path":"a.txt"}"#)?, ctx);
+            assert out.ok && out.text == "1: one\n2: two\n3: three";
+            let paged: core.ToolResult = run_tool("read", core.jsonx.parse(r#"{"path":"a.txt","offset":2,"limit":1}"#)?, ctx);
+            assert paged.ok && paged.text == "2: two\n[lines 2-2 of 3; continue with offset=3]";
+            let tail: core.ToolResult = run_tool("read", core.jsonx.parse(r#"{"path":"a.txt","offset":3}"#)?, ctx);
+            assert tail.ok && tail.text == "3: three\n[lines 3-3 of 3]";
+            let bin: core.ToolResult = run_tool("read", core.jsonx.parse(r#"{"path":"b.bin"}"#)?, ctx);
+            assert !bin.ok && bin.text.starts_with("ERROR") && bin.text.contains("looks binary");
+            let long: core.ToolResult = run_tool("read", core.jsonx.parse(r#"{"path":"big.txt"}"#)?, ctx);
+            assert long.ok && long.text.len < 42_000u64;
+            assert long.text.contains("[lines 1-");
+            assert long.text.contains("of 100; continue with offset=");
+            let multi: core.ToolResult = run_tool("read", core.jsonx.parse(r#"{"path":"x","paths":["a.txt","c.txt","missing.txt"]}"#)?, ctx);
+            assert multi.ok;
+            assert multi.text.contains("=== a.txt ===\n1: one\n2: two\n3: three");
+            assert multi.text.contains("=== c.txt ===\n1: other");
+            assert multi.text.contains("=== missing.txt ===\nERROR: file not found: missing.txt");
+            assert multi.text.contains("\n\n=== c.txt ===");
+        }
+    }
+}
+
+test "read: image comes back as ToolResult with attached base64 image" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        tracker_reset();
+        std.sys.Fs.make_dir_all("/img")?;
+        let b64: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let png: Vec<u8> = std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)?;
+        std.sys.Fs.write_atomic("/img/px.png", png.view_of())?;
+        scope {
+            let ctx: core.ToolContext = core.ToolContext { cwd: "/img", cancel: std.tasks.scope_token(), background: false };
+            let res: core.ToolResult = run_tool("read", core.jsonx.parse(r#"{"path":"px.png"}"#)?, ctx);
+            assert res.ok;
+            assert res.text.contains("read image px.png (image/png");
+            assert res.text.contains("attached below");
+            assert res.images.len() == 1u64;
+            assert res.images[0].mime == "image/png";
+            assert res.images[0].data == b64
+        }
+    }
+}
+
+test "write: code panel, dirs, read-before-overwrite, changed-on-disk" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        tracker_reset();
+        std.sys.Fs.make_dir_all("/w")?;
+        scope {
+            let ctx: core.ToolContext = core.ToolContext { cwd: "/w", cancel: std.tasks.scope_token(), background: false };
+            let wr: core.ToolResult = run_tool("write", core.jsonx.parse(r#"{"path":"a.ts","content":"const a = 1;\n"}"#)?, ctx);
+            assert wr.ok && wr.text.contains("wrote 1 lines");
+            assert wr.code is .Some("const a = 1;\n");
+            let made: core.ToolResult = run_tool("write", core.jsonx.parse(r#"{"path":"sub/deep/new.txt","content":"hello"}"#)?, ctx);
+            assert made.ok && !made.text.contains("ERROR");
+            std.sys.Fs.write_atomic("/w/other.txt", "created outside the tracker")?;
+            let unread: core.ToolResult = run_tool("write", core.jsonx.parse(r#"{"path":"other.txt","content":"other"}"#)?, ctx);
+            assert !unread.ok && unread.text.contains("ERROR") && unread.text.contains("must read this file");
+            let rd: core.ToolResult = run_tool("read", core.jsonx.parse(r#"{"path":"sub/deep/new.txt"}"#)?, ctx);
+            assert rd.ok;
+            std.sys.Fs.write_atomic("/w/sub/deep/new.txt", "tampered")?;
+            let stale: core.ToolResult = run_tool("write", core.jsonx.parse(r#"{"path":"sub/deep/new.txt","content":"again"}"#)?, ctx);
+            assert !stale.ok && stale.text.contains("changed on disk")
+        }
+    }
+}
+
+test "edit: exact unique, aliases, whitespace preserved, read-before-edit" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        tracker_reset();
+        std.sys.Fs.make_dir_all("/e")?;
+        std.sys.Fs.write_atomic("/e/a.txt", "keep this\n  indented line  \nkeep this too\n")?;
+        scope {
+            let ctx: core.ToolContext = core.ToolContext { cwd: "/e", cancel: std.tasks.scope_token(), background: false };
+            let early: core.ToolResult = run_tool("edit", core.jsonx.parse(r#"{"path":"a.txt","edits":[{"old":"indented","new":"OUTDATED"}]}"#)?, ctx);
+            assert !early.ok && early.text.contains("must read");
+            let rd: core.ToolResult = run_tool("read", core.jsonx.parse(r#"{"path":"a.txt"}"#)?, ctx);
+            assert rd.ok;
+            let ok: core.ToolResult = run_tool("edit", core.jsonx.parse(r#"{"path":"a.txt","edits":[{"old":"indented","new":"OUTDATED"}]}"#)?, ctx);
+            assert ok.ok && !ok.text.contains("ERROR");
+            assert std.sys.Fs.read_text("/e/a.txt")? == "keep this\n  OUTDATED line  \nkeep this too\n";
+            assert ok.diff is .Some(_);
+
+            std.sys.Fs.write_atomic("/e/b.txt", "abc\n")?;
+            let alias: core.ToolResult = run_tool("edit", core.jsonx.parse(r#"{"path":"b.txt","edits":[{"old_text":"abc","new_text":"xyz"}]}"#)?, ctx);
+            assert !alias.ok;
+            let _ = run_tool("read", core.jsonx.parse(r#"{"path":"b.txt"}"#)?, ctx);
+            let alias2: core.ToolResult = run_tool("edit", core.jsonx.parse(r#"{"path":"b.txt","edits":[{"old_text":"abc","new_text":"xyz"}]}"#)?, ctx);
+            assert alias2.ok && std.sys.Fs.read_text("/e/b.txt")? == "xyz\n"
+        }
+    }
+}
+
+test "edit: missing key names edit/keys; not-found hints; ambiguous; overlap all-or-none" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        tracker_reset();
+        std.sys.Fs.make_dir_all("/e")?;
+        scope {
+            let ctx: core.ToolContext = core.ToolContext { cwd: "/e", cancel: std.tasks.scope_token(), background: false };
+            std.sys.Fs.write_atomic("/e/keys.txt", "alpha\nbeta\n")?;
+            let _ = run_tool("read", core.jsonx.parse(r#"{"path":"keys.txt"}"#)?, ctx);
+            let bad: core.ToolResult = run_tool("edit", core.jsonx.parse(r#"{"path":"keys.txt","edits":[{"old":"alpha","new":"A"},{"old":"beta","new2":"B"}]}"#)?, ctx);
+            assert !bad.ok && bad.text.contains("edit #2/2") && bad.text.contains("missing \"new\"");
+            assert bad.text.contains("new2") && bad.text.contains("no changes applied");
+            assert std.sys.Fs.read_text("/e/keys.txt")? == "alpha\nbeta\n";
+
+            std.sys.Fs.write_atomic("/e/f.txt", "alpha one\nbeta one\ngamma two\n")?;
+            let _ = run_tool("read", core.jsonx.parse(r#"{"path":"f.txt"}"#)?, ctx);
+            let diff: core.ToolResult = run_tool("edit", core.jsonx.parse(r#"{"path":"f.txt","edits":[{"old":"alpha","new":"A"},{"old":"beta  one\ngamma three","new":"X"}]}"#)?, ctx);
+            assert !diff.ok && diff.text.contains("edit #2/2");
+            assert diff.text.contains("First difference at old line 1 (file line 2)");
+            assert diff.text.contains("yours: \"beta  one\"");
+            assert diff.text.contains("file:  \"beta one\"");
+            assert std.sys.Fs.read_text("/e/f.txt")? == "alpha one\nbeta one\ngamma two\n";
+
+            let amb: core.ToolResult = run_tool("edit", core.jsonx.parse(r#"{"path":"f.txt","edits":[{"old":"one","new":"X"}]}"#)?, ctx);
+            assert !amb.ok && amb.text.contains("ambiguous") && amb.text.contains("matches 2 times");
+            let miss: core.ToolResult = run_tool("edit", core.jsonx.parse(r#"{"path":"f.txt","edits":[{"old":"zzz","new":"X"}]}"#)?, ctx);
+            assert !miss.ok && miss.text.contains("not found") && miss.text.contains("Nothing similar");
+            let near: core.ToolResult = run_tool("edit", core.jsonx.parse(r#"{"path":"f.txt","edits":[{"old":"beta  one\ngamma three","new":"X"}]}"#)?, ctx);
+            assert near.text.contains("Closest text (lines 2-3):\n2: beta one\n3: gamma two");
+
+            std.sys.Fs.write_atomic("/e/ov.txt", "abcdef\n")?;
+            let _ = run_tool("read", core.jsonx.parse(r#"{"path":"ov.txt"}"#)?, ctx);
+            let ov: core.ToolResult = run_tool("edit", core.jsonx.parse(r#"{"path":"ov.txt","edits":[{"old":"abc","new":"X"},{"old":"cde","new":"Y"}]}"#)?, ctx);
+            assert !ov.ok && ov.text.contains("edit #1/2 and edit #2/2 overlap") && ov.text.contains("no changes applied");
+            assert std.sys.Fs.read_text("/e/ov.txt")? == "abcdef\n";
+            let ok: core.ToolResult = run_tool("edit", core.jsonx.parse(r#"{"path":"ov.txt","edits":[{"old":"ef","new":"F"},{"old":"ab","new":"A"}]}"#)?, ctx);
+            assert ok.ok && ok.text.contains("2 edit(s) applied");
+            assert std.sys.Fs.read_text("/e/ov.txt")? == "AcdF\n";
+            assert ok.text.ends_with("The file now reads:\n1: AcdF\n2: ")
+        }
+    }
+}
+
+test "edit: normalized fallback forgives smart quotes and trailing line whitespace" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        tracker_reset();
+        std.sys.Fs.make_dir_all("/n")?;
+        std.sys.Fs.write_atomic("/n/ws.txt", "hello   \nnext\n")?;
+        scope {
+            let ctx: core.ToolContext = core.ToolContext { cwd: "/n", cancel: std.tasks.scope_token(), background: false };
+            let _ = run_tool("read", core.jsonx.parse(r#"{"path":"ws.txt"}"#)?, ctx);
+            let res: core.ToolResult = run_tool("edit", core.jsonx.parse(r#"{"path":"ws.txt","edits":[{"old":"hello\n","new":"bye\n"}]}"#)?, ctx);
+            assert res.ok && std.sys.Fs.read_text("/n/ws.txt")? == "bye\nnext\n";
+            std.sys.Fs.write_atomic("/n/smart.txt", "say “hi”\nnext\n")?;
+            let _ = run_tool("read", core.jsonx.parse(r#"{"path":"smart.txt"}"#)?, ctx);
+            let res2: core.ToolResult = run_tool("edit", core.jsonx.parse(r#"{"path":"smart.txt","edits":[{"old":"say \"hi\"\n","new":"say 'bye'\n"}]}"#)?, ctx);
+            assert res2.ok && std.sys.Fs.read_text("/n/smart.txt")? == "say 'bye'\nnext\n"
+        }
+    }
+}

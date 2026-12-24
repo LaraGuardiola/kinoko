@@ -1,0 +1,205 @@
+namespace sse
+
+@derive(std.Eq, std.Show)
+pub struct Served {
+    pub id: str,
+    pub context_window: Option<u64> = Option.None,
+}
+
+@derive(std.Show)
+pub enum ListModelsError {
+    Http { err: http.ClientError },
+    Header { err: http.InvalidHeader },
+    Json { err: std.json.Bad },
+}
+
+priv fn base_root(base_url: str) -> str {
+    let root: str = base_url.trim()
+    loop {
+        if root.ends_with("/") {
+            root = root[0..root.len() - 1u64].clone()
+            continue
+        }
+        break
+    }
+    root
+}
+
+priv fn props_root(root: str) -> str {
+    if root.ends_with("/v1") { root[0..root.len() - 3u64].clone() } else { root.clone() }
+}
+
+priv fn stream_timeout(timeout_ms: u64) -> http.ClientTimeout {
+    if timeout_ms == 0u64 {
+        http.ClientTimeout { connect_ms: 0u64, headers_ms: 0u64, total_ms: 0u64, idle_ms: 0u64 }
+    } else {
+        http.ClientTimeout {
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        }
+    }
+}
+
+priv fn build_get(url: str, api_key: str, timeout_ms: u64) -> Result<http.ClientRequest, http.InvalidHeader> {
+    let req: http.ClientRequest = http.ClientRequest.get(url).with_timeout(stream_timeout(timeout_ms))
+    if api_key.len() == 0u64 { return Result.Ok(req) }
+    let built: Result<http.ClientRequest, http.InvalidHeader> = try {
+        Result.Ok(req.with_header("Authorization", "Bearer $api_key")?)
+    } catch {
+        err => Result.Err(err),
+    }
+    built
+}
+
+priv fn get_text(
+    url: str,
+    api_key: str,
+    timeout_ms: u64,
+    cancel: std.tasks.CancelToken,
+) -> Result<str, ListModelsError>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let req: http.ClientRequest = match build_get(url, api_key, timeout_ms) {
+        .Ok(r) => r,
+        .Err(err) => return Result.Err(ListModelsError.Header { err }),
+    }
+    let cfg: http.StreamConfig = http.StreamConfig { allow_http: true, allow_private_ips: true }
+    try {
+        Result.Ok(http.get_text_with_cancel(req, cfg, cancel)?)
+    } catch {
+        err => Result.Err(ListModelsError.Http { err }),
+    }
+}
+
+priv fn positive_number(v: std.json.Value) -> Option<u64> {
+    if !v.is_number() { return Option.None }
+    match v.as_u64() {
+        .Some(n) => if n > 0u64 { Option.Some(n) } else { Option.None },
+        .None => match v.as_f64() {
+            .Some(f) => if std.f64.is_finite(f) && f > 0.0 { Option.Some(f.to_u64()) } else { Option.None },
+            .None => Option.None,
+        },
+    }
+}
+
+priv fn positive_coerced(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { .. } => positive_number(v),
+        .Str { value } => {
+            let parsed: Option<f64> = try {
+                Option.Some(std.num.parse_f64(value)?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            match parsed {
+                .Some(f) => if std.f64.is_finite(f) && f > 0.0 { Option.Some(f.to_u64()) } else { Option.None },
+                .None => Option.None,
+            }
+        },
+        .Null | .Bool { .. } | .List { .. } | .Object { .. } => Option.None,
+    }
+}
+
+priv fn is_ctx_flag(v: std.json.Value) -> bool {
+    match v {
+        .Str { value } => value == "--ctx-size" || value == "-c",
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => false,
+    }
+}
+
+priv fn ctx_from_args(m: std.json.Value) -> Option<u64> {
+    let args: std.json.Value = match core.jsonx.lookup(m, "status.args") {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let elems: Vec<std.json.Value> = core.jsonx.array_elems(args) ?? return Option.None
+    let n: u64 = elems.len()
+    for i in 0u64..n {
+        if is_ctx_flag(elems[i]) {
+            if i + 1u64 < n {
+                return positive_coerced(elems[i + 1u64])
+            }
+            return Option.None
+        }
+    }
+    Option.None
+}
+
+priv fn positive_path(m: std.json.Value, path: str) -> Option<u64> {
+    match core.jsonx.lookup(m, path) {
+        .Some(v) => positive_number(v),
+        .None => Option.None,
+    }
+}
+
+/// The context window wherever a server puts it (Strata's `meta.n_ctx`, vLLM/Basalt fields,
+/// llama.cpp router launch args). Never `n_ctx_train`.
+priv fn window_of(m: std.json.Value) -> Option<u64> {
+    if positive_path(m, "meta.n_ctx") is .Some(v) { return Option.Some(v) }
+    if positive_path(m, "max_model_len") is .Some(v) { return Option.Some(v) }
+    if positive_path(m, "context_length") is .Some(v) { return Option.Some(v) }
+    if positive_path(m, "max_context_length") is .Some(v) { return Option.Some(v) }
+    if positive_path(m, "limit.context") is .Some(v) { return Option.Some(v) }
+    ctx_from_args(m)
+}
+
+/// `GET /models` (and `/props` for a lone model without a window), matching TS listModels.
+/// `timeout_ms` 0 disables timeouts; `cancel` aborts promptly.
+pub fn list_models(
+    base_url: str,
+    api_key: str,
+    timeout_ms: u64,
+    cancel: std.tasks.CancelToken,
+) -> Result<Vec<Served>, ListModelsError> from {}
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let root: str = base_root(base_url)
+    let models_url: str = "$root/models"
+    let text: str = match get_text(models_url, api_key, timeout_ms, cancel) {
+        .Ok(t) => t,
+        .Err(err_wrap) => {
+            let non_ok: bool = match err_wrap {
+                ListModelsError.Http { err } => match err {
+                    http.ClientError.Response { status, .. } => status < 200u16 || status > 299u16,
+                    _ => false,
+                },
+                _ => false,
+            }
+            if non_ok { return Result.Ok([]) }
+            return Result.Err(err_wrap)
+        },
+    }
+    let parsed: std.json.Value = try {
+        core.jsonx.parse(text)?
+    } catch {
+        err => return Result.Err(ListModelsError.Json { err }),
+    }
+    let entries: Vec<std.json.Value> = match core.jsonx.object_get(parsed, "data") {
+        .Some(data) => core.jsonx.array_elems(data) ?? [],
+        .None => [],
+    }
+    let served: Vec<Served> = Vec.with_capacity(entries.len())
+    for m in move entries {
+        let id: str = match core.jsonx.object_get_str(m, "id") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let window: Option<u64> = window_of(m)
+        served.push(Served { id, context_window: window })
+    }
+    if served.len() == 1u64 && served[0].context_window is .None {
+        let props_url: str = "${props_root(root)}/props"
+        let props_text: Option<str> = match get_text(props_url, api_key, timeout_ms, cancel) {
+            .Ok(t) => Option.Some(t),
+            .Err(_) => Option.None,
+        }
+        if props_text is .Some(t) {
+            if core.jsonx.parse_opt(t) is .Some(props) {
+                if positive_path(props, "default_generation_settings.n_ctx") is .Some(window) {
+                    served[0].context_window = Option.Some(window)
+                }
+            }
+        }
+    }
+    Result.Ok(served)
+}

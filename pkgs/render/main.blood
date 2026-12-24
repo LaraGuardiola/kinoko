@@ -1,0 +1,75 @@
+/// Preview entry point and API wiring surface for the render package.
+namespace render
+
+pub fn preview() -> str {
+    let doc = "# Kinoko prototype\n\n- **bold** and *italic* and `code`\n- [x] task done\n\n> quoted line\n\n| Name | Value |\n| :--- | ---: |\n| item | 42 |\n\n```rust\nfn main() { let x = 1; }\n```\n"
+    let patch = "--- a/src/x.ts\n+++ b/src/x.ts\n@@ -1,2 +1,2 @@\n const a = 1;\n-const b = 2;\n+const b = 3;\n"
+    let out: str = markdown_text(doc, 72u64, true)
+    out.push(diff_text(patch, true))
+    out
+}
+
+fn surface_hook(lang: str, source: str, width: u64) -> Option<Vec<str>> {
+    .None
+}
+
+/// Touches every public rendering helper so a binary build keeps the API reachable.
+fn wire_surface() -> bool {
+    let empty: [str] = []
+    let cache: RenderCache = RenderCache.new()
+    let code_opts: CodeOptions = CodeOptions { lang: "ts", width: 40u64, fold: .Some("x") }
+    let _ = clip_ansi("x", 4u64)
+    let _ = expand_tabs("x", 4u64)
+    let _ = is_code_row("x")
+    let _ = copy_for(empty)
+    let _ = fold_key_for(empty)
+    let _ = language_name("ts")
+    let _ = wrap_code("x", 20u64, 2u64)
+    let _ = code_block(empty, code_opts)
+    let _ = code_block_cached(empty, CodeOptions { lang: "ts", width: 40u64 }, mut cache)
+    toggle_code_fold(mut cache, "x")
+    reset_code_folds(mut cache)
+    let _ = cache.copy_for(empty)
+    let _ = cache.fold_key_for(empty)
+    let _ = cache.is_folded("x")
+    let _ = drawn_block(["x"], DrawnOptions { lang: "ts", width: 40u64, code: "x" })
+    let _ = formula_block(["x"], FormulaOptions { width: 40u64, code: "x" })
+    let _ = fence_opener("```")
+    let _ = math_opener("$$")
+    let _ = math_block(empty, 0u64)
+    let _ = is_closing("```", "```")
+    let _ = render_markdown_with("x", 40u64, true, surface_hook)
+    let _ = split_stable("x", 80u64, 12u64)
+    let _ = line_diff("a", "b")
+    let _ = unified_diff("a", "b", "x")
+    let _ = diff_stat("")
+    let _ = is_crlf("")
+    let _ = with_endings("", false)
+    let _ = is_diff("diff", empty)
+    true
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(preview())?
+    let probe: SearchOutput = search(SearchQuery {
+        pattern: "kinoko",
+        mode: .Files,
+        path: ".",
+        glob: "",
+        context: 0u64,
+        max_tokens: 1u64,
+        hidden: false,
+        no_ignore: false,
+    }, { => true })
+    if !probe.aborted {
+        std.sys.Stdio.write_out(probe.text)?
+    }
+    if std.sys.Env.var("KINOKO_RENDER_SURFACE") is .Some(_) {
+        let _ = wire_surface()
+    }
+}
+
+test "preview renders non-empty ANSI" {
+    assert preview().contains("\x1b[")
+    assert preview().contains("Kinoko prototype")
+}

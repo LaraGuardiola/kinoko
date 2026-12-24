@@ -1,0 +1,63 @@
+/// The model's plan: parse todo tool args and find the latest list in a message history.
+namespace tui
+
+pub const TODO_TOOL: str = "todo"
+
+@derive(Copy, Eq, Show)
+pub enum TodoStatus { Pending, InProgress, Done }
+
+pub struct Todo {
+    pub text: str
+    pub status: TodoStatus
+}
+
+fn status_from(s: str) -> Option<TodoStatus> {
+    if s == "pending" { .Some(.Pending) }
+    else if s == "in_progress" { .Some(.InProgress) }
+    else if s == "done" { .Some(.Done) }
+    else { .None }
+}
+
+pub fn todos_of(args: std.json.Value) -> Option<Vec<Todo>> {
+    let items: Option<Vec<std.json.Value>> = core.jsonx.array_elems(core.jsonx.object_get(args, "items") ?? std.json.Value.Null)
+    let .Some(list) = items else { return .None }
+    if list.len() == 0u64 { return .None }
+    let out: Vec<Todo> = []
+    for item in list {
+        let text_opt: Option<str> = core.jsonx.object_get_str(item, "text")
+        let status_opt: Option<str> = core.jsonx.object_get_str(item, "status")
+        let .Some(raw_text) = text_opt else { return .None }
+        let text: str = std.text.trim(raw_text)
+        if text == "" { return .None }
+        let .Some(raw_status) = status_opt else { return .None }
+        let .Some(st) = status_from(raw_status) else { return .None }
+        out.push(Todo { text, status: st })
+    }
+    .Some(out)
+}
+
+pub fn latest_todos(messages: Vec<core.Message>) -> Vec<Todo> {
+    let failed: Vec<str> = []
+    for m in messages {
+        if m.role is .Tool && m.content.starts_with("ERROR") {
+            match m.tool_call_id {
+                .Some(id) => failed.push(id.clone()),
+                .None => (),
+            }
+        }
+    }
+    let i: u64 = messages.len()
+    while i > 0u64 {
+        i -= 1u64
+        let m: core.Message = messages[i].clone()
+        let calls: Vec<core.ToolCall> = m.tool_calls
+        let j: u64 = calls.len()
+        while j > 0u64 {
+            j -= 1u64
+            let call: core.ToolCall = calls[j].clone()
+            if call.name != TODO_TOOL || failed.contains(call.id) { continue }
+            if todos_of(call.args) is .Some(todos) { return todos }
+        }
+    }
+    []
+}

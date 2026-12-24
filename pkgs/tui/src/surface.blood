@@ -1,0 +1,45 @@
+/// Keeps the public TUI helpers reachable from the package entry (used by root main and tests).
+namespace tui
+
+pub fn wire_surface() -> bool needs { render.FenceHooks } {
+    let mut_a: App = App.new(TuiOptions {})
+    let _ = mut_a.editor_text()
+    let _ = mut_a.marker_text()
+    mut_a.feed("")
+    mut_a.extension_status("")
+    let _ = mut_a.send_user("", false)
+    mut_a.set_backend_stats(.None)
+    mut_a.set_catalog(.Extensions, "", [], "", false)
+    mut_a.set_extension_commands([])
+    mut_a.set_messages([])
+    mut_a.set_profiles([])
+    mut_a.set_served([])
+    mut_a.set_sessions([])
+    let _ = format_block(.System, "", .None)
+    let _ = format_block_hook(.Assistant, "", .None, surface_hook)
+    let _ = marker_current()
+    let _ = farewell("", true, false)
+    let _ = parse_numstat("")
+    let _ = delta_speed(0.0, 0u64, 0.0, 0u64)
+    let _ = parse_prometheus("", 0u64)
+    let _ = parse_strata_json("")
+    let w: BackendWatcher = BackendWatcher.new()
+    let _ = w.apply(.None)
+    let _ = parse_numstat("0\t0\tx\n")
+    true
+}
+
+fn surface_hook(lang: str, source: str, width: u64) -> Option<Vec<str>> {
+    let _ = lang
+    let _ = source
+    let _ = width
+    .None
+}
+
+fn marker_current() -> str {
+    let m: Marker = Marker.new()
+    m.inform("x", .Some(1u64), 0u64)
+    let _ = m.current_tone(0u64)
+    let _ = m.expire(0u64)
+    m.current_text(1u64)
+}

@@ -1,0 +1,75 @@
+/// Byte-stream input: the KeyParser port over split stdin reads, including UTF-8 sequences split
+/// across reads. Raw bytes are decoded lazily; incomplete trailing UTF-8 is held until the rest arrives.
+namespace kterm;
+
+pub struct Input {
+    parser: KeyParser = KeyParser.new()
+    pending: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+}
+
+pub fn Input.new() -> Input { Input {} }
+
+/// Length of the longest valid UTF-8 prefix ending on a scalar boundary; stops before an incomplete tail.
+priv fn utf8_cut(bytes: [u8]) -> u64 {
+    let n: u64 = bytes.len
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b < 128u8 {
+            i += 1u64
+        } else if b < 0xc2u8 || b >= 0xf5u8 {
+            i += 1u64 // malformed byte: from_utf8_lossy will replace it
+        } else {
+            let need: u64 = std.text.scalar_len(b)
+            if i + need > n { return i }
+            i += need
+        }
+    }
+    n
+}
+
+/// Push raw bytes from stdin; returns complete keys decoded so far.
+pub fn Input.push_bytes(mut i: Input, bytes: [u8]) -> Vec<Key> {
+    if bytes.len == 0u64 { return [] }
+    i.pending.push_bytes(bytes)
+    let view: [u8] = i.pending.view_of()
+    let cut: u64 = utf8_cut(view)
+    if cut == 0u64 { return [] }
+    let prefix: str = std.text.from_utf8_lossy(view[0..cut])
+    let keys: Vec<Key> = i.parser.push(prefix)
+    if cut < view.len {
+        let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(view.len - cut)
+        rest.push_bytes(view[cut..view.len])
+        i.pending = move rest
+    } else {
+        i.pending.clear()
+    }
+    keys
+}
+
+/// Push already-decoded text (tests, embedded input).
+pub fn Input.push_str(mut i: Input, text: str) -> Vec<Key> {
+    i.parser.push(text)
+}
+
+/// Flush a held lone ESC (call once per frame).
+pub fn Input.flush(mut i: Input) -> Vec<Key> {
+    i.parser.flush()
+}
+
+pub fn Input.pasting(i: Input) -> bool { i.parser.pasting() }
+
+/// Predicates over decoded keys (clean API for the TUI).
+pub fn is_char(k: Key) -> bool { k.name is .Char }
+pub fn is_ctrl_c(k: Key) -> bool { k.name is .CtrlC }
+pub fn is_escape(k: Key) -> bool { k.name is .Escape }
+pub fn is_enter(k: Key) -> bool { k.name is .Enter && !k.alt && !k.ctrl }
+pub fn is_shift_enter(k: Key) -> bool { k.name is .ShiftEnter }
+pub fn is_backspace(k: Key) -> bool { k.name is .Backspace }
+pub fn key_char(k: Key) -> str {
+    match k.char {
+        .Some(ch) => ch.clone(),
+        .None => "",
+    }
+}
+pub fn is_alt_char(k: Key) -> bool { k.name is .Char && k.alt }

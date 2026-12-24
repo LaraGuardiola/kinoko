@@ -1,0 +1,428 @@
+// Text-to-speech: OpenAI-compatible HTTP and command backends (collecting and streaming).
+namespace integrations.speech
+
+@derive(std.Json)
+priv struct TtsAskBody {
+    model: str,
+    input: str,
+    @std.Json(omit_empty: true) voice: Option<str> = .None,
+    @std.Json(omit_empty: true) language: Option<str> = .None,
+    @std.Json(omit_empty: true) temperature: Option<f64> = .None,
+    response_format: str,
+}
+
+priv struct TtsReply {
+    status: u16,
+    body: Vec<u8>,
+}
+
+pub fn timeout_ms(total: u64) -> http.ClientTimeout {
+    let cap: u64 = if total == 0 { 30_000u64 } else { total }
+    http.ClientTimeout { connect_ms: std.num.min<u64>(10_000u64, cap), headers_ms: cap, total_ms: cap, idle_ms: cap }
+}
+
+priv fn ask_tts(t: TtsConfig, text: str, total_ms: u64) -> Result<TtsReply, SpeechError>
+    needs { http.Client } {
+    let base: str = match t.http {
+        .Some(u) => u,
+        .None => return .Err(SpeechError { status: 503u16, message: "no \"http\" in tts" }),
+    }
+    let body: str = std.json.encode<TtsAskBody>(TtsAskBody {
+        model: t.model.clone() ?? "tts",
+        input: text.clone(),
+        voice: t.voice.clone(),
+        language: t.language.clone(),
+        temperature: t.temperature,
+        response_format: "pcm",
+    })
+    let req0: http.ClientRequest = http.ClientRequest.post(base.clone())
+        .with_json_body(body)
+        .with_timeout(timeout_ms(total_ms))
+    let req: http.ClientRequest = match t.key {
+        .Some(k) => try {
+            req0.with_bearer(k)?
+        } catch {
+            _ => return .Err(SpeechError { status: 502u16, message: "invalid TTS key header" }),
+        },
+        .None => req0,
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => return .Err(SpeechError { status: 502u16, message: http.ClientError.describe(err) }),
+    }
+    .Ok(TtsReply { status: resp.status, body: std.slice.to_vec(resp.bytes()) })
+}
+
+pub fn body_text(bytes: [u8]) -> str {
+    let n: u64 = std.num.min<u64>(200u64, bytes.len())
+    let s: str = std.bytes.to_str(bytes[0..n]) ?? ""
+    std.text.trim(s)
+}
+
+priv fn voice_url(http: str) -> str {
+    if http.ends_with("/speech") {
+        "${http[0..http.len() - 7].clone()}/voices"
+    } else {
+        http.clone()
+    }
+}
+
+@derive(std.Json)
+priv struct TeachBody {
+    name: str,
+    ref_text: str,
+    @std.Json(omit_empty: true) spk_b64: Option<str> = .None,
+    @std.Json(omit_empty: true) rvq_b64: Option<str> = .None,
+    @std.Json(omit_empty: true) wav_b64: Option<str> = .None,
+}
+
+priv fn read_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn b64(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+/// POST /v1/audio/voices from `<dir>/<name>.txt` + `.spk/.rvq` or `.wav`; false when no audio files.
+pub fn teach_voice(t: TtsConfig, name: str, dir: str, total_ms: u64 = 30_000u64) -> bool
+    needs { http.Client, std.sys.Fs } {
+    let speech_url: str = match t.http {
+        .Some(u) => u,
+        .None => return false,
+    }
+    let txt: Option<Vec<u8>> = read_opt(std.path.join(dir, "${name}.txt"))
+    let spk: Option<Vec<u8>> = read_opt(std.path.join(dir, "${name}.spk"))
+    let rvq: Option<Vec<u8>> = read_opt(std.path.join(dir, "${name}.rvq"))
+    let wav: Option<Vec<u8>> = read_opt(std.path.join(dir, "${name}.wav"))
+    let spk_b64: Option<str> = match spk { .Some(b) => .Some(b64(b)), .None => .None }
+    let rvq_b64: Option<str> = match rvq { .Some(b) => .Some(b64(b)), .None => .None }
+    let wav_b64: Option<str> = match wav { .Some(b) => .Some(b64(b)), .None => .None }
+    if !(spk_b64 is .Some && rvq_b64 is .Some) && !(wav_b64 is .Some) { return false }
+    let ref_text: str = match txt {
+        .Some(b) => std.text.trim(std.bytes.to_str(b.view_of()) ?? ""),
+        .None => "",
+    }
+    let body: str = std.json.encode<TeachBody>(TeachBody {
+        name: name.clone(),
+        ref_text,
+        spk_b64,
+        rvq_b64,
+        wav_b64,
+    })
+    let req: http.ClientRequest = http.ClientRequest.post(voice_url(speech_url))
+        .with_json_body(body)
+        .with_timeout(timeout_ms(total_ms))
+    let ok: bool = try {
+        let resp: http.ClientResponse = http.Client.execute(req)?
+        resp.status >= 200u16 && resp.status <= 299u16
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => false,
+    }
+    ok
+}
+
+/// A command TTS backend: the sentence on stdin, raw 16-bit mono PCM on stdout (stderr ignored).
+pub fn command_tts(cmd_args: Vec<str>, text: str, total_ms: u64 = 30_000u64) -> Result<Vec<u8>, SpeechError>
+    needs { std.sys.Process, std.sys.Env } {
+    if cmd_args.len() == 0 { return .Err(SpeechError { status: 502u16, message: "empty tts command" }) }
+    let home: str = home_dir()
+    let argv: Vec<str> = command_args(cmd_args, home)
+    let cmd: std.sys.Command = std.sys.command(argv[0].clone())
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i].clone()) }
+    std.sys.timeout(mut cmd, (if total_ms == 0 { 30_000u64 } else { total_ms }) * 1_000_000u64)
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        err => return .Err(SpeechError { status: 502u16, message: "${argv[0]} could not run: ${std.text.show(err)}" }),
+    }
+    let input: [u8] = text
+    try {
+        child.write_all(input)?
+    } catch {
+        err => {
+            child.abort()
+            return .Err(SpeechError { status: 502u16, message: "${argv[0]} could not run: ${std.text.show(err)}" })
+        },
+    }
+    child.close_stdin()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let got: u64 = try {
+            child.read_stdout_some(mut out)?
+        } catch {
+            err => {
+                child.abort()
+                return .Err(SpeechError { status: 502u16, message: "${argv[0]} failed: ${std.text.show(err)}" })
+            },
+        }
+        if got == 0 { break }
+    }
+    let _output: std.sys.Output = try {
+        child.close()?
+    } catch {
+        err => return .Err(SpeechError { status: 502u16, message: "${argv[0]} failed: ${std.text.show(err)}" }),
+    }
+    .Ok(out.into_vec())
+}
+
+/// Synthesizes `text` as raw PCM bytes. HTTP: OpenAI-compatible `/v1/audio/speech`, teaching a
+/// cloned voice rejected with 400 "unknown voice" from `voices_dir` and retrying once. Command:
+/// the sentence on stdin, stdout as PCM. Text is trimmed/cut to 2000 bytes; empty is 400.
+pub fn speak(t: TtsConfig, text: str, voices_dir: Option<str> = .None, total_ms: u64 = 30_000u64) -> Result<Vec<u8>, SpeechError>
+    needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let spoken: str = match sentence_text(text) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if t.command is .Some(cmd) && cmd.len() > 0 {
+        return command_tts(cmd.clone(), spoken, total_ms)
+    }
+    let reply: TtsReply = match ask_tts(t.clone(), spoken.clone(), total_ms) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let current: TtsReply = reply
+    if current.status == 400u16 {
+        let unknown: bool = std.text.contains(std.text.lower(body_text(current.body.view_of())), "unknown voice")
+        if unknown && t.voice is .Some(v) && voices_dir is .Some(dir) {
+            if teach_voice(t.clone(), v, dir, total_ms) {
+                let again: TtsReply = match ask_tts(t.clone(), spoken, total_ms) {
+                    .Ok(r) => r,
+                    .Err(e) => return .Err(e),
+                }
+                return finish_tts(t, again)
+            }
+        }
+    }
+    finish_tts(t, current)
+}
+
+priv fn finish_tts(t: TtsConfig, reply: TtsReply) -> Result<Vec<u8>, SpeechError> {
+    if reply.status < 200u16 || reply.status > 299u16 {
+        let detail: str = body_text(reply.body.view_of())
+        let url: str = t.http.clone() ?? "tts"
+        return .Err(SpeechError { status: 502u16, message: "${url} answered ${reply.status}: ${detail}" })
+    }
+    .Ok(reply.body.clone())
+}
+
+/// Streaming command TTS: each chunk of stdout is handed to `on_chunk` as it arrives (raw 16-bit
+/// mono PCM), with the sentence on stdin. `speak` collects these chunks; servers call this to
+/// stream the response as it is made.
+pub fn command_tts_stream(
+    cmd_args: Vec<str>,
+    text: str,
+    total_ms: u64,
+    on_chunk: ([u8]) -> () from {},
+) -> Result<(), SpeechError> needs { std.sys.Process, std.sys.Env } {
+    if cmd_args.len() == 0 { return .Err(SpeechError { status: 502u16, message: "empty tts command" }) }
+    let home: str = home_dir()
+    let argv: Vec<str> = command_args(cmd_args, home)
+    let cmd: std.sys.Command = std.sys.command(argv[0].clone())
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i].clone()) }
+    std.sys.timeout(mut cmd, (if total_ms == 0 { 30_000u64 } else { total_ms }) * 1_000_000u64)
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        err => return .Err(SpeechError { status: 502u16, message: "${argv[0]} could not run: ${std.text.show(err)}" }),
+    }
+    let input: [u8] = text
+    try {
+        child.write_all(input)?
+    } catch {
+        err => {
+            child.abort()
+            return .Err(SpeechError { status: 502u16, message: "${argv[0]} could not run: ${std.text.show(err)}" })
+        },
+    }
+    child.close_stdin()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        out.clear()
+        let got: u64 = try {
+            child.read_stdout_some(mut out)?
+        } catch {
+            err => {
+                child.abort()
+                return .Err(SpeechError { status: 502u16, message: "${argv[0]} failed: ${std.text.show(err)}" })
+            },
+        }
+        if got == 0 { break }
+        on_chunk(out.view_of())
+    }
+    let _output: std.sys.Output = try {
+        child.close()?
+    } catch {
+        err => return .Err(SpeechError { status: 502u16, message: "${argv[0]} failed: ${std.text.show(err)}" }),
+    }
+    .Ok(())
+}
+
+priv fn tts_request(t: TtsConfig, text: str, total_ms: u64) -> Result<http.ClientRequest, SpeechError> {
+    let base: str = match t.http {
+        .Some(u) => u,
+        .None => return .Err(SpeechError { status: 503u16, message: "no \"http\" in tts" }),
+    }
+    let body: str = std.json.encode<TtsAskBody>(TtsAskBody {
+        model: t.model.clone() ?? "tts",
+        input: text.clone(),
+        voice: t.voice.clone(),
+        language: t.language.clone(),
+        temperature: t.temperature,
+        response_format: "pcm",
+    })
+    let req0: http.ClientRequest = http.ClientRequest.post(base)
+        .with_json_body(body)
+        .with_timeout(timeout_ms(total_ms))
+    match t.key {
+        .Some(k) => try {
+            .Ok(req0.with_bearer(k)?)
+        } catch {
+            _ => .Err(SpeechError { status: 502u16, message: "invalid TTS key header" }),
+        },
+        .None => .Ok(req0),
+    }
+}
+
+priv enum StreamReply {
+    Done,
+    Bad { status: u16, text: str },
+}
+
+priv fn read_handle_all(move body: http.BodyHandle, limit: u64) -> Vec<u8> needs { http.Client } {
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+    let handle: http.BodyHandle = body
+    loop {
+        let next: Result<http.ClientBodyChunk, http.ClientError> = try {
+            Result.Ok(http.Client.read_body(mut handle, 4096u64)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match next {
+            .Ok(chunk) => {
+                let room: u64 = if out.len() < limit { limit - out.len() } else { 0u64 }
+                let take: u64 = std.num.min<u64>(room, chunk.data.len())
+                if take > 0u64 { out.push_bytes(chunk.data.view_of()[0..take]) }
+                if chunk.done { break }
+            },
+            .Err(_) => break,
+        }
+    }
+    http.Client.close_body_quiet(move handle)
+    out
+}
+
+priv fn stream_http_once(
+    t: TtsConfig,
+    text: str,
+    total_ms: u64,
+    on_chunk: ([u8]) -> () from {},
+) -> Result<StreamReply, SpeechError> needs { http.Client } {
+    let req: http.ClientRequest = match tts_request(t, text, total_ms) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let opened_res: Result<http.OpenedResponse, http.ClientError> = try {
+        Result.Ok(http.Client.open(req)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let opened: http.OpenedResponse = match opened_res {
+        .Ok(o) => o,
+        .Err(err) => return .Err(SpeechError { status: 502u16, message: http.ClientError.describe(err) }),
+    }
+    let (status, _headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    if status < 200u16 || status > 299u16 {
+        let err_bytes: Vec<u8> = read_handle_all(move body, 4000u64)
+        let msg: str = body_text(err_bytes.view_of())
+        return .Ok(StreamReply.Bad { status, text: msg })
+    }
+    let handle: http.BodyHandle = body
+    let failed: bool = false
+    loop {
+        let next: Result<http.ClientBodyChunk, http.ClientError> = try {
+            Result.Ok(http.Client.read_body(mut handle, 16_384u64)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match next {
+            .Ok(chunk) => {
+                if chunk.data.len() > 0u64 { on_chunk(chunk.data.view_of()) }
+                if chunk.done { break }
+            },
+            .Err(_) => {
+                failed = true
+                break
+            },
+        }
+    }
+    http.Client.close_body_quiet(move handle)
+    if failed {
+        return .Err(SpeechError { status: 502u16, message: "TTS stream failed" })
+    }
+    .Ok(StreamReply.Done)
+}
+
+/// Streaming TTS: HTTP chunks from `/v1/audio/speech` (Bearer key, cloned-voice teaching and one
+/// retry) or a command's stdout chunks go to `on_chunk` as they arrive. No chunk is buffered whole.
+pub fn speak_stream(
+    t: TtsConfig,
+    text: str,
+    voices_dir: Option<str>,
+    total_ms: u64,
+    on_chunk: ([u8]) -> () from {},
+) -> Result<(), SpeechError> needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let spoken: str = match sentence_text(text) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if t.command is .Some(cmd) && cmd.len() > 0 {
+        return command_tts_stream(cmd.clone(), spoken, total_ms, on_chunk)
+    }
+    let url: str = match t.http {
+        .Some(u) => u,
+        .None => return .Err(SpeechError { status: 503u16, message: "no \"http\" in tts" }),
+    }
+    let first: StreamReply = match stream_http_once(t.clone(), spoken.clone(), total_ms, on_chunk) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    match first {
+        StreamReply.Done => .Ok(()),
+        StreamReply.Bad { status, text: detail } => {
+            if status == 400u16 && std.text.contains(std.text.lower(detail.clone()), "unknown voice") && t.voice is .Some(v) && voices_dir is .Some(dir) {
+                if teach_voice(t.clone(), v, dir, total_ms) {
+                    let again: StreamReply = match stream_http_once(t.clone(), spoken, total_ms, on_chunk) {
+                        .Ok(r) => r,
+                        .Err(e) => return .Err(e),
+                    }
+                    return match again {
+                        StreamReply.Done => .Ok(()),
+                        StreamReply.Bad { status: st, text: txt } => .Err(SpeechError { status: 502u16, message: "${url} answered ${st}: ${txt}" }),
+                    }
+                }
+            }
+            .Err(SpeechError { status: 502u16, message: "${url} answered ${status}: ${detail}" })
+        },
+    }
+}

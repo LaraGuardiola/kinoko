@@ -1,0 +1,37 @@
+// Live loopback checks that the HTTP client seam used by Telegram/speech enforces per-phase
+// timeouts (here Header) against a real socket that accepts but never replies.
+namespace integrations.http_live
+
+test "ClientFetch times out waiting for response headers" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let req: http.ClientRequest = http.ClientRequest.get("http://127.0.0.1:$port/slow")
+            .with_timeout(http.ClientTimeout { connect_ms: 1000u64, headers_ms: 100u64, total_ms: 500u64, idle_ms: 100u64 })
+        let started = std.sys.Clock.now()
+        let err_opt: Option<http.ClientError> = try {
+            let _ = http.Client.execute(req)?
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1_000_000u64
+        assert elapsed_ms < 450u64
+        let err = match err_opt { .Some(e) => e, .None => { assert false; return } }
+        match err {
+            http.ClientError.Request { kind: http.RequestError.Timeout { phase }, .. } => {
+                assert phase is .Header
+            },
+            _ => assert false,
+        }
+    }
+}

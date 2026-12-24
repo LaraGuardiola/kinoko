@@ -1,0 +1,294 @@
+/// The edit tool's small unified diff and CRLF line-ending helpers, ported from
+/// src/tools/diff.ts and src/tools/eol.ts.
+namespace render
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DiffOpKind {
+    Equal,
+    Delete,
+    Insert,
+}
+
+@derive(std.Eq, std.Show)
+pub struct DiffOp {
+    pub kind: DiffOpKind,
+    pub text: str,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DiffStat {
+    pub added: u64,
+    pub removed: u64,
+}
+
+const LCS_LIMIT: u64 = 4_000_000u64
+
+priv fn td_lines_of(text: str) -> Vec<str> {
+    let norm: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b == '\r' {
+            norm.push("\n")
+            if i + 1u64 < text.len && text.byte(i + 1u64) == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if b == '\n' {
+            norm.push("\n")
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(text, i)
+            let step: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+            norm.push(text[i..i + step].clone())
+            i += step
+        }
+    }
+    if norm.len == 0u64 {
+        return Vec.new<str>()
+    }
+    let lines: Vec<str> = std.text.split(norm, "\n")
+    if lines.len() > 0u64 && lines[lines.len() - 1u64].len == 0u64 {
+        lines.truncate(lines.len() - 1u64)
+    }
+    lines
+}
+
+priv fn td_middle(a: Vec<str>, b: Vec<str>) -> Vec<DiffOp> {
+    let out: Vec<DiffOp> = Vec.new<DiffOp>()
+    if a.len() == 0u64 {
+        for item in b {
+            out.push(DiffOp { kind: .Insert, text: item.clone() })
+        }
+        return out
+    }
+    if b.len() == 0u64 {
+        for item in a {
+            out.push(DiffOp { kind: .Delete, text: item.clone() })
+        }
+        return out
+    }
+    if a.len() * b.len() > LCS_LIMIT {
+        for item in a {
+            out.push(DiffOp { kind: .Delete, text: item.clone() })
+        }
+        for item in b {
+            out.push(DiffOp { kind: .Insert, text: item.clone() })
+        }
+        return out
+    }
+    let width: u64 = b.len() + 1u64
+    let cells: u64 = (a.len() + 1u64) * width
+    let dp: Vec<i32> = Vec.with_capacity<i32>(cells)
+    for _ in 0..cells {
+        dp.push(0i32)
+    }
+    let i: u64 = a.len()
+    while i > 0u64 {
+        i -= 1u64
+        let j: u64 = b.len()
+        while j > 0u64 {
+            j -= 1u64
+            let at: u64 = i * width + j
+            if a[i] == b[j] {
+                dp[at] = dp[at + width + 1u64] + 1i32
+            } else {
+                let down: i32 = dp[at + width]
+                let right: i32 = dp[at + 1u64]
+                dp[at] = if down >= right { down } else { right }
+            }
+        }
+    }
+    let ai: u64 = 0u64
+    let bi: u64 = 0u64
+    while ai < a.len() && bi < b.len() {
+        if a[ai] == b[bi] {
+            out.push(DiffOp { kind: .Equal, text: a[ai].clone() })
+            ai += 1u64
+            bi += 1u64
+        } else if dp[(ai + 1u64) * width + bi] >= dp[ai * width + bi + 1u64] {
+            out.push(DiffOp { kind: .Delete, text: a[ai].clone() })
+            ai += 1u64
+        } else {
+            out.push(DiffOp { kind: .Insert, text: b[bi].clone() })
+            bi += 1u64
+        }
+    }
+    while ai < a.len() {
+        out.push(DiffOp { kind: .Delete, text: a[ai].clone() })
+        ai += 1u64
+    }
+    while bi < b.len() {
+        out.push(DiffOp { kind: .Insert, text: b[bi].clone() })
+        bi += 1u64
+    }
+    out
+}
+
+/// Every line of both texts, with common head and tail left as (maximal) context.
+pub fn line_diff(before: str, after: str) -> Vec<DiffOp> {
+    let a: Vec<str> = td_lines_of(before)
+    let b: Vec<str> = td_lines_of(after)
+    let start: u64 = 0u64
+    while start < a.len() && start < b.len() && a[start] == b[start] {
+        start += 1u64
+    }
+    let end_a: u64 = a.len()
+    let end_b: u64 = b.len()
+    while end_a > start && end_b > start && a[end_a - 1u64] == b[end_b - 1u64] {
+        end_a -= 1u64
+        end_b -= 1u64
+    }
+    let out: Vec<DiffOp> = Vec.new<DiffOp>()
+    for i in 0..start {
+        out.push(DiffOp { kind: .Equal, text: a[i].clone() })
+    }
+    let a_mid: Vec<str> = Vec.new<str>()
+    for i in start..end_a {
+        a_mid.push(a[i].clone())
+    }
+    let b_mid: Vec<str> = Vec.new<str>()
+    for i in start..end_b {
+        b_mid.push(b[i].clone())
+    }
+    for op in td_middle(a_mid, b_mid) {
+        out.push(DiffOp { kind: op.kind, text: op.text.clone() })
+    }
+    for i in end_a..a.len() {
+        out.push(DiffOp { kind: .Equal, text: a[i].clone() })
+    }
+    out
+}
+
+priv fn td_prefix_char(kind: DiffOpKind) -> str {
+    if kind is .Delete { "-" } else if kind is .Insert { "+" } else { " " }
+}
+
+priv fn td_join_lines(lines: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..lines.len() {
+        if i > 0u64 { out.push("\n") }
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+/// A unified diff between before and after, with `context` lines around each change.
+pub fn unified_diff(before: str, after: str, path: str, context: u64 = 3u64) -> str {
+    let ops: Vec<DiffOp> = line_diff(before, after)
+    let ranges: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    for i in 0..ops.len() {
+        if ops[i].kind is .Equal {
+            continue
+        }
+        let from: u64 = if i > context { i - context } else { 0u64 }
+        let to: u64 = if i + context + 1u64 < ops.len() { i + context + 1u64 } else { ops.len() }
+        if ranges.len() > 0u64 {
+            let last_i: u64 = ranges.len() - 1u64
+            if from <= ranges[last_i].1 {
+                let old_hi: u64 = ranges[last_i].1
+                let new_hi: u64 = if to > old_hi { to } else { old_hi }
+                ranges[last_i] = (ranges[last_i].0, new_hi)
+                continue
+            }
+        }
+        ranges.push((from, to))
+    }
+    if ranges.len() == 0u64 {
+        return ""
+    }
+    let old_pos: Vec<u64> = Vec.with_capacity<u64>(ops.len())
+    let now_pos: Vec<u64> = Vec.with_capacity<u64>(ops.len())
+    let old_at: u64 = 1u64
+    let now_at: u64 = 1u64
+    for op in ops {
+        old_pos.push(old_at)
+        now_pos.push(now_at)
+        if !(op.kind is .Insert) { old_at += 1u64 }
+        if !(op.kind is .Delete) { now_at += 1u64 }
+    }
+    let out: Vec<str> = Vec.new<str>()
+    let header_a: str = "--- "
+    header_a.push(path.clone())
+    out.push(header_a)
+    let header_b: str = "+++ "
+    header_b.push(path.clone())
+    out.push(header_b)
+    for r in ranges {
+        let from: u64 = r.0
+        let to: u64 = r.1
+        let old_count: u64 = 0u64
+        let now_count: u64 = 0u64
+        for i in from..to {
+            if !(ops[i].kind is .Insert) { old_count += 1u64 }
+            if !(ops[i].kind is .Delete) { now_count += 1u64 }
+        }
+        let old_start: u64 = if from < old_pos.len() { old_pos[from] } else { 1u64 }
+        let now_start: u64 = if from < now_pos.len() { now_pos[from] } else { 1u64 }
+        out.push("@@ -$old_start,$old_count +$now_start,$now_count @@")
+        for i in from..to {
+            let row: str = td_prefix_char(ops[i].kind)
+            row.push(ops[i].text.clone())
+            out.push(row)
+        }
+    }
+    td_join_lines(out)
+}
+
+/// How many lines a diff adds and removes (`---` and `+++` headers do not count).
+pub fn diff_stat(patch: str) -> DiffStat {
+    let added: u64 = 0u64
+    let removed: u64 = 0u64
+    for line in std.text.split(patch, "\n") {
+        if line.starts_with("+") && !line.starts_with("+++") {
+            added += 1u64
+        } else if line.starts_with("-") && !line.starts_with("---") {
+            removed += 1u64
+        }
+    }
+    DiffStat { added: added, removed: removed }
+}
+
+/// The file uses CRLF: at least one CRLF and no fewer CRLFs than lone LFs.
+pub fn is_crlf(text: str) -> bool {
+    let crlf: u64 = 0u64
+    let lf: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len {
+        if text.byte(i) == '\n' {
+            lf += 1u64
+            if i > 0u64 && text.byte(i - 1u64) == '\r' {
+                crlf += 1u64
+            }
+        }
+        i += 1u64
+    }
+    let lone: u64 = lf - crlf
+    crlf > 0u64 && crlf >= lone
+}
+
+/// `text` with the file's endings: CRLF files get CRLF, others as given.
+pub fn with_endings(text: str, crlf: bool) -> str {
+    if !crlf {
+        return text.clone()
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b == '\r' && i + 1u64 < text.len && text.byte(i + 1u64) == '\n' {
+            out.push("\r\n")
+            i += 2u64
+        } else if b == '\n' {
+            out.push("\r\n")
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(text, i)
+            let step: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+            out.push(text[i..i + step].clone())
+            i += step
+        }
+    }
+    out
+}

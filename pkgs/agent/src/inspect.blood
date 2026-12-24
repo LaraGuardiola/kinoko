@@ -1,0 +1,98 @@
+/// A request as a person can look at: its size at a glance, and the request as plain JSON (inspect.ts).
+namespace agent
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Inspectable {
+    Request,
+    System,
+    Tools,
+}
+
+pub fn tool_specs(tools: Vec<core.ToolSpec>) -> Vec<core.ToolSpec> {
+    let out: Vec<core.ToolSpec> = Vec.with_capacity(tools.len())
+    for t in tools {
+        out.push(core.ToolSpec { name: t.name.clone(), description: t.description.clone(), schema: t.schema.clone() })
+    }
+    out
+}
+
+pub fn tool_spec_json(t: core.ToolSpec) -> std.json.Value {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("name", core.jsonx.str_value(t.name))
+    o.push("description", core.jsonx.str_value(t.description))
+    o.push("schema", t.schema)
+    o.finish()
+}
+
+pub fn tool_specs_json(tools: Vec<core.ToolSpec>) -> std.json.Value {
+    let arr: std.json.Value = core.jsonx.array()
+    for t in tools {
+        let _ = core.jsonx.push_item(mut arr, tool_spec_json(t))
+    }
+    arr
+}
+
+/// A message without its pictures' bytes: their type and size stay.
+pub fn without_image_bytes(m: core.Message) -> std.json.Value {
+    let v: std.json.Value = core.message_to_json(m)
+    if m.images.len() == 0u64 { return v }
+    let imgs: std.json.Value = core.jsonx.array()
+    for img in m.images {
+        let o: std.json.ObjectBuilder = core.jsonx.builder()
+        o.push("mime", core.jsonx.str_value(img.mime))
+        o.push("data", core.jsonx.str_value(""))
+        let size: u64 = (img.data.len() * 3u64 + 2u64) / 4u64
+        o.push("size", core.jsonx.u64_value(size))
+        let _ = core.jsonx.push_item(mut imgs, o.finish())
+    }
+    let _ = core.jsonx.set_field(mut v, "images", imgs)
+    v
+}
+
+pub fn request_size(req: core.ProviderRequest) -> core.RequestSize {
+    let schemas: str = core.jsonx.stringify(tool_specs_json(tool_specs(req.tools)))
+    let history: u64 = 0u64
+    let counted: bool = false
+    for m in req.messages {
+        history += m.content.len()
+        if m.tool_calls.len() > 0u64 {
+            let calls_json: std.json.Value = core.jsonx.array()
+            for c in m.tool_calls { let _ = core.jsonx.push_item(mut calls_json, core.tool_call_to_json(c)) }
+            history += core.jsonx.stringify(calls_json).len()
+        }
+        if m.usage is .Some(_) { counted = true }
+    }
+    let tokens: u64 = if counted {
+        context_tokens(req.messages)
+    } else {
+        history_tokens(req.messages) + ktools.estimate_tokens("${req.system}${schemas}")
+    }
+    core.RequestSize {
+        messages: req.messages.len(),
+        tools: req.tools.len(),
+        chars: req.system.len() + schemas.len() + history,
+        tokens,
+    }
+}
+
+/// The request as it left: model, thinking settings, system prompt, tools and history.
+pub fn request_json(req: core.ProviderRequest) -> std.json.Value {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("model", core.jsonx.str_value(req.model))
+    match req.effort {
+        .Some(e) => o.push("effort", core.jsonx.str_value(e)),
+        .None => (),
+    }
+    match req.budget {
+        .Some(b) => o.push("budget", core.jsonx.i64_value(b)),
+        .None => (),
+    }
+    o.push("system", core.jsonx.str_value(req.system))
+    o.push("tools", tool_specs_json(req.tools))
+    let msgs: std.json.Value = core.jsonx.array()
+    for m in req.messages {
+        let _ = core.jsonx.push_item(mut msgs, without_image_bytes(m))
+    }
+    o.push("messages", msgs)
+    o.finish()
+}

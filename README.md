@@ -1,6 +1,6 @@
 # Kinoko
 
-A small, fast, hackable coding-agent harness. Kino + TypeScript, **zero runtime dependencies**.
+A small, fast, hackable coding-agent harness. Blood, **zero runtime dependencies**.
 
 **Contents:** [Quick start](#quick-start) · [Modes](#modes) · [Keys](#interruption-is-the-feature) ·
 [Config](#config) · [Tools](#the-six-tools) · [Sessions](#sessions-context-and-compaction) ·
@@ -41,16 +41,16 @@ kinoko -p "fix the flaky test" # one shot: the answer on stdout
 kinoko --mode rpc              # JSONL over stdio, for editors and scripts
 ```
 
-From source (needs [Kino](https://github.com/LaraGuardiola/kino-runtime)): `git clone https://github.com/LaraGuardiola/kinoko && cd kinoko && kino run src/main.ts`,
-or `kino build --compile --outfile kinoko-out/kinoko src/main.ts` for the binary.
+From source (needs [Blood](https://blood-lang.org/)): install Blood (`curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`, `export PATH="$HOME/.blood/bin:$PATH"`), then `blood run src/main.blood`.
+For the binary: `blood build kinoko.main -o kinoko-out/kinoko`.
 
 ## What it is
 
 A thin loop around a model plus six tools. That is the whole product:
 
-- **`src/loop.ts`** is the agent: a linear loop with `abort`, `steer` and `followUp`.
-- **`src/tools/`** are the six tools. Nothing else gets to touch the disk or a subprocess.
-- **Everything else is an extension** (`src/ext.ts`): policy, extra tools, slash commands.
+- **`pkgs/agent/`** is the agent: a linear loop with `abort`, `steer` and `followUp`.
+- **`pkgs/tools/`** are the six tools. Nothing else gets to touch the disk or a subprocess.
+- **Everything else is an extension** (`src/ext.blood`): policy, extra tools, slash commands, renderers and keys.
 
 Small core, so you can read it in an afternoon. Roughly 2000 lines of core code, no framework, no
 TUI library, no agent SDK, no index, no embeddings, no MCP.
@@ -197,8 +197,8 @@ warning: when a setting seems to do nothing, check its spelling and type first.
 | `search` | one tool for grep + glob + find: smart-case, .gitignore aware, token budgeted |
 | `todo` | the model's plan: the whole list each call (pending, in progress, done), shown in the side panel |
 
-`search` has two backends and no index: `rg` from `PATH` (install ripgrep for speed), or a pure-Kino
-scan. kinoko never downloads anything on its own. `kino run scripts/probe-engine.ts` tells you what your local
+`search` has two backends and no index: `rg` from `PATH` (install ripgrep for speed), or a pure-Blood
+scan. kinoko never downloads anything on its own. `blood run scripts/probe-engine.blood` tells you what your local
 engine can do.
 
 ## Sessions, context and compaction
@@ -223,56 +223,39 @@ one summary written by the same model.
 
 ## Extensions
 
-A `.ts` file, or a folder with an `index.ts` and its own dependencies, in `~/.kinoko/ext/` or
-`./.kinoko/ext/`:
+A Blood extension lives in `~/.kinoko/ext/<name>/index.blood` (or `./.kinoko/ext/` when
+`projectExtensions: true` trusts the project), or as a single `<name>.blood`. Kinoko compiles it
+once with `blood build` into `~/.kinoko/ext-cache/` and runs it as an isolated per-request helper
+speaking JSON Lines (`src/ext_plugin.blood` has the exact protocol; `examples/ext/hello` is the
+smallest example with a `hello` tool and `/hello` command).
 
-```ts
-import type { Kinoko } from "../../src/ext.ts";
+An extension can register:
 
-export default function (k: Kinoko): void {
-  k.on("tool_call", (call) => {
-    if (call.name === "bash" && /rm\s+-rf/.test(call.args.cmd as string)) {
-      return { block: true, reason: "no rm -rf from an agent" };
-    }
-  });
-  k.registerTool({ name: "hello", description: "greet", schema: {}, run: async () => "hi" });
-  k.registerCommand("hello", (args) => `hello, ${args}`);
-  k.registerRenderer("hello", (source, width) => [`drawn: ${source}`.slice(0, width)]);
-}
-```
+- tools (`registerTool` metadata: name, description, JSON schema, read-only flag),
+- slash commands (`/name args` in the TUI, print mode, RPC and the phone),
+- fence/math renderers (`renderer`: language -> rows at most `width` wide, or none to show source),
+- TUI keys (`ctrl-space`) and host actions (`send`, `status`, `log`).
 
-A tool may answer `{ text, images }` instead of a string: the images (`{ mime, data }`, base64) go to
-the model with the result (OpenAI-compatible engines, which take no images in tool results,
-receive them in a user message right after the results).
+Hooks: `session_start`, `context` (rewrite the messages before a request), `before_provider_request`,
+`tool_call` (mutate args, block with a reason, or ask the user first), `tool_result`, `turn_end`,
+`compact`, `run_end`, `agent_event` (everything the agent tells its clients, as it happens),
+and `interrupt` (Esc/Ctrl-C: the user wants quiet). A failing extension is logged and skipped; a
+blocked call returns its reason to the model instead of running.
 
 `registerRenderer(lang, render)` draws a fence of that language (```` ```mermaid ````) in the
-transcript: rows at most `width` wide, or undefined to show the source. It is called once the fence
-is closed, its drawing kept while the reply streams; one that throws or draws too wide shows the source.
-Two names are for math, which models write outside fences: `math` gets the TeX of a `$$…$$` or
-`\[…\]` block (drawn centred, with a Math ⧉ label to copy it), `math-inline` that of `$…$` or
-`\(…\)` inside a line (kept when it answers one row). A `$` opens only before a non-space and closes
-after one, not before a digit, so "$5 and $10" stays text; `\$` is a dollar sign.
+transcript when the fence is complete, or shows the source when it returns none. `math` receives
+the TeX of `$$...$$`/`\[...\]` blocks and `math-inline` the TeX of `$...$`/`\(...\)`; `$` opens
+only before a non-space and closes after one, not before a digit, so "$5 and $10" stays text and
+`\$` is a dollar sign.
 
-Events: `session_start`, `context` (rewrite the messages before a request), `before_provider_request`,
-`tool_call` (mutate args, block, or `{ask: true, reason}` to ask the user first), `tool_result`, `turn_end`, `compact`, `run_end`,
-`agent_event` (everything the agent tells its clients, as it happens: the reply streaming in, its end), and
-`interrupt` (Esc or Ctrl-C in the TUI, a run going or not: the user wants quiet). A handler that
-throws is logged and skipped; a blocked call returns its reason to the model instead of running.
-
-For the TUI, an extension can also take a key the TUI leaves free (`registerKey("ctrl-space", handler,
-description)`, listed in /help), send text as the user (`send(text)` is Enter; `send(text, {as:
-"steer_now"})` is Alt+X, cutting the reply being streamed or the tools running) and show what it is doing on the rule above
-the input, right side (`status("● listening")`, `status(undefined)` to clear it). Where nobody types (print
-and rpc modes) `send` returns false and `status` shows nothing. The voice extension (docs/voice.md) is what they are for.
+Extensions that speak the old TypeScript/Kino format (`.ts`, `index.ts`) are reported as
+unsupported and skipped; port them to Blood (`index.blood`).
 
 The extensions live in their own repository,
 [kinoko-extensions](https://github.com/LaraGuardiola/kinoko-extensions): check-early, cliamp,
 delegate, github, herdr, latex, mermaid, notify, permission-gate, plan-mode, telegram, vision, voice, web. `/` then **extensions** lists them (the repository is fetched with
-git into `~/.kinoko/registry/extensions/`); Enter installs one into `~/.kinoko/ext/<name>/`, running
-`kino install` there when it has dependencies; Del twice removes it. Both take effect at once: the
-extension is loaded (or taken back) while kinoko runs. One that adds or removes tools changes every
-request's opening bytes, so a local engine reads the whole prompt again once; the note says so.
-`"extensionsRepo"` in the config points the page at another repository. `examples/ext/hello.ts` is
+git into `~/.kinoko/registry/extensions/`); Enter installs one into `~/.kinoko/ext/<name>/`.
+`"extensionsRepo"` in the config points the page at another repository. `examples/ext/hello` is
 the smallest example. Offline, the page lists the last fetched copy and what is installed.
 
 ## Skills
@@ -375,12 +358,15 @@ kinoko heard of the resize stay as the terminal left them.
 ## Development
 
 ```
-kino run check    # kino-lint src && tsc checks && kino test src/testing
-kino run src/tui/demo.ts   # watch the region repaint while the editor stays live
+blood check                      # typecheck + ownership + wiring
+blood lint                       # zero warnings required (exit 0)
+blood test --engine native --release
+blood build kinoko.main -o kinoko-out/kinoko
 ```
 
+`blood run scripts/probe-engine.blood` reports what a local engine supports.
 `docs/PROGRESS.md` is the running log of what is done, what is deliberately not done, and why;
-`CHANGELOG.md` what each release brings. A release is a tag `vX.Y.Z` (package.json's version):
+`CHANGELOG.md` what each release brings. A release is a tag `vX.Y.Z` (package.blood's version):
 `.github/workflows/release.yml` builds the binaries and publishes them.
 
 ## License

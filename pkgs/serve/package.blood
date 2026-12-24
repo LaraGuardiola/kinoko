@@ -1,0 +1,6 @@
+Package {
+    name: "serve"
+    version: "0.7.1"
+    src: "src"
+    entry: "serve.main"
+}

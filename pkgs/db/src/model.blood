@@ -1,0 +1,233 @@
+/// Public record and input types for the Kinoko Blood persistence prototype.
+namespace kinoko_db
+
+pub struct ProjectRecord {
+    pub id: str,
+    pub cwd: str,
+    pub name: str,
+    pub last_opened_at: i64,
+    pub created_at: i64,
+    pub archived: bool,
+}
+
+pub struct SessionRecord {
+    pub id: str,
+    pub project_id: str,
+    pub cwd: str,
+    pub title: Option<str>,
+    pub initial_model: str,
+    pub active_model: Option<str>,
+    pub active_base_url: Option<str>,
+    pub active_context_window: Option<i64>,
+    pub active_branch_id: Option<str>,
+    pub head_message_id: Option<str>,
+    pub message_count: i64,
+    pub compaction_count: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub deleted_at: Option<i64>,
+}
+
+pub struct BranchRecord {
+    pub id: str,
+    pub session_id: str,
+    pub name: str,
+    pub head_message_id: Option<str>,
+    pub parent_branch_id: Option<str>,
+    pub fork_from_message_id: Option<str>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub struct MessageInput {
+    pub id: str = "",
+    pub parent_id: Option<str> = .None,
+    pub role: str = "user",
+    pub content: str = "",
+    pub thinking: Option<str> = .None,
+    pub tool_calls_json: Option<str> = .None,
+    pub tool_call_id: Option<str> = .None,
+    pub images_json: Option<str> = .None,
+    pub diff: Option<str> = .None,
+    pub code: Option<str> = .None,
+    pub stop_reason: Option<str> = .None,
+    pub usage_json: Option<str> = .None,
+    pub replay_json: Option<str> = .None,
+}
+
+pub struct MessageRecord {
+    pub seq: i64,
+    pub id: str,
+    pub session_id: str,
+    pub branch_id: str,
+    pub parent_id: Option<str>,
+    pub role: str,
+    pub content: str,
+    pub thinking: Option<str>,
+    pub tool_calls_json: Option<str>,
+    pub tool_call_id: Option<str>,
+    pub images_json: Option<str>,
+    pub diff: Option<str>,
+    pub code: Option<str>,
+    pub stop_reason: Option<str>,
+    pub usage_json: Option<str>,
+    pub replay_json: Option<str>,
+    pub tokens_est: i64,
+    pub created_at: i64,
+}
+
+pub struct CompactionRecord {
+    pub id: str,
+    pub session_id: str,
+    pub branch_id: str,
+    pub summary_message_id: str,
+    pub keep_from_message_id: str,
+    pub tokens_before: Option<i64>,
+    pub tokens_after: Option<i64>,
+    pub created_at: i64,
+}
+
+pub struct SessionDetail {
+    pub session: SessionRecord,
+    pub branches: Vec<BranchRecord>,
+    pub messages: Vec<MessageRecord>,
+    pub compactions: Vec<CompactionRecord>,
+}
+
+pub struct ListSessionsOptions {
+    pub cwd: Option<str> = .None,
+    pub project_id: Option<str> = .None,
+    pub include_empty: bool = true,
+    pub limit: i64 = 50,
+    pub offset: i64 = 0,
+}
+
+pub struct SessionSearchHit {
+    pub session_id: str,
+    pub message_id: str,
+    pub branch_id: str,
+    pub role: str,
+    pub content: str,
+    pub title: Option<str>,
+    pub cwd: str,
+    pub created_at: i64,
+    pub rank: f64,
+}
+
+pub struct MemoryInput {
+    pub id: str = "",
+    pub project_id: Option<str> = .None,
+    pub kind: str = "fact",
+    pub title: str,
+    pub content: str,
+    pub tags: Vec<str> = [],
+    pub importance: f64 = 0.5,
+    pub pinned: bool = false,
+    pub embedding_model: Option<str> = .None,
+    pub vec: Option<Vec<u8>> = .None,
+}
+
+pub struct MemoryRecord {
+    pub id: str,
+    pub project_id: Option<str>,
+    pub kind: str,
+    pub title: str,
+    pub content: str,
+    pub tags: Vec<str>,
+    pub importance: f64,
+    pub pinned: bool,
+    pub embedding_model: Option<str>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub struct SearchMemoriesOptions {
+    pub kind: Option<str> = .None,
+    pub project_id: Option<str> = .None,
+    pub limit: i64 = 10,
+    pub query_vec: Option<Vec<u8>> = .None,
+}
+
+pub struct ListMemoriesOptions {
+    pub kind: Option<str> = .None,
+    pub project_id: Option<str> = .None,
+    pub pinned: Option<bool> = .None,
+    pub limit: i64 = 100,
+    pub offset: i64 = 0,
+}
+
+pub struct MemoryHit {
+    pub memory: MemoryRecord,
+    pub score: f64,
+    pub rank: f64,
+    pub fts_rank: Option<u64> = .None,
+    pub vec_rank: Option<u64> = .None,
+    pub cosine_similarity: Option<f64> = .None,
+}
+
+pub struct KvEntry {
+    pub ns: str,
+    pub key: str,
+    pub value_json: str,
+    pub updated_at: i64,
+}
+
+pub struct ToolAuditInput {
+    pub id: str = "",
+    pub session_id: Option<str> = .None,
+    pub message_id: Option<str> = .None,
+    pub agent_id: Option<str> = .None,
+    pub tool_name: str,
+    pub args_json: str = "{}",
+    pub decision: str = "auto",
+    pub approved_by: Option<str> = .None,
+    pub ok: bool = true,
+    pub duration_ms: i64 = 0,
+    pub exit_code: Option<i64> = .None,
+    pub created_at: Option<i64> = .None,
+}
+
+@derive(Copy)
+pub struct MigrationResult {
+    pub files_scanned: i64,
+    pub sessions_imported: i64,
+    pub messages_imported: i64,
+    pub skipped: i64,
+}
+
+@derive(Copy)
+pub struct TableCounts {
+    pub projects: i64,
+    pub sessions: i64,
+    pub messages: i64,
+    pub compactions: i64,
+    pub memories: i64,
+    pub tool_audit: i64,
+    pub kv_store: i64,
+}
+
+pub struct DbStats {
+    pub path: str,
+    pub schema_version: i64,
+    pub encrypted: bool,
+    pub cipher: str,
+    pub key_mode: str = "none",
+    pub pq_algorithm: str,
+    pub sqlite_version: str = "bsqlite-pure-blood",
+    pub stmt_cache_len: u64 = 0u64,
+    pub stmt_cache_hits: u64 = 0u64,
+    pub stmt_cache_misses: u64 = 0u64,
+    pub counts: TableCounts,
+}
+
+pub struct CreateSessionInput {
+    pub id: str = "",
+    pub cwd: str,
+    pub model: str,
+    pub title: Option<str> = .None,
+    pub created_at: i64 = 0,
+    pub active_model: Option<str> = .None,
+    pub active_base_url: Option<str> = .None,
+    pub active_context_window: Option<i64> = .None,
+    pub branch_name: str = "main",
+}

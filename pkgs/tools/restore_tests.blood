@@ -1,0 +1,73 @@
+namespace ktools;
+
+fn pair(id: str, name: str, args: std.json.Value, result: str) -> Vec<core.Message> {
+    let out: Vec<core.Message> = Vec.new();
+    out.push(core.Message {
+        id: "a${id}",
+        role: core.Role.Assistant,
+        content: "",
+        tool_calls: [core.ToolCall { id: id.clone(), name: name.clone(), args: args.clone() }],
+    });
+    out.push(core.Message {
+        id: "t${id}",
+        role: core.Role.Tool,
+        content: result.clone(),
+        tool_call_id: Option.Some { value: id.clone() },
+    });
+    out
+}
+
+fn push_pair(mut history: Vec<core.Message>, id: str, name: str, args: std.json.Value, result: str) {
+    let chunk: Vec<core.Message> = pair(id, name, args, result);
+    for m in chunk { history.push(m.clone()) }
+}
+
+test "restore: files exactly as last seen need no fresh read, changed/partial still do" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TrackerStore.Memory } {
+        tracker_reset();
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ktools-restore")?;
+        defer { std.r#test.TempDir.close_quiet(move td) };
+        let dir: str = std.r#test.TempDir.path(td);
+        std.sys.Fs.write_atomic(std.r#test.TempDir.join(td, "written.ts")?, "const a = 1;\n")?;
+        std.sys.Fs.write_atomic(std.r#test.TempDir.join(td, "edited.ts")?, "let x = 2;\nlet y = 3;\n")?;
+        std.sys.Fs.write_atomic(std.r#test.TempDir.join(td, "changed.ts")?, "someone else's version\n")?;
+        std.sys.Fs.write_atomic(std.r#test.TempDir.join(td, "read.ts")?, "line one\n\nline three\n")?;
+        std.sys.Fs.write_atomic(std.r#test.TempDir.join(td, "partial.ts")?, "a\nb\nc\n")?;
+        let history: Vec<core.Message> = Vec.new();
+        push_pair(mut history, "1", "write", core.jsonx.parse(r#"{"path":"written.ts","content":"const a = 1;\n"}"#)?, "wrote 1 lines (13 chars) to written.ts");
+        push_pair(mut history, "2", "write", core.jsonx.parse(r#"{"path":"edited.ts","content":"let x = 1;\nlet y = 3;\n"}"#)?, "wrote 2 lines");
+        push_pair(mut history, "3", "edit", core.jsonx.parse(r#"{"path":"edited.ts","edits":[{"old":"x = 1","new":"x = 2"}]}"#)?, "edited edited.ts: 1 edit(s) applied");
+        push_pair(mut history, "4", "write", core.jsonx.parse(r#"{"path":"changed.ts","content":"the model's version\n"}"#)?, "wrote 1 lines");
+        push_pair(mut history, "5", "read", core.jsonx.parse(r#"{"path":"read.ts"}"#)?, "1: line one\n2: \n3: line three");
+        push_pair(mut history, "6", "read", core.jsonx.parse(r#"{"path":"partial.ts","limit":1}"#)?, "1: a\n[lines 1-1 of 3; continue with offset=2]");
+        push_pair(mut history, "7", "write", core.jsonx.parse(r#"{"path":"gone.ts","content":"x"}"#)?, "wrote 1 lines");
+        let restored: u64 = restore_tracker(history, dir);
+        assert restored == 3u64;
+        assert check_read(std.r#test.TempDir.join(td, "written.ts")?, Option.None) is .None;
+        assert check_read(std.r#test.TempDir.join(td, "edited.ts")?, Option.None) is .None;
+        assert check_read(std.r#test.TempDir.join(td, "read.ts")?, Option.None) is .None;
+        let ch: Option<str> = check_read(std.r#test.TempDir.join(td, "changed.ts")?, Option.None);
+        assert match ch { .Some(msg) => msg.contains("read first"), .None => false };
+        let pa: Option<str> = check_read(std.r#test.TempDir.join(td, "partial.ts")?, Option.None);
+        assert match pa { .Some(msg) => msg.contains("read first"), .None => false }
+    }
+}
+
+test "restore: failed write/edit teaches nothing; edit on unknown stays unknown" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TrackerStore.Memory } {
+        tracker_reset();
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ktools-restore2")?;
+        defer { std.r#test.TempDir.close_quiet(move td) };
+        let dir: str = std.r#test.TempDir.path(td);
+        std.sys.Fs.write_atomic(std.r#test.TempDir.join(td, "a.ts")?, "new\n")?;
+        std.sys.Fs.write_atomic(std.r#test.TempDir.join(td, "b.ts")?, "b2\n")?;
+        let history: Vec<core.Message> = Vec.new();
+        push_pair(mut history, "1", "write", core.jsonx.parse(r#"{"path":"a.ts","content":"new\n"}"#)?, "ERROR: you must read this file before changing it");
+        push_pair(mut history, "2", "edit", core.jsonx.parse(r#"{"path":"b.ts","edits":[{"old":"b1","new":"b2"}]}"#)?, "edited b.ts: 1 edit(s) applied");
+        assert restore_tracker(history, dir) == 0u64;
+        let a: Option<str> = check_read(std.r#test.TempDir.join(td, "a.ts")?, Option.None);
+        let b: Option<str> = check_read(std.r#test.TempDir.join(td, "b.ts")?, Option.None);
+        assert match a { .Some(msg) => msg.contains("read first"), .None => false };
+        assert match b { .Some(msg) => msg.contains("read first"), .None => false }
+    }
+}

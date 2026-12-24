@@ -1,0 +1,440 @@
+/// The live-region model and formatting helpers: pure functions that decide how rows look.
+namespace tui
+
+pub const STREAM_ROWS: u64 = 12u64
+pub const ABORTED: str = "Aborted by user"
+
+@derive(Copy, Eq, Show)
+pub enum BlockKind { User, Thinking, Assistant, Tool, System }
+
+pub struct ToolView {
+    pub id: Option<str> = .None
+    pub name: str
+    pub args: str
+    pub output: str
+    pub aborted: bool = false
+    pub diff: Option<str> = .None
+    pub code: Option<str> = .None
+    pub images: Vec<core.Image> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum QueuedKind { Steer, FollowUp }
+
+pub struct QueuedView {
+    pub kind: QueuedKind
+    pub text: str
+}
+
+@derive(Copy)
+pub struct Tokens {
+    pub context: u64 = 0u64
+    pub input: u64 = 0u64
+    pub cache_read: u64 = 0u64
+    pub output: u64 = 0u64
+}
+
+pub struct ToolLine {
+    pub name: str
+    pub args: str
+    pub live: bool
+}
+
+pub struct OpenBlock {
+    pub kind: BlockKind
+    pub text: str
+    pub gap: bool
+}
+
+pub struct RegionInput {
+    pub open: Option<OpenBlock> = .None
+    pub tools: Vec<ToolLine> = []
+    pub tool_gap: bool = false
+    pub pulse: Option<f64> = .None
+    pub marker: str = ""
+    pub marker_alert: bool = false
+    pub marker_cream: bool = false
+    pub queued: Vec<QueuedView> = []
+    pub approval: Vec<str> = []
+    pub has_approval: bool = false
+    pub editor_lines: Vec<str> = [""]
+    pub editor_row: u64 = 0u64
+    pub editor_col: u64 = 0u64
+    pub status: str = ""
+    pub place: str = ""
+    pub thinking: str = ""
+    pub jobs: str = ""
+    pub extension: str = ""
+    pub rule_glow: Option<RuleGlow> = .None
+    pub menu: Vec<str> = []
+    pub tail_cols: Option<u64> = .None
+    pub viewport_rows: Option<u64> = .None
+    pub viewport_cols: Option<u64> = .None
+}
+
+pub struct Region {
+    pub lines: Vec<str>
+    pub row: u64
+    pub col: u64
+    pub upper: u64
+}
+
+fn trim_block_edges(text: str) -> str {
+    let s: str = text.clone()
+    while s.len > 0u64 && s.byte(0u64) == 10u8 { s = s[1u64..s.len].clone() }
+    while s.len > 0u64 && s.byte(s.len - 1u64) == 10u8 { s = s[0..s.len - 1u64].clone() }
+    std.text.replace(s, "\t", "    ")
+}
+
+pub fn thinking_block(text: str) -> str {
+    let out: str = ""
+    let lines: Vec<str> = text.split("\n")
+    for i in 0..lines.len() {
+        if i > 0u64 { out.push("\n") }
+        out.push("${render.ANSI_DIM}${render.ANSI_ITALIC}${lines[i]}${render.ANSI_RESET}")
+    }
+    out
+}
+
+fn indent_of(line: str) -> str {
+    let n: u64 = 0u64
+    while n < line.len && line.byte(n) == 32u8 { n += 1u64 }
+    line[0..n].clone()
+}
+
+fn no_fence_hook(lang: str, source: str, width: u64) -> Option<Vec<str>> {
+    let _ = lang
+    let _ = source
+    let _ = width
+    .None
+}
+
+
+pub fn format_block(kind: BlockKind, text: str, width: Option<u64>) -> str {
+    format_block_hook(kind, text, width, no_fence_hook)
+}
+
+/// Like format_block, with the root's extension fence renderers.
+pub fn format_block_ext(kind: BlockKind, text: str, width: Option<u64>) -> str needs { render.FenceHooks } {
+    let body: str = trim_block_edges(text)
+    if body == "" { return "" }
+    if kind is .Assistant {
+        let w: u64 = match width { .Some(v) => v, .None => 80u64 }
+        render.markdown_text_hooked(body, w, true)
+    } else {
+        format_block(kind, text, width)
+    }
+}
+
+/// Like format_block, with the markdown fence/math hook (Mermaid, LaTeX and extension fences).
+pub fn format_block_hook(kind: BlockKind, text: str, width: Option<u64>, hook: fn(str, str, u64) -> Option<Vec<str>>) -> str {
+    let body: str = trim_block_edges(text)
+    if body == "" { return "" }
+    match kind {
+        .User => {
+            let out: str = ""
+            let lines: Vec<str> = body.split("\n")
+            for i in 0..lines.len() {
+                if i > 0u64 { out.push("\n") }
+                out.push("${render.ANSI_USER}${lines[i]}${render.ANSI_RESET}")
+            }
+            out
+        },
+        .Thinking => thinking_block(body),
+        .Assistant => {
+            let w: u64 = match width { .Some(v) => v, .None => 80u64 }
+            let rows: Vec<str> = render.render_markdown_with(body.clone(), w, true, hook)
+            std.text.join(rows, "\n")
+        },
+        .Tool | .System => {
+            match width {
+                .None => body,
+                .Some(w) => {
+                    let out: str = ""
+                    let lines: Vec<str> = body.split("\n")
+                    let first: bool = true
+                    for line in lines {
+                        let indent: str = indent_of(line)
+                        let wrapped: Vec<str> = render.wrap_words(line.clone(), w, indent)
+                        for row in wrapped {
+                            if !first { out.push("\n") }
+                            out.push(row.clone())
+                            first = false
+                        }
+                    }
+                    out
+                },
+            }
+        },
+    }
+}
+
+pub fn split_stable(text: str, cols: Option<u64>, limit: u64) -> Option<render.SplitStable> {
+    let c: u64 = match cols { .Some(v) => v, .None => 80u64 }
+    render.split_stable(text, c, limit)
+}
+
+fn labelled_rule(width: u64, label: str, jobs: str, extension: str, glow: Option<RuleGlow>) -> str {
+    let own: str = if label != "" { "${render.ANSI_BOLD}${render.ANSI_CREAM}${label}${render.ANSI_RESET}" } else { "" }
+    let job: str = if jobs != "" { "${JOBS_COLOR}${jobs}${render.ANSI_RESET}" } else { "" }
+    let ext: str = if extension != "" {
+        let e: str = extension.clone()
+        if e.starts_with("●") {
+            "${render.ANSI_CREAM}${render.ANSI_AMANITA}●${render.ANSI_CREAM}${e[3u64..e.len]}${render.ANSI_RESET}"
+        } else { "${render.ANSI_CREAM}${e}${render.ANSI_RESET}" }
+    } else { "" }
+    let labels: Vec<str> = []
+    if ext != "" { labels.push(ext) }
+    if job != "" { labels.push(job) }
+    if own != "" { labels.push(own) }
+    let used: u64 = if labels.len() == 0u64 { 0u64 } else {
+        let sum: u64 = 0u64
+        for l in labels.clone() { sum += render.visible_length(l) + 2u64 }
+        let gaps: u64 = if labels.len() > 1u64 { (labels.len() - 1u64) * 2u64 } else { 0u64 }
+        sum + gaps + 2u64
+    }
+    if labels.len() == 0u64 || width < used + 4u64 { return rule_segment(0u64, width, glow, false) }
+    let left: u64 = width - used
+    let out: str = rule_segment(0u64, left, glow, false)
+    let col: u64 = left
+    for i in 0..labels.len() {
+        if i > 0u64 {
+            out.push(" ")
+            out.push(rule_segment(col + 1u64, 2u64, glow, false))
+            col += 3u64
+        }
+        out.push(" ")
+        out.push(labels[i].clone())
+        col += 1u64 + render.visible_length(labels[i].clone())
+    }
+    out.push(" ")
+    out.push(rule_segment(col + 1u64, 2u64, glow, false))
+    out
+}
+
+const JOBS_COLOR: str = "\u{1b}[38;5;214m"
+
+fn place_row(place: str) -> str {
+    let open: i64 = -1i64
+    for i in 0..place.len {
+        if place.byte(i) == 40u8 { open = i.to_i64(); break }
+    }
+    if open < 0i64 || !place.ends_with(")") {
+        return "${render.ANSI_CREAM}${place}${render.ANSI_RESET}"
+    }
+    let at: u64 = open.to_u64()
+    let stem: str = place[0..at].clone()
+    let branch: str = place[at + 1u64..place.len - 1u64].clone()
+    "${render.ANSI_CREAM}${std.text.trim_end(stem)}${render.ANSI_RESET} ${render.ANSI_AMANITA}(${branch})${render.ANSI_RESET}"
+}
+
+fn with_cursor(line: str, col: u64) -> str {
+    if col >= line.len {
+        return "${line}${render.ANSI_INVERSE} ${render.ANSI_RESET}"
+    }
+    let d: std.text.Decoded = std.text.decode_char(line, col)
+    let step: u64 = if d.len == 0u64 { 1u64 } else { d.len }
+    "${line[0..col]}${render.ANSI_INVERSE}${line[col..col + step]}${render.ANSI_RESET}${line[col + step..line.len]}"
+}
+
+fn region_rows(rows: Vec<str>, row: u64, col: u64, width: Option<u64>, upper: u64) -> Region {
+    let flat: Vec<str> = []
+    for line in rows {
+        flat.push(flatten_row(line))
+    }
+    match width {
+        .None => Region { lines: flat, row, col, upper },
+        .Some(w) => {
+            let max: u64 = if w > 2u64 { w - 2u64 } else { 1u64 }
+            let clipped: Vec<str> = []
+            for line in flat { clipped.push(render.clip_ansi(line, max)) }
+            Region { lines: clipped, row, col: std.num.min<u64>(col, max), upper }
+        },
+    }
+}
+
+fn flatten_row(line: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < line.len {
+        let b: u8 = line.byte(i)
+        if b == 13u8 {
+            out.push(" ↵ ")
+            if i + 1u64 < line.len && line.byte(i + 1u64) == 10u8 { i += 2u64 } else { i += 1u64 }
+        } else if b == 10u8 {
+            out.push(" ↵ ")
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(line, i)
+            let step: u64 = if d.len == 0u64 { 1u64 } else { d.len }
+            out.push(line[i..i + step])
+            i += step
+        }
+    }
+    out
+}
+
+pub fn live_region(input: RegionInput) -> Region {
+    let tail: Vec<str> = []
+    match input.open {
+        .Some(open) => {
+            let cols: Option<u64> = match input.tail_cols { .Some(v) => .Some(v), .None => input.viewport_cols }
+            let width: Option<u64> = match cols { .Some(v) => .Some(if v > 2u64 { v - 2u64 } else { 1u64 }), .None => .None }
+            let text: str = format_block(open.kind, open.text.clone(), width)
+            if text != "" {
+                if open.gap { tail.push("") }
+                for line in text.split("\n") { tail.push(line.clone()) }
+            }
+        },
+        .None => (),
+    }
+    if input.tools.len() > 0u64 && input.tool_gap { tail.push("") }
+    for t in input.tools {
+        if t.live {
+            let dot: str = match input.pulse { .Some(p) => pulse_dot(p), .None => render.ANSI_TOOL_DOT }
+            tail.push("${tool_head(t.name.clone(), t.args.clone(), dot)} ${render.ANSI_DIM}…${render.ANSI_RESET}")
+        } else {
+            let suffix: str = if t.args == "" { "" } else { " ${t.args}" }
+            tail.push("${render.ANSI_DIM}● ${t.name}${suffix}${render.ANSI_RESET}")
+        }
+    }
+    if input.marker != "" {
+        let style: str = if input.marker_alert { render.ANSI_AMANITA }
+            else if input.marker_cream { render.ANSI_CREAM }
+            else { render.ANSI_INVERSE }
+        tail.push("")
+        tail.push("${style}${input.marker}${render.ANSI_RESET}")
+    }
+    if input.has_approval {
+        for line in input.approval { tail.push(line.clone()) }
+    }
+    if input.queued.len() > 0u64 {
+        let mut_steering: bool = false
+        for q in input.queued { if q.kind is .Steer { mut_steering = true; break } }
+        let hint: str = if mut_steering { "alt+x send now · alt+c cancel · alt+↑ edit the last" } else { "alt+c cancel · alt+↑ edit the last" }
+        tail.push("")
+        tail.push("${render.ANSI_DIM}${hint}${render.ANSI_RESET}")
+        for q in input.queued {
+            let tag: str = if q.kind is .Steer { "[steer]" } else { "[follow-up]" }
+            let lines: Vec<str> = q.text.split("\n")
+            let first: str = if lines.len() > 0u64 { lines[0].clone() } else { "" }
+            let more: str = if lines.len() > 1u64 { " …" } else { "" }
+            tail.push("${render.ANSI_CREAM}${tag} ${first}${more}${render.ANSI_RESET}")
+        }
+    }
+    let editor: Vec<str> = []
+    for i in 0..input.editor_lines.len() {
+        if i == input.editor_row { editor.push(with_cursor(input.editor_lines[i].clone(), input.editor_col)) }
+        else { editor.push(input.editor_lines[i].clone()) }
+    }
+    let vp_cols: u64 = match input.viewport_cols { .Some(v) => v, .None => 80u64 }
+    let rule_width: u64 = if vp_cols > 2u64 { vp_cols - 2u64 } else { 1u64 }
+    let rule: str = rule_segment(0u64, rule_width, input.rule_glow, true)
+    let mut_head: Vec<str> = ["", labelled_rule(rule_width, input.thinking.clone(), input.jobs.clone(), input.extension.clone(), input.rule_glow)]
+    let foot: Vec<str> = []
+    foot.push(rule.clone())
+    for m in input.menu { foot.push(m.clone()) }
+    if input.place != "" { foot.push(place_row(input.place.clone())) }
+    foot.push(input.status.clone())
+    let mut_tail: Vec<str> = tail.clone()
+    let tail_cols: Option<u64> = match input.tail_cols { .Some(v) => .Some(v), .None => input.viewport_cols }
+    let width_opt: Option<u64> = match tail_cols { .Some(v) => .Some(if v > 2u64 { v - 2u64 } else { 1u64 }), .None => .None }
+    if width_opt is .Some(w) {
+        let wrapped: Vec<str> = []
+        for line in mut_tail {
+            for r in render.wrap_ansi(line.clone(), w) { wrapped.push(r.clone()) }
+        }
+        mut_tail = wrapped
+    }
+    match input.viewport_rows {
+        .None => {
+            let rows: Vec<str> = []
+            for r in mut_tail { rows.push(r.clone()) }
+            for r in mut_head.clone() { rows.push(r.clone()) }
+            for r in editor { rows.push(r.clone()) }
+            for r in foot { rows.push(r.clone()) }
+            let row: u64 = mut_tail.len() + mut_head.len() + input.editor_row
+            let upper: u64 = mut_tail.len() + std.num.min<u64>(1u64, mut_head.len())
+            region_rows(rows, row, input.editor_col, input.viewport_cols, upper)
+        },
+        .Some(vp) => {
+            if vp < 2u64 {
+                let rows: Vec<str> = []
+                for r in mut_tail { rows.push(r.clone()) }
+                for r in mut_head.clone() { rows.push(r.clone()) }
+                for r in editor { rows.push(r.clone()) }
+                for r in foot { rows.push(r.clone()) }
+                let row: u64 = mut_tail.len() + mut_head.len() + input.editor_row
+                let upper: u64 = mut_tail.len() + std.num.min<u64>(1u64, mut_head.len())
+                return region_rows(rows, row, input.editor_col, input.viewport_cols, upper)
+            }
+            let mut_foot: Vec<str> = foot.clone()
+            let mut_head2: Vec<str> = mut_head.clone()
+            if vp < mut_head2.len() + mut_foot.len() + 1u64 {
+                mut_head2 = []
+                mut_foot = [input.status.clone()]
+            }
+            let editor_room: u64 = if vp > mut_head2.len() + mut_foot.len() { vp - mut_head2.len() - mut_foot.len() } else { 1u64 }
+            let editor_len: u64 = editor.len()
+            let mut_estart: i64 = input.editor_row.to_i64() - editor_room.to_i64() + 1i64
+            let max_estart: i64 = editor_len.to_i64() - editor_room.to_i64()
+            let clamped: i64 = if mut_estart < 0i64 { 0i64 } else if mut_estart > max_estart { max_estart } else { mut_estart }
+            let estart: u64 = if clamped < 0i64 { 0u64 } else { clamped.to_u64() }
+            let visible_editor: Vec<str> = if editor_len <= editor_room { editor.clone() } else { editor.slice(estart, estart + editor_room) }
+            let used_editor: u64 = visible_editor.len()
+            let content_room: u64 = if vp > used_editor + mut_head2.len() + mut_foot.len() {
+                vp - used_editor - mut_head2.len() - mut_foot.len()
+            } else { 0u64 }
+            let visible_tail: Vec<str> = if content_room == 0u64 { [] } else {
+                let from: u64 = if mut_tail.len() > content_room { mut_tail.len() - content_room } else { 0u64 }
+                mut_tail.slice(from, mut_tail.len())
+            }
+            let rows: Vec<str> = []
+            for r in visible_tail.clone() { rows.push(r.clone()) }
+            for r in mut_head2.clone() { rows.push(r.clone()) }
+            for r in visible_editor { rows.push(r.clone()) }
+            for r in mut_foot { rows.push(r.clone()) }
+            let row: u64 = visible_tail.len() + mut_head2.len() + input.editor_row - estart
+            let upper: u64 = visible_tail.len() + std.num.min<u64>(1u64, mut_head2.len())
+            region_rows(rows, row, input.editor_col, input.viewport_cols, upper)
+        },
+    }
+}
+
+pub fn format_status_line(running: bool, model: str, tokens: Tokens, context_window: u64, cost: f64, backend: Option<BackendStats>) -> str {
+    let used: u64 = tokens.context
+    let cache: u64 = if tokens.input > 0u64 { (tokens.cache_read.to_f64() / tokens.input.to_f64() * 100.0 + 0.5).to_u64() } else { 0u64 }
+    let full: str = if context_window > 0u64 { " ${round_pct(used, context_window)}%" } else { "" }
+    let mut_parts: Vec<str> = []
+    mut_parts.push(if running { "RUNNING" } else { "IDLE" })
+    mut_parts.push(model_name(model))
+    match backend {
+        .Some(bs) => match bs.tok_s {
+            .Some(tok) => {
+                let word: str = if bs.live { "🍄" } else { "~" }
+                let speed: str = "${word} "
+                std.text.push_f64(mut speed, tok, 1u8)
+                speed.push(" tok/s")
+                mut_parts.push(speed)
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    mut_parts.push("${commas(used)}/${commas(context_window)} tok${full}")
+    mut_parts.push("↑ ${commas(tokens.input)} ↓ ${commas(tokens.output)}")
+    mut_parts.push("cache ${cache}%")
+    if cost > 0.0 {
+        let money: str = "$"
+        std.text.push_f64(mut money, cost, 4u8)
+        mut_parts.push(money)
+    }
+    let out: str = ""
+    let first: bool = true
+    for part in mut_parts {
+        if !first { out.push("${render.ANSI_DIM} | ${render.ANSI_RESET}") }
+        out.push(part.clone())
+        first = false
+    }
+    out
+}

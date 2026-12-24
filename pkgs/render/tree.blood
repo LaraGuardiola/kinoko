@@ -1,0 +1,321 @@
+/// Directory trees (`tree` output or ones models draw): guides dimmed, folders coloured,
+/// comments set apart, ASCII guides (`|--`, `` `-- ``) drawn as box lines. A row too long imports
+/// wraps under its own name with the guides kept. Ported from src/tui/tree.ts.
+namespace render
+
+const TREE_GUIDE: str = "\x1b[38;2;92;98;124m"
+const TREE_FOLDER: str = "\x1b[1m\x1b[38;2;130;170;255m"
+const TREE_COMMENT: str = "\x1b[3m\x1b[38;2;120;126;154m"
+const TREE_OFF: str = "\x1b[39m\x1b[22m\x1b[23m"
+
+@derive(Copy)
+struct TreeConnect {
+    at: u64,
+    len: u64,
+}
+
+priv fn tree_eq_at(s: str, at: u64, pat: str) -> bool {
+    if at > s.len || pat.len > s.len - at {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pat.len {
+        if s.byte(at + i) != pat.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tree_scalar_step(s: str, at: u64) -> u64 {
+    let d: std.text.Decoded = std.text.decode_char(s, at)
+    if d.len > 0u64 { d.len } else { 1u64 }
+}
+
+/// Earliest connector (`├──`, `└──`, `|--`, `` `-- ``, `+--`, `\--`) in `line`.
+priv fn tree_connector(line: str) -> Option<TreeConnect> {
+    let i: u64 = 0u64
+    while i < line.len {
+        if tree_eq_at(line, i, "├──") { return .Some(TreeConnect { at: i, len: 9u64 }) }
+        if tree_eq_at(line, i, "├─") { return .Some(TreeConnect { at: i, len: 6u64 }) }
+        if tree_eq_at(line, i, "└──") { return .Some(TreeConnect { at: i, len: 9u64 }) }
+        if tree_eq_at(line, i, "└─") { return .Some(TreeConnect { at: i, len: 6u64 }) }
+        if tree_eq_at(line, i, "|--") || tree_eq_at(line, i, "`--")
+            || tree_eq_at(line, i, "+--") || tree_eq_at(line, i, "\\--") {
+            return .Some(TreeConnect { at: i, len: 3u64 })
+        }
+        i += tree_scalar_step(line, i)
+    }
+    .None
+}
+
+priv fn tree_box_char(c: u32) -> bool {
+    let box: [u32; 12] = [
+        0x2500u32, 0x2501u32, 0x2502u32, 0x2503u32, 0x2524u32, 0x2510u32,
+        0x2518u32, 0x253cu32, 0x252cu32, 0x2534u32, 0x2550u32, 0x2551u32,
+    ]
+    for x in box {
+        if c == x { return true }
+    }
+    false
+}
+
+priv fn tree_tail_bar(c: u32) -> bool {
+    let bars: [u32; 6] = [0x2502u32, 0x2503u32, 0x2524u32, 0x2510u32, 0x2518u32, 0x2551u32]
+    for x in bars {
+        if c == x { return true }
+    }
+    false
+}
+
+priv fn tree_is_space(c: u32) -> bool {
+    c == 32u32 || c == 9u32 || c == 10u32 || c == 11u32 || c == 12u32 || c == 13u32
+        || c == 0x00a0u32
+}
+
+priv fn tree_guides_only(prefix: str) -> bool {
+    let i: u64 = 0u64
+    while i < prefix.len {
+        let d: std.text.Decoded = std.text.decode_char(prefix, i)
+        let c: u32 = d.c
+        let ok: bool = tree_is_space(c) || c == 0x2502u32 || c == '|'
+        if !ok { return false }
+        i += if d.len > 0u64 { d.len } else { 1u64 }
+    }
+    true
+}
+
+/// A line of a tree: guides (│ or |, spaces) then a connector and a name. Box-drawn tables
+/// (├────┤ ... │ ┤ ┐ ┘) are rejected.
+pub fn is_tree_line(line: str) -> bool {
+    let conn: Option<TreeConnect> = tree_connector(line)
+    if conn is .None {
+        return false
+    }
+    let at: u64 = match conn {
+        .Some(c) => c.at,
+        .None => return false,
+    }
+    let clen: u64 = match conn {
+        .Some(c) => c.len,
+        .None => 0u64,
+    }
+    if !tree_guides_only(line[0..at].clone()) {
+        return false
+    }
+    let rest: str = line[at + clen..line.len].clone()
+    let pos: u64 = 0u64
+    while pos < rest.len {
+        let d: std.text.Decoded = std.text.decode_char(rest, pos)
+        if !tree_is_space(d.c) { break }
+        pos += if d.len > 0u64 { d.len } else { 1u64 }
+    }
+    if pos >= rest.len {
+        return false
+    }
+    let d0: std.text.Decoded = std.text.decode_char(rest, pos)
+    if tree_box_char(d0.c) {
+        return false
+    }
+    // Reject a row ending on a box border: `[│┃┤┐┘║]\s*$`.
+    let end: u64 = rest.len
+    while end > 0u64 {
+        let back: u64 = std.text.floor_char_boundary(rest, end - 1u64)
+        let d: std.text.Decoded = std.text.decode_char(rest, back)
+        if !tree_is_space(d.c) { break }
+        end = back
+    }
+    if end > 0u64 {
+        let back: u64 = std.text.floor_char_boundary(rest, end - 1u64)
+        let d: std.text.Decoded = std.text.decode_char(rest, back)
+        if tree_tail_bar(d.c) {
+            return false
+        }
+    }
+    true
+}
+
+/// A fence holds a tree when at least two of its lines are tree lines.
+pub fn is_tree(lines: [str]) -> bool {
+    let n: u64 = 0u64
+    for line in lines {
+        if is_tree_line(line) {
+            n += 1u64
+            if n >= 2u64 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+struct TreeRow {
+    guides: str,
+    connector: str,
+    name: str,
+    comment: str,
+    gap: str,
+    depth: i64,
+}
+
+priv fn tree_marker_at(rest: str, at: u64) -> bool {
+    let n: u64 = rest.len
+    if at >= n {
+        return false
+    }
+    let b: u8 = rest.byte(at)
+    // '#' or '//' or '<-+' or '-->?' followed by whitespace.
+    if b == '#' {
+        return at + 1u64 < n && tree_is_space(rest.byte(at + 1u64).to_u32())
+    }
+    if tree_eq_at(rest, at, "//") {
+        return at + 2u64 < n && tree_is_space(rest.byte(at + 2u64).to_u32())
+    }
+    if tree_eq_at(rest, at, "←") {
+        return at + 3u64 < n && tree_is_space(rest.byte(at + 3u64).to_u32())
+    }
+    if b == '<' && at + 1u64 < n && rest.byte(at + 1u64) == '-' {
+        let j: u64 = at + 1u64
+        while j < n && rest.byte(j) == '-' {
+            j += 1u64
+        }
+        return j < n && tree_is_space(rest.byte(j).to_u32())
+    }
+    if tree_eq_at(rest, at, "--") {
+        let j: u64 = if at + 2u64 < n && rest.byte(at + 2u64) == '>' { at + 3u64 } else { at + 2u64 }
+        return j < n && tree_is_space(rest.byte(j).to_u32())
+    }
+    false
+}
+
+priv fn tree_split(rest: str) -> (str, str, str) {
+    let i: u64 = 0u64
+    while i < rest.len {
+        if tree_is_space(rest.byte(i).to_u32()) {
+            let start: u64 = i
+            while i < rest.len && tree_is_space(rest.byte(i).to_u32()) {
+                i += 1u64
+            }
+            let len: u64 = i - start
+            if start == 0u64 {
+                return ("", "", "")
+            }
+            if tree_marker_at(rest, i) || (len >= 2u64 && i < rest.len) {
+                return (
+                    rest[0..start].clone(),
+                    rest[i..rest.len].clone(),
+                    rest[start..i].clone(),
+                )
+            }
+        } else {
+            i += tree_scalar_step(rest, i)
+        }
+    }
+    (rest.clone(), "", "")
+}
+
+priv fn tree_replace_pipes(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        if text.byte(i) == '|' {
+            out.push("│")
+            i += 1u64
+        } else {
+            let step: u64 = tree_scalar_step(text, i)
+            out.push(text[i..i + step].clone())
+            i += step
+        }
+    }
+    out
+}
+
+priv fn tree_parse(line: str) -> TreeRow {
+    let conn: Option<TreeConnect> = tree_connector(line)
+    if conn is .None || !is_tree_line(line) {
+        let parts = tree_split(std.text.trim(line).clone())
+        return TreeRow {
+            guides: "",
+            connector: "",
+            name: parts.0,
+            comment: parts.1,
+            gap: parts.2,
+            depth: -1i64,
+        }
+    }
+    let at: u64 = match conn {
+        .Some(c) => c.at,
+        .None => 0u64,
+    }
+    let clen: u64 = match conn {
+        .Some(c) => c.len,
+        .None => 0u64,
+    }
+    let guides: str = tree_replace_pipes(line[0..at].clone())
+    let raw_conn: str = line[at..at + clen].clone()
+    let last: bool = raw_conn.starts_with("└") || raw_conn.starts_with("`")
+        || raw_conn.starts_with("\\")
+    let connector: str = if last { "└── " } else { "├── " }
+    let tail: str = std.text.trim(line[at + clen..line.len].clone())
+    let parts = tree_split(tail)
+    TreeRow {
+        guides: guides,
+        connector: connector,
+        name: parts.0,
+        comment: parts.1,
+        gap: parts.2,
+        depth: std.text.char_count(guides).to_i64(),
+    }
+}
+
+priv fn tree_paint(style: str, text: str, color: bool) -> str {
+    if color && text.len > 0u64 {
+        let out: str = style.clone()
+        out.push(text)
+        out.push(TREE_OFF)
+        out
+    } else {
+        text.clone()
+    }
+}
+
+/// The tree's rows, each at most `width` columns.
+pub fn tree_rows(lines: [str], width: u64, color: bool = true) -> Vec<str> {
+    let parsed: Vec<TreeRow> = Vec.new<TreeRow>()
+    for line in lines {
+        parsed.push(tree_parse(line))
+    }
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..parsed.len() {
+        let row: TreeRow = parsed[i]
+        let folder: bool = row.name.ends_with("/")
+        if !folder && i + 1u64 < parsed.len() {
+            if parsed[i + 1u64].depth > row.depth {
+                folder = true
+            }
+        }
+        let name: str = if folder { tree_paint(TREE_FOLDER, row.name.clone(), color) } else { row.name.clone() }
+        let guide_text: str = row.guides.clone()
+        guide_text.push(row.connector.clone())
+        let text: str = tree_paint(TREE_GUIDE, guide_text, color)
+        text.push(name)
+        if row.comment.len > 0u64 {
+            text.push(row.gap.clone())
+            text.push(tree_paint(TREE_COMMENT, row.comment.clone(), color))
+        }
+        let under: str = row.guides.clone()
+        if row.connector.starts_with("├") {
+            under.push("│   ")
+        } else if row.connector.len > 0u64 {
+            under.push("    ")
+        }
+        under.push("  ")
+        let indent: str = tree_paint(TREE_GUIDE, under, color)
+        let wrapped: Vec<str> = wrap_words(text, width, indent)
+        for piece in wrapped {
+            out.push(piece.clone())
+        }
+    }
+    out
+}

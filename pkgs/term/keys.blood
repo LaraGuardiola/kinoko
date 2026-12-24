@@ -1,0 +1,57 @@
+/// Which key means what, given only two facts about the app (pure, testable).
+namespace kterm;
+
+@derive(Copy, Eq, Show)
+pub enum KeyAction {
+    Abort,          // Esc while running
+    Quit,           // Ctrl-D on empty editor, or Ctrl-C with nothing to clear
+    ClearEditor,    // Ctrl-C with text in the editor
+    PullQueued,     // Alt+Up
+    PasteImage,     // Ctrl-V
+    SendNow,        // Alt+X while a steer waits
+    CancelQueued,   // Alt+C while messages wait
+    Submit,         // Enter
+    FollowUp,       // Alt+Enter while running
+    Editor,         // everything the editor handles
+    None,
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeyContext {
+    pub running: bool
+    pub editor_empty: bool
+}
+
+/// docs/interruption.md: Enter prompt/steer, Alt+Enter follow-up/prompt, Shift+Enter newline,
+/// Esc abort, Ctrl-C ladder, Alt+Up pull-queued, Ctrl-V paste image, Alt+X send-now, Alt+C cancel.
+pub fn action_for(key: Key, ctx: KeyContext) -> KeyAction {
+    match key.name {
+        .Escape => if ctx.running { .Abort } else { .None },
+        .CtrlC => {
+            if ctx.running { .Abort }
+            else if ctx.editor_empty { .Quit }
+            else { .ClearEditor }
+        },
+        .CtrlD => if ctx.editor_empty { .Quit } else { .None },
+        .CtrlV => .PasteImage,
+        .Enter => {
+            if key.alt { if ctx.running { .FollowUp } else { .Submit } } else { .Editor }
+        },
+        .Up => if key.alt { .PullQueued } else { .Editor },
+        .Char => {
+            if key.alt && ctx.running {
+                match key.char {
+                    .Some(ch) => {
+                        if ch == "x" { .SendNow }
+                        else if ch == "c" { .CancelQueued }
+                        else { .Editor }
+                    },
+                    .None => .Editor,
+                }
+            } else {
+                .Editor
+            }
+        },
+        _ => .Editor,
+    }
+}

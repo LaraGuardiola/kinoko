@@ -1,0 +1,42 @@
+namespace kinoko_db
+
+test "memory_save, FTS5 memory_search, update and delete on memory SQLite" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        provide { sql.sqlite.Memory } {
+            apply_schema(1_700_000_000_000)?
+            let _ = ensure_project("/work/demo", "demo", 100i64)?
+            let project_id = project_id_for_cwd("/work/demo")
+            let saved = memory_save(MemoryInput { id: "mem1", project_id: .Some(project_id.clone()), kind: "preference", title: "Editor", content: "Prefer helix editor with Rust analyzer", tags: ["editor", "rust"], importance: 0.9, pinned: true }, 200i64)?
+            assert saved.id == "mem1"
+            assert saved.tags.len() == 2
+            assert saved.pinned
+
+            let _ = memory_save(MemoryInput { id: "mem2", kind: "fact", title: "Build", content: "Kinoko builds with kino build", tags: ["build"] }, 210i64)?
+            let hits = memory_search("helix", SearchMemoriesOptions { kind: .Some("preference"), project_id: .Some(project_id.clone()), limit: 5i64 })?
+            assert hits.len() == 1
+            assert hits[0].memory.id == "mem1"
+            assert hits[0].score > 0.0
+
+            let hits_build = memory_search("kinoko build", SearchMemoriesOptions { limit: 5i64 })?
+            assert hits_build.len() >= 1
+            assert hits_build[0].memory.id == "mem2"
+
+            let pinned = memory_pinned(.Some(project_id.clone()))?
+            assert pinned.len() == 1 && pinned[0].id == "mem1"
+
+            let updated = memory_save(MemoryInput { id: "mem1", kind: "preference", title: "Editor", content: "Prefer vim keybindings in helix", tags: ["editor"] }, 300i64)?
+            assert updated.created_at == 200i64 && updated.updated_at == 300i64
+            let old_hits = memory_search("analyzer", SearchMemoriesOptions { limit: 5i64 })?
+            for hit in old_hits { assert !hit.memory.content.contains("analyzer") }
+            let kb = memory_search("keybindings", SearchMemoriesOptions { limit: 5i64 })?
+            assert kb.len() >= 1 && kb[0].memory.id == "mem1"
+
+            let all = memory_list(ListMemoriesOptions { limit: 10i64 })?;
+            assert all.len() == 2
+            assert memory_delete("mem2")?
+            assert memory_list(ListMemoriesOptions { limit: 10i64 })?.len() == 1
+            let gone = memory_search("kinoko", SearchMemoriesOptions { limit: 5i64 })?
+            for hit in gone { assert hit.memory.id != "mem2" }
+        }
+    }
+}

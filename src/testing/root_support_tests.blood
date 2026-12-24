@@ -1,0 +1,97 @@
+namespace kinoko.support_tests;
+
+priv fn rs_args(argv: Vec<str>) -> kinoko.ParseResult {
+    kinoko.parse_args(argv)
+}
+
+test "args: -c/--continue, modes, session, flags and bare prompt" {
+    assert kinoko.VERSION == "0.7.1"
+    let r: kinoko.ParseResult = rs_args(["-c"])
+    assert r.resume && r.prompt is .None && r.mode == kinoko.ArgsMode.Tui
+    let r2: kinoko.ParseResult = rs_args(["--continue"])
+    assert r2.resume
+    let r3: kinoko.ParseResult = rs_args(["-c", "--mode", "rpc"])
+    assert r3.resume && r3.mode == kinoko.ArgsMode.Rpc && r3.explicit_mode
+    let r4: kinoko.ParseResult = rs_args(["-c", "-p", "hi"])
+    assert r4.resume && r4.prompt == .Some("hi") && r4.mode == kinoko.ArgsMode.Print && r4.explicit_mode
+    let r5: kinoko.ParseResult = rs_args(["--session", "7c7b"])
+    assert r5.session == .Some("7c7b")
+    let r6: kinoko.ParseResult = rs_args(["--base-url", "http://x/v1", "--apiKey", "k"])
+    assert r6.flag("baseUrl") == .Some("http://x/v1") && r6.flag("apiKey") == .Some("k")
+    let r7: kinoko.ParseResult = rs_args(["--retries", "0"])
+    assert r7.flag("retries") == .Some("0")
+    let r8: kinoko.ParseResult = rs_args(["fix the bug"])
+    assert r8.prompt == .Some("fix the bug") && !r8.resume && r8.mode == kinoko.ArgsMode.Tui
+
+    let r9: kinoko.ParseResult = rs_args(["--tui", "--no-serve", "--ephemeral", "--plain", "--db", "/tmp/x", "--thinking-replay", "none", "prompt"])
+    assert r9.mode == kinoko.ArgsMode.Tui && r9.explicit_mode
+    assert r9.no_serve && r9.ephemeral && r9.plain_db
+    assert r9.db_path == .Some("/tmp/x")
+    assert r9.flag("thinkingReplay") == .Some("none")
+    assert r9.prompt == .Some("prompt")
+    let r10: kinoko.ParseResult = rs_args(["--standalone", "--mode", "bogus", "wut"])
+    assert r10.no_serve && r10.mode == kinoko.ArgsMode.Tui && !r10.explicit_mode
+    assert r10.prompt == .Some("bogus")
+    let r11: kinoko.ParseResult = rs_args(["--print"])
+    assert r11.mode == kinoko.ArgsMode.Print && r11.prompt is .None
+    let r12: kinoko.ParseResult = rs_args(["-x"])
+    assert r12.prompt == .Some("-x")
+}
+
+test "shell: POSIX, Git Bash and PowerShell detection and argv" {
+    let sh: kinoko.Shell = kinoko.shell_for_with("linux", { p => { let _ = p; Option<str>.None } }, { p => { let _ = p; false } })
+    assert sh.argv("ls -la") == ["sh", "-c", "ls -la"]
+    assert sh.detached
+    assert kinoko.shell_for_with("darwin", { p => { let _ = p; Option<str>.None } }, { p => { let _ = p; false } }).name.contains("sh")
+
+    if kinoko.git_bash_with(
+        { p => if p == "bash" { .Some("C:\\Program Files\\Git\\bin\\bash.exe") } else { .None } },
+        { p => { let _ = p; false } },
+    ) is .Some(p) {
+        assert p == "C:\\Program Files\\Git\\bin\\bash.exe"
+    } else { assert false }
+
+    assert kinoko.git_bash_with(
+        { p => if p == "bash" { .Some("C:\\Windows\\System32\\bash.exe") } else { .None } },
+        { p => { let _ = p; false } },
+    ) is .None
+
+    if kinoko.git_bash_with(
+        { p => if p == "bash" { .Some("C:\\Windows\\System32\\bash.exe") } else if p == "git" { .Some("/Git/cmd/git.exe") } else { .None } },
+        { p => p.ends_with("bin/bash.exe") || p.ends_with("bin\\bash.exe") },
+    ) is .Some(p) {
+        assert p.replace("\\", "/") == "/Git/bin/bash.exe"
+    } else { assert false }
+
+    let git_sh: kinoko.Shell = kinoko.shell_for_with(
+        "win32",
+        { p => if p == "bash" { .Some("C:\\Git\\bin\\bash.exe") } else { .None } },
+        { p => { let _ = p; false } },
+    )
+    assert git_sh.name == "bash (Git for Windows)"
+    assert git_sh.argv("ls") == ["C:\\Git\\bin\\bash.exe", "-c", "ls"]
+    assert !git_sh.detached
+
+    let pwsh: kinoko.Shell = kinoko.shell_for_with(
+        "win32",
+        { p => if p == "pwsh" { .Some("C:\\pwsh.exe") } else { .None } },
+        { p => { let _ = p; false } },
+    )
+    assert pwsh.argv("Get-ChildItem") == ["C:\\pwsh.exe", "-NoProfile", "-NonInteractive", "-Command", "Get-ChildItem"]
+    assert pwsh.name.contains("write PowerShell commands")
+    let ps: kinoko.Shell = kinoko.shell_for_with("win32", { p => { let _ = p; Option<str>.None } }, { p => { let _ = p; false } })
+    assert ps.argv("x")[0] == "powershell"
+}
+
+test "shell: user shell argv, kill hints, group/left note" {
+    let posix: kinoko.Shell = kinoko.shell_for_with("linux", { p => { let _ = p; Option<str>.None } }, { p => { let _ = p; false } })
+    assert kinoko.user_shell_argv_with("make", .Some("/bin/zsh"), "linux", posix) == ["/bin/zsh", "-c", "make"]
+    let no_shell: Option<str> = .None
+    let posix2: kinoko.Shell = kinoko.shell_for_with("linux", { p => { let _ = p; Option<str>.None } }, { p => { let _ = p; false } })
+    assert kinoko.user_shell_argv_with("", no_shell, "linux", posix2) == ["/bin/sh"]
+    let ps: kinoko.Shell = kinoko.shell_for_with("win32", { p => { let _ = p; Option<str>.None } }, { p => { let _ = p; false } })
+    assert kinoko.user_shell_argv_with("dir", no_shell, "win32", ps) == ["powershell", "-NoProfile", "-NonInteractive", "-Command", "dir"]
+    let ps2: kinoko.Shell = kinoko.shell_for_with("win32", { p => { let _ = p; Option<str>.None } }, { p => { let _ = p; false } })
+    assert kinoko.user_shell_argv_with("", no_shell, "win32", ps2) == ["powershell"]
+
+}

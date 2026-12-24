@@ -1,0 +1,264 @@
+namespace kinoko.support_tests;
+
+priv fn rs_put(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = try { std.path.parent(path.clone())? } catch { std.NotFound { .. } => "." }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+priv fn rs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn rs_read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn rs_ok_entries(move r: Result<Vec<kinoko.CatalogEntry>, str>) -> Vec<kinoko.CatalogEntry> {
+    match r {
+        .Ok(v) => v,
+        .Err(e) => { let _ = e; assert false; Vec.new<kinoko.CatalogEntry>() },
+    }
+}
+
+priv fn rs_entry(entries: Vec<kinoko.CatalogEntry>, name: str) -> Option<kinoko.CatalogEntry> {
+    for i in 0..entries.len() {
+        if entries.get_cloned(i) is .Some(e) && e.name == name { return .Some(e) }
+    }
+    .None
+}
+
+priv fn rs_names(entries: Vec<kinoko.CatalogEntry>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        if entries.get_cloned(i) is .Some(e) { out.push(e.name) }
+    }
+    out
+}
+
+priv fn rs_git(args: Vec<str>, cwd: str) -> kinoko.CatalogRunResult needs { std.sys.Process } {
+    kinoko.spawn_run(args, cwd)
+}
+
+test "extensions catalog: list, install/filter, blood manifest deps, update, remove, local offline, swap" (seed: u64) {
+    let _ = seed
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-catalog")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.join(dir, "root")?
+        let repo: str = std.r#test.TempDir.join(dir, "repo")?
+        let home: str = std.r#test.TempDir.join(dir, "home")?
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.Fs.make_dir_all(repo.clone())?
+        std.sys.Fs.make_dir_all(home.clone())?
+        let _ = rs_git(["git", "init", "--quiet", repo.clone()], root.clone())
+        rs_put(std.path.join(repo.clone(), "alpha/index.blood"), "pub fn main() -> u8 { 0u8 }\n")?
+        rs_put(std.path.join(repo.clone(), "alpha/index.test.blood"), "// not shipped\n")?
+        rs_put(std.path.join(repo.clone(), "alpha/package.json"), "{\"description\":\"The first one\"}")?
+        rs_put(std.path.join(repo.clone(), "alpha/node_modules/dep.js"), "// dep\n")?
+        rs_put(std.path.join(repo.clone(), "beta/index.blood"), "pub fn main() -> u8 { 0u8 }\n")?
+        rs_put(std.path.join(repo.clone(), "beta/package.json"), "{\"description\":\"Needs a library\"}")?
+        rs_put(std.path.join(repo.clone(), "beta/package.blood"), "Package { name: \"beta\" }\n")?
+        rs_put(std.path.join(repo.clone(), "testing/bus.blood"), "// helper\n")?
+        rs_put(std.path.join(repo.clone(), "notes/README.md"), "no entry\n")?
+        let _ = rs_git(["git", "-C", repo.clone(), "add", "-A"], repo.clone())
+        let _ = rs_git(["git", "-C", repo.clone(), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m", "first"], repo.clone())
+
+        let kind: kinoko.CatalogKind = kinoko.EXTENSIONS.clone()
+        let store: kinoko.Catalog = kinoko.catalog(kinoko.CatalogOptions { kind: kind.clone(), home: home.clone(), repo: .Some(repo.clone()) })
+        let ext: str = std.path.join(std.path.join(home.clone(), ".kinoko"), "ext")
+
+        let listed: Vec<kinoko.CatalogEntry> = rs_ok_entries(move kinoko.Catalog.list_with(store.clone(), { cmd, cwd => kinoko.spawn_run(cmd, cwd) }))
+        assert rs_names(listed.clone()) == ["alpha", "beta"]
+        if rs_entry(listed.clone(), "alpha") is .Some(a) {
+            assert a.description == "The first one" && !a.installed && a.enabled == .Some(false)
+        } else { assert false }
+        if rs_entry(listed.clone(), "beta") is .Some(b) {
+            assert b.description == "Needs a library" && !b.installed && b.enabled == .Some(false)
+        } else { assert false }
+        assert rs_exists(std.path.join(std.path.join(std.path.join(home.clone(), ".kinoko"), "registry"), "extensions/.git/HEAD"))
+
+        // legacy single file is replaced by the folder; tests/node_modules are not copied
+        std.sys.Fs.make_dir_all(ext.clone())?
+        rs_put(std.path.join(ext.clone(), "alpha.blood"), "// old\n")?
+        let installs: Vec<str> = Vec.new<str>()
+        let alpha_out: kinoko.CatalogOutcome = kinoko.Catalog.install_with(store.clone(), "alpha", { cmd, cwd => {
+            if cmd.get_cloned(0u64) is .Some(p) && p == "blood" {
+                installs.push(cwd.clone());
+                kinoko.CatalogRunResult { code: 0i32, out: "" }
+            } else {
+                kinoko.spawn_run(cmd, cwd)
+            }
+        }})
+        assert alpha_out.ok && alpha_out.note == "alpha updated"
+        assert rs_exists(std.path.join(std.path.join(ext.clone(), "alpha"), "index.blood"))
+        assert !rs_exists(std.path.join(std.path.join(ext.clone(), "alpha"), "index.test.blood"))
+        assert !rs_exists(std.path.join(std.path.join(ext.clone(), "alpha"), "node_modules"))
+        assert !rs_exists(std.path.join(ext.clone(), "alpha.blood"))
+        assert installs.len() == 0u64
+        let after_alpha: Vec<kinoko.CatalogEntry> = rs_ok_entries(move kinoko.Catalog.list_with(store.clone(), { cmd, cwd => kinoko.spawn_run(cmd, cwd) }))
+        if rs_entry(after_alpha, "alpha") is .Some(a) {
+            assert a.installed && a.enabled == .Some(true)
+        } else { assert false }
+
+        // blood manifest dependency fetch runs in the installed folder; failure keeps the note
+        let installs_beta: Vec<str> = Vec.new<str>()
+        let beta_out: kinoko.CatalogOutcome = kinoko.Catalog.install_with(store.clone(), "beta", { cmd, cwd => {
+            if cmd.get_cloned(0u64) is .Some(p) && p == "blood" {
+                installs_beta.push(cwd.clone());
+                kinoko.CatalogRunResult { code: 0i32, out: "" }
+            } else {
+                kinoko.spawn_run(cmd, cwd)
+            }
+        }})
+        assert beta_out.ok && beta_out.note == "beta installed"
+        assert installs_beta.len() == 1u64 && installs_beta[0] == std.path.join(ext.clone(), "beta")
+        let beta_fail: kinoko.CatalogOutcome = kinoko.Catalog.install_with(store.clone(), "beta", { cmd, cwd => {
+            if cmd.get_cloned(0u64) is .Some(p) && p == "blood" {
+                kinoko.CatalogRunResult { code: 1i32, out: "resolving\nerror: puppeteer not found" }
+            } else {
+                kinoko.spawn_run(cmd, cwd)
+            }
+        }})
+        assert !beta_fail.ok
+        assert beta_fail.note == "beta copied, but its dependencies did not install: error: puppeteer not found"
+
+        // listing brings the clone up to date
+        rs_put(std.path.join(repo.clone(), "gamma/index.blood"), "pub fn main() -> u8 { 0u8 }\n")?
+        let _ = rs_git(["git", "-C", repo.clone(), "add", "-A"], repo.clone())
+        let _ = rs_git(["git", "-C", repo.clone(), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m", "gamma"], repo.clone())
+        let updated: Vec<kinoko.CatalogEntry> = rs_ok_entries(move kinoko.Catalog.list_with(store.clone(), { cmd, cwd => kinoko.spawn_run(cmd, cwd) }))
+        assert rs_names(updated) == ["alpha", "beta", "gamma"]
+        if rs_entry(updated, "gamma") is .Some(g) { assert g.description == "" } else { assert false }
+
+        // remove, repeated remove, unknown/unsafe names
+        let rem: kinoko.CatalogOutcome = kinoko.Catalog.remove(store.clone(), "alpha")
+        assert rem.ok && rem.note == "alpha removed"
+        assert !rs_exists(std.path.join(ext.clone(), "alpha"))
+        let rem2: kinoko.CatalogOutcome = kinoko.Catalog.remove(store.clone(), "alpha")
+        assert !rem2.ok && rem2.note == "alpha is not installed"
+        let no: kinoko.CatalogOutcome = kinoko.Catalog.install_with(store.clone(), "nope", { cmd, cwd => kinoko.spawn_run(cmd, cwd) })
+        assert !no.ok && no.note == "no extension called nope in ${repo}"
+        let bad: kinoko.CatalogOutcome = kinoko.Catalog.install_with(store.clone(), "../alpha", { cmd, cwd => kinoko.spawn_run(cmd, cwd) })
+        assert !bad.ok && bad.note == "no extension called ../alpha in ${repo}"
+        let tst: kinoko.CatalogOutcome = kinoko.Catalog.install_with(store.clone(), "testing", { cmd, cwd => kinoko.spawn_run(cmd, cwd) })
+        assert !tst.ok && tst.note == "no extension called testing in ${repo}"
+
+        // local: last fetched copy plus installed extras; offline list fails with reason
+        rs_put(std.path.join(std.path.join(ext.clone(), "mine"), "index.blood"), "pub fn main() -> u8 { 0u8 }\n")?
+        rs_put(std.path.join(ext.clone(), "solo.blood"), "pub fn main() -> u8 { 0u8 }\n")?
+        let offline: kinoko.Catalog = kinoko.catalog(kinoko.CatalogOptions { kind: kind.clone(), home: home.clone(), repo: .Some(repo.clone()) })
+        match kinoko.Catalog.list_with(offline.clone(), { cmd, cwd => { let _ = cmd; let _ = cwd; kinoko.CatalogRunResult { code: 128i32, out: "fatal: unable to access" } } }) {
+            .Err(e) => assert e == "could not update ${repo}: fatal: unable to access",
+            .Ok(_) => assert false,
+        }
+        let local_entries: Vec<kinoko.CatalogEntry> = kinoko.Catalog.local(offline.clone())
+        assert rs_names(local_entries.clone()) == ["alpha", "beta", "gamma", "mine", "solo"]
+        if rs_entry(local_entries.clone(), "alpha") is .Some(a) { assert a.description == "The first one" && !a.installed && a.enabled == .Some(false) } else { assert false }
+        if rs_entry(local_entries.clone(), "beta") is .Some(b) { assert b.description == "Needs a library" && b.installed && b.enabled == .Some(true) } else { assert false }
+        if rs_entry(local_entries.clone(), "mine") is .Some(m) { assert m.description == "installed, not in the repository" && m.installed && m.enabled == .Some(true) } else { assert false }
+        if rs_entry(local_entries.clone(), "solo") is .Some(s) { assert s.description == "installed, not in the repository" && s.installed && s.enabled == .Some(true) } else { assert false }
+        let solo_rem: kinoko.CatalogOutcome = kinoko.Catalog.remove(offline.clone(), "solo")
+        assert solo_rem.ok && solo_rem.note == "solo removed"
+
+        // another repository is swapped in; failure leaves old copy and .new removed
+        let gone: str = std.r#test.TempDir.join(dir, "gone")?
+        let moved: kinoko.Catalog = kinoko.catalog(kinoko.CatalogOptions { kind: kind.clone(), home: home.clone(), repo: .Some(gone.clone()) })
+        match kinoko.Catalog.list_with(moved.clone(), { cmd, cwd => kinoko.spawn_run(cmd, cwd) }) {
+            .Err(e) => assert e.starts_with("could not fetch "),
+            .Ok(_) => assert false,
+        }
+        assert rs_names(kinoko.Catalog.local(moved.clone())).contains("alpha")
+        assert !rs_exists(std.path.join(std.path.join(std.path.join(home.clone(), ".kinoko"), "registry"), "extensions.new"))
+
+        let other_home: str = std.r#test.TempDir.join(dir, "other")?
+        std.sys.Fs.make_dir_all(other_home.clone())?
+        let broken: kinoko.Catalog = kinoko.catalog(kinoko.CatalogOptions { kind: kind.clone(), home: other_home.clone(), repo: .Some(std.r#test.TempDir.join(dir, "no-such-repo")?) })
+        match kinoko.Catalog.list_with(broken.clone(), { cmd, cwd => kinoko.spawn_run(cmd, cwd) }) {
+            .Err(e) => assert e.starts_with("could not fetch "),
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "skills catalog: frontmatter, shared ~/.agents/skills, symlinks, platforms, enable/disable" (seed: u64) {
+    let _ = seed
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-skills")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.join(dir, "root")?
+        let repo: str = std.r#test.TempDir.join(dir, "skills-repo")?
+        let home: str = std.r#test.TempDir.join(dir, "home")?
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.Fs.make_dir_all(repo.clone())?
+        std.sys.Fs.make_dir_all(home.clone())?
+        rs_put(std.path.join(std.path.join(repo.clone(), "write-ext"), "SKILL.md"), "---\nname: write-ext\ndescription: >\n  Write an extension\n  for kinoko.\n---\n\n# Body\n")?
+        rs_put(std.path.join(std.path.join(repo.clone(), "half"), "notes.md"), "x")?
+        rs_put(std.path.join(std.path.join(repo.clone(), "windows-only"), "SKILL.md"), "---\nname: windows-only\ndescription: Windows only\nplatforms: windows\n---\n")?
+        let _ = rs_git(["git", "init", "--quiet", repo.clone()], root.clone())
+        let _ = rs_git(["git", "-C", repo.clone(), "add", "-A"], root.clone())
+        let _ = rs_git(["git", "-C", repo.clone(), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m", "s"], root.clone())
+
+        let kind: kinoko.CatalogKind = kinoko.SKILLS
+        let skills: kinoko.Catalog = kinoko.catalog(kinoko.CatalogOptions { kind: kind.clone(), home: home.clone(), repo: .Some(repo.clone()) })
+        let listed: Vec<kinoko.CatalogEntry> = rs_ok_entries(move kinoko.Catalog.list_with(skills.clone(), { cmd, cwd => kinoko.spawn_run(cmd, cwd) }))
+        assert rs_names(listed.clone()) == ["windows-only", "write-ext"]
+        if rs_entry(listed.clone(), "write-ext") is .Some(e) {
+            assert e.description == "Write an extension for kinoko." && !e.installed && e.enabled == .Some(false)
+        } else { assert false }
+        if rs_entry(listed.clone(), "windows-only") is .Some(e) {
+            assert e.platforms == .Some(["win32"]) && e.here == .Some(false)
+        } else { assert false }
+
+        let inst: kinoko.CatalogOutcome = kinoko.Catalog.install_with(skills.clone(), "write-ext", { cmd, cwd => kinoko.spawn_run(cmd, cwd) })
+        assert inst.ok && inst.note == "write-ext installed"
+        assert rs_exists(std.path.join(std.path.join(std.path.join(std.path.join(home.clone(), ".kinoko"), "skills"), "write-ext"), "SKILL.md"))
+        let half: kinoko.CatalogOutcome = kinoko.Catalog.install_with(skills.clone(), "half", { cmd, cwd => kinoko.spawn_run(cmd, cwd) })
+        assert !half.ok && half.note == "no skill called half in ${repo}"
+        let win: kinoko.CatalogOutcome = kinoko.Catalog.install_with(skills.clone(), "windows-only", { cmd, cwd => kinoko.spawn_run(cmd, cwd) })
+        assert !win.ok && win.note == "windows-only is for Windows only: not this system"
+        rs_put(std.path.join(std.path.join(std.path.join(home.clone(), ".kinoko"), "skills"), "loose.ts"), "x")?
+        let local1: Vec<kinoko.CatalogEntry> = kinoko.Catalog.local(skills.clone())
+        assert rs_names(local1.clone()) == ["windows-only", "write-ext"]
+
+        // shared folder: listed, marked shared, left alone; duplicate name listed once
+        rs_put(std.path.join(std.path.join(std.path.join(std.path.join(home.clone(), ".agents"), "skills"), "omarchy"), "SKILL.md"), "---\nname: omarchy\ndescription: Omarchy config\n---\n")?
+        rs_put(std.path.join(std.path.join(std.path.join(home.clone(), "elsewhere"), "linked"), "SKILL.md"), "---\nname: linked\ndescription: through a link\n---\n")?
+        std.sys.Fs.make_dir_all(std.path.join(std.path.join(home.clone(), ".agents"), "skills"))?
+        let linked_ok: bool = try {
+            std.sys.Fs.symlink(std.path.join(std.path.join(home.clone(), "elsewhere"), "linked"), std.path.join(std.path.join(std.path.join(home.clone(), ".agents"), "skills"), "linked"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert linked_ok
+        rs_put(std.path.join(std.path.join(std.path.join(std.path.join(home.clone(), ".agents"), "skills"), "write-ext"), "SKILL.md"), "---\nname: write-ext\ndescription: x\n---\n")?
+        let local2: Vec<kinoko.CatalogEntry> = kinoko.Catalog.local(skills.clone())
+        if rs_entry(local2.clone(), "linked") is .Some(e) {
+            assert e.description == "through a link" && e.installed && e.shared == .Some(true) && e.enabled == .Some(true)
+        } else { assert false }
+        if rs_entry(local2.clone(), "omarchy") is .Some(e) {
+            assert e.description == "Omarchy config" && e.installed && e.shared == .Some(true) && e.enabled == .Some(true)
+        } else { assert false }
+        if rs_entry(local2.clone(), "write-ext") is .Some(e) {
+            assert e.description == "Write an extension for kinoko." && e.installed && e.shared is .None && e.enabled == .Some(true)
+        } else { assert false }
+
+        let o_inst: kinoko.CatalogOutcome = kinoko.Catalog.install_with(skills.clone(), "omarchy", { cmd, cwd => kinoko.spawn_run(cmd, cwd) })
+        assert !o_inst.ok && o_inst.note == "omarchy lives in ~/.agents/skills, shared with other agents: kinoko leaves it alone"
+        let o_rem: kinoko.CatalogOutcome = kinoko.Catalog.remove(skills.clone(), "omarchy")
+        assert !o_rem.ok && o_rem.note == "omarchy is not installed"
+        assert rs_exists(std.path.join(std.path.join(std.path.join(std.path.join(home.clone(), ".agents"), "skills"), "omarchy"), "SKILL.md"))
+
+        let off: kinoko.CatalogOutcome = kinoko.Catalog.enable(skills.clone(), "omarchy", false)
+        assert off.ok && off.note == "omarchy off"
+        let local3: Vec<kinoko.CatalogEntry> = kinoko.Catalog.local(skills.clone())
+        if rs_entry(local3, "omarchy") is .Some(e) { assert e.enabled == .Some(false) } else { assert false }
+        let on: kinoko.CatalogOutcome = kinoko.Catalog.enable(skills.clone(), "omarchy", true)
+        assert on.ok && on.note == "omarchy on"
+        let local4: Vec<kinoko.CatalogEntry> = kinoko.Catalog.local(skills.clone())
+        if rs_entry(local4, "omarchy") is .Some(e) { assert e.enabled == .Some(true) } else { assert false }
+        let nope: kinoko.CatalogOutcome = kinoko.Catalog.enable(skills.clone(), "nope", false)
+        assert !nope.ok && nope.note == "nope is not installed"
+    }
+}

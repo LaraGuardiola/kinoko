@@ -1,0 +1,83 @@
+/// The approval prompt: a tool call an extension asks about, answered with y/n/a/Esc.
+namespace tui
+
+pub struct ApprovalView {
+    pub id: str
+    pub call: core.ToolCall
+    pub reason: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct ApprovalAnswer {
+    pub allow: bool
+    pub remember: bool
+}
+
+pub fn approval_key(key: kterm.Key) -> Option<ApprovalAnswer> {
+    if key.name is .Escape { return .Some(ApprovalAnswer { allow: false, remember: false }) }
+    if !(key.name is .Char) { return .None }
+    match key.char {
+        .Some(raw) => {
+            let ch: str = std.text.ascii_lower_str(raw)
+            if ch == "y" { .Some(ApprovalAnswer { allow: true, remember: false }) }
+            else if ch == "n" { .Some(ApprovalAnswer { allow: false, remember: false }) }
+            else if ch == "a" { .Some(ApprovalAnswer { allow: true, remember: true }) }
+            else { .None }
+        },
+        .None => .None,
+    }
+}
+
+pub fn command_of(call: core.ToolCall) -> str {
+    let args: std.json.Value = call.args
+    let command: Option<str> = core.jsonx.object_get_str(args, "command")
+    let cmd: Option<str> = core.jsonx.object_get_str(args, "cmd")
+    if call.name == "bash" {
+        if command is .Some(c) {
+            return "$ ${c}"
+        }
+        if cmd is .Some(c) {
+            return "$ ${c}"
+        }
+    }
+    let out: str = call.name.clone()
+    out.push(" ")
+    out.push(core.jsonx.stringify(args))
+    out
+}
+
+pub fn approval_rows(view: ApprovalView) -> Vec<str> {
+    let out: Vec<str> = [""]
+    let why: str = render.ANSI_DIM
+    why.push("🔐 ")
+    why.push(view.reason)
+    why.push(render.ANSI_RESET)
+    out.push(why)
+    let all: Vec<str> = command_of(view.call).split("\n")
+    if all.len() > 6u64 {
+        for i in 0..5u64 {
+            out.push(cream_line(all[i]))
+        }
+        out.push("${render.ANSI_DIM}… ")
+        let more: str = render.ANSI_DIM
+        std.text.push_u64(mut more, all.len() - 5u64)
+        more.push(" more lines")
+        more.push(render.ANSI_RESET)
+        out.push(more)
+    } else {
+        for line in all { out.push(cream_line(line)) }
+    }
+    out.push("${render.ANSI_DIM}y allow · n deny · a allow for this session · esc deny${render.ANSI_RESET}")
+    out
+}
+
+fn cream_line(line: str) -> str {
+    "${render.ANSI_CREAM}$line${render.ANSI_RESET}"
+}
+
+pub fn answered_note(allow: bool, by: core.ApprovalBy) -> str {
+    if by is .Tui || by is .Abort { return "" }
+    if by is .Timeout { return "nobody answered: denied" }
+    let who: str = if by is .App { "the phone" } else { "Telegram" }
+    if allow { "allowed from ${who}" } else { "denied from ${who}" }
+}

@@ -1,0 +1,328 @@
+/// Interactive prototype/smoke entry for the kterm terminal foundation: raw mode, polled input,
+/// full KeyParser, Editor, relative live-region Renderer, place line. No alternate screen.
+namespace kterm;
+
+const TICK_NS: u64 = 100_000_000u64;
+const POLL_TOKEN: u64 = 1u64;
+const WELCOME: str = "kinoko kterm proto — type, Enter submits, Shift+Enter newline, Ctrl-C quits";
+
+struct Demo {
+    editor: Editor = Editor.new()
+    status: str = "ready"
+    tick: u64 = 0u64
+    pending_at: u64 = 0u64
+    pending_text: str = ""
+    replies: u64 = 0u64
+    clicks: u64 = 0u64
+    quit: bool = false
+}
+
+/// Demo entry for a root program: `provide { std.sys.Host, std.os.Libc } { kterm.demo_main() }`.
+pub fn demo_main() -> u8 needs { std.sys.Tty, std.sys.Stdio, std.sys.Poll } {
+    let rc: i32 = try { run_app()? } catch { std.sys.IoError { .. } => 1i32 }
+    if rc == 0i32 { 0u8 } else { 1u8 }
+}
+
+/// ABI marker so the library can be built as a cdylib/staticlib without an executable entry.
+@export("kterm_abi_version")
+pub fn abi_version() -> u32 { 1u32 }
+
+priv fn write_best(text: str) needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("kterm: terminal write failed"),
+    }
+}
+
+priv fn write_all(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Stdio.write_out(text)?
+}
+
+priv fn release_fd(move fd: std.os.Fd) {
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn restore_tty(fd: std.os.Fd, mode: std.sys.TtyMode) needs { std.sys.Tty, std.sys.Stdio } {
+    try {
+        std.sys.Tty.restore(fd, mode)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("kterm: failed to restore terminal"),
+    }
+}
+
+priv fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll, std.sys.Stdio } {
+    try {
+        std.sys.Poll.close(mut p)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("kterm: failed to close poller"),
+    }
+}
+
+priv fn spinner(tick: u64) -> str {
+    let m: u64 = tick % 4u64
+    if m == 0u64 { "|" } else if m == 1u64 { "/" } else if m == 2u64 { "-" } else { "\\" }
+}
+
+priv fn build_rule(cols: u64) -> str {
+    let width: u64 = if cols > 3u64 { cols - 2u64 } else { 1u64 }
+    let s: str = std.text.with_capacity(width * 3u64)
+    s.push(AMANITA)
+    for _i in 0..width { s.push("─") }
+    s.push(RESET)
+    s
+}
+
+priv fn status_line(app: Demo) -> str {
+    let status: str = std.text.with_capacity(64u64)
+    status.push(CREAM)
+    status.push("kinoko")
+    status.push(RESET)
+    status.push(" ")
+    status.push(AMANITA)
+    status.push(spinner(app.tick))
+    status.push(RESET)
+    status.push(" ")
+    status.push(app.status)
+    status.push(DIM)
+    status.push(" r=")
+    std.text.push_u64(mut status, app.replies)
+    status.push(" c=")
+    std.text.push_u64(mut status, app.clicks)
+    status.push(" ^C")
+    status.push(RESET)
+    status
+}
+
+priv fn editor_rows(app: Demo, width: u64) -> (Vec<str>, u64, u64) {
+    let view: EditorView = app.editor.view_wrapped(if width > 4u64 { width - 2u64 } else { 1u64 })
+    let out: Vec<str> = []
+    for i in 0..view.lines.len() {
+        let row: str = std.text.with_capacity(view.lines[i].len + 32u64)
+        row.push(AMANITA)
+        row.push("› ")
+        row.push(RESET)
+        row.push(CREAM)
+        row.push(view.lines[i])
+        row.push(RESET)
+        out.push(row)
+    }
+    (out, 2u64 + view.row, 2u64 + view.col)
+}
+
+priv fn sync_renderer(mut r: Renderer, app: Demo) {
+    let width: u64 = r.columns
+    let lines: Vec<str> = [clip_ansi(status_line(app), if width > 2u64 { width - 1u64 } else { 1u64 }), build_rule(width)]
+    let (ed_lines, erow, ecol) = editor_rows(app, width)
+    for i in 0..ed_lines.len() { lines.push(ed_lines[i].clone()) }
+    r.update(RenderState { lines, row: erow, col: ecol, side: Option.None })
+}
+
+priv fn print_above(mut r: Renderer, app: Demo, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    sync_renderer(mut r, app)
+    let out: str = r.print_above(text, Option.None, .None)
+    write_all(out)?
+}
+
+priv fn render_frame(mut r: Renderer, app: Demo, now_ms: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    sync_renderer(mut r, app)
+    match r.frame(now_ms) {
+        .Some(out) => write_all(out)?,
+        .None => (),
+    }
+}
+
+priv fn styled_above(tag: str, color: str, body: str) -> str {
+    let line: str = std.text.with_capacity(body.len + 32u64)
+    line.push(color)
+    line.push(tag)
+    line.push(RESET)
+    line.push(": ")
+    line.push(body)
+    line
+}
+
+priv fn submit(mut app: Demo, now_ns: u64) -> str {
+    if app.editor.is_empty() { app.status = "empty enter"; return "" }
+    let text: str = app.editor.text.clone()
+    let _ = app.editor.remember(text)
+    app.editor.clear()
+    app.pending_text = text.clone()
+    app.pending_at = now_ns + 300_000_000u64
+    app.status = "submitted (reply in 300 ms)"
+    styled_above("you", USER, text)
+}
+
+priv fn run_loop(
+    fd: std.os.Fd,
+    mut term: Term,
+    mut r: Renderer,
+    mut poller: std.sys.Poller,
+) -> i32 needs { std.sys.Tty, std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
+    let input: Input = Input.new()
+    let app: Demo = Demo {}
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.sys.READ_SPARE)
+    let next_tick_ns: u64 = std.perf.now_ns() + TICK_NS
+    let pending_two: Option<str> = Option.None
+    let _ = pending_two
+    r.columns = term.cols
+    r.rows = term.rows
+
+    // Initial frame, then welcome above it.
+    sync_renderer(mut r, app)
+    write_all(r.flush())?
+    print_above(mut r, app, WELCOME)?
+
+    let mut_tick_ns: u64 = next_tick_ns
+    while !app.quit {
+        let mut_dirty: bool = false
+        let now_ns: u64 = std.perf.now_ns()
+        if now_ns >= mut_tick_ns {
+            app.tick += 1u64
+            mut_tick_ns = now_ns + TICK_NS
+            mut_dirty = true
+        }
+        if app.pending_at != 0u64 && now_ns >= app.pending_at {
+            let body: str = std.text.with_capacity(48u64 + app.pending_text.len)
+            body.push("(async) reply to ")
+            body.push(app.pending_text)
+            let line: str = styled_above("agent", AMANITA, body)
+            app.pending_at = 0u64
+            app.pending_text.clear()
+            app.replies += 1u64
+            app.status = "async reply printed"
+            print_above(mut r, app, line)?
+        }
+        let stream_dl: u64 = 0u64
+        let _ = stream_dl
+        let deadline: u64 = if app.pending_at != 0u64 && app.pending_at < mut_tick_ns { app.pending_at } else { mut_tick_ns }
+        let now2: u64 = std.perf.now_ns()
+        let wait_ns: Option<u64> = Option.Some(if deadline > now2 { deadline - now2 } else { 0u64 })
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, wait_ns)?
+        if ready > 0u64 {
+            chunk.clear()
+            let got: u64 = std.sys.Stdio.read_in(mut chunk)?
+            if got == 0u64 {
+                app.quit = true
+                break
+            }
+            let view: [u8] = chunk.view_of()
+            let keys: Vec<Key> = input.push_bytes(view[0..got])
+            mut_dirty = true
+            for ki in 0..keys.len() {
+                let key: Key = keys[ki]
+                let ctx: KeyContext = KeyContext { running: false, editor_empty: app.editor.is_empty() }
+                let action: KeyAction = action_for(key, ctx)
+                match action {
+                    .Quit => app.quit = true,
+                    .Abort => app.status = "abort",
+                    .ClearEditor => { app.editor.clear(); app.status = "cleared" },
+                    .PasteImage => app.status = "paste-image",
+                    .PullQueued => app.status = "pull-queued",
+                    .SendNow => app.status = "send-now",
+                    .CancelQueued => app.status = "cancel-queued",
+                    .FollowUp => app.status = "follow-up",
+                    .Submit => {
+                        let line: str = submit(mut app, now2)
+                        if line.len() > 0u64 { print_above(mut r, app, line)? }
+                    },
+                    .None => { if key.name is .Escape { app.status = "escape" } },
+                    .Editor => {
+                        if key.name is .Mouse {
+                            app.clicks += 1u64
+                            app.status = key.describe()
+                        } else if key.name is .SizeReport {
+                            app.status = key.describe()
+                        } else if key.name is .CursorReport {
+                            match key.at {
+                                .Some(at) => { r.position(at.row); app.status = "cursor-report" },
+                                .None => (),
+                            }
+                        } else if key.name is .DeviceAttributes {
+                            app.status = key.describe()
+                        } else if key.alt && key.name is .Char {
+                            app.status = key.describe()
+                        } else {
+                            match key.name {
+                                .CtrlC => app.quit = true,
+                                _ => {
+                                    let ea: EditorAction = app.editor.handle(key)
+                                    match ea {
+                                        .Submit => {
+                        let line: str = submit(mut app, now2)
+                        if line.len() > 0u64 { print_above(mut r, app, line)? }
+                    },
+                                        .AltUp => app.status = "alt-up",
+                                        .AltDown => app.status = "alt-down",
+                                        .HistoryPrev => app.status = "history-prev",
+                                        .HistoryNext => app.status = "history-next",
+                                        .Changed => app.status = "typing",
+                                        .Newline => app.status = "newline",
+                                        .None => {
+                                            if key.name is .Escape { app.status = "escape" }
+                                            else if key.name is .Char || key.name is .Paste { app.status = "typing" }
+                                        },
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+                if app.quit { break }
+            }
+            // A held lone Esc becomes Escape once per frame.
+            let fl: Vec<Key> = input.flush()
+            if fl.len() > 0u64 {
+                app.status = "escape"
+                mut_dirty = true
+            }
+        }
+        let now3: u64 = std.perf.now_ns()
+        if term.resize(fd) {
+            r.columns = term.cols
+            r.rows = term.rows
+            app.status = "resize "
+            app.status.push_u64(term.cols)
+            app.status.push("x")
+            app.status.push_u64(term.rows)
+            mut_dirty = true
+        }
+        if mut_dirty && !app.quit {
+            render_frame(mut r, app, now3 / 1_000_000u64)?
+        }
+        let _ = now_ns
+    }
+    0i32
+}
+
+priv fn run_app() -> i32 needs { std.sys.Tty, std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
+    let stdin: std.os.Fd = std.os.from_raw(0)
+    defer release_fd(move stdin)
+    let saved: std.sys.TtyMode = std.sys.Tty.raw_mode(stdin)?
+    defer restore_tty(stdin, saved)
+    let (cols, rows) = term_size(stdin)
+    let term: Term = Term { saved: Option.Some(saved), raw: true, cols, rows }
+    write_best(START_SEQUENCE)
+    write_best(SIZE_QUERY)
+    write_best(mouse_enable())
+    write_best(ansi_clear_screen())
+    write_best(ansi_hide())
+    write_best("\n")
+    defer write_best(STOP_SEQUENCE)
+    let r: Renderer = Renderer.with_size(cols, rows)
+    let rc: i32 = try {
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        defer close_poller(mut poller)
+        std.sys.Poll.register(mut poller, 0i32, std.sys.Token { raw: POLL_TOKEN }, std.sys.Interest.of(.Readable))?
+        let status: i32 = run_loop(stdin, mut term, mut r, mut poller)?
+        write_best(r.release())
+        status
+    } catch {
+        std.sys.IoError { .. } => {
+            write_best(r.release())
+            1i32
+        },
+    }
+    rc
+}

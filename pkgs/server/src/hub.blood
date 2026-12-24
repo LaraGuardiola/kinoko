@@ -1,0 +1,841 @@
+/// Shared hub state for `kinoko serve`: agents, WebSocket hand-off queue, RPC request/reply
+/// correlation, broadcast outbox, and the device/agent protocol data.
+namespace server
+
+pub const PROTOCOL: u64 = 1
+
+pub struct HubConfig {
+    pub profile: str = "",
+    pub sessions_dir: str = "",
+    pub uploads_dir: str = "",
+    pub home: str = "",
+    pub devices_file: str = "",
+    pub lab_root: str = "",
+    pub speech_config: str = "",
+    pub speech_voices: str = "",
+    pub version: str = "",
+    pub lan_urls: Vec<str> = [],
+    pub lan_fingerprint: str = "",
+    pub lan_host: str = "",
+}
+
+pub struct AgentSession {
+    pub id: str,
+    pub model: str,
+    pub session: str,
+    pub state_word: str,
+}
+
+pub struct AgentRec {
+    pub id: str,
+    pub origin: str,
+    pub cwd: str,
+    pub project: str,
+    pub model: str,
+    pub state: str,
+    pub session: str,
+    pub title: str,
+    pub started: u64,
+    pub activity: u64,
+    pub error: str,
+    pub ended: str,
+    pub last: str,
+    pub jobs: u64,
+    pub approval_id: str,
+    pub approval_call: std.json.Value = .Null,
+    pub approval_reason: str,
+    pub live: Vec<str> = [],
+}
+
+pub struct AgentCmd {
+    pub seq: u64,
+    pub agent: str,
+    pub kind: u8, // 0 = JSONL line to stdin/socket, 1 = stop child
+    pub line: str,
+}
+
+pub struct PendingReq {
+    pub tag: str,
+    pub conn_id: u64,
+    pub orig_id: str,
+    pub agent: str,
+    pub kind: u8, // 0 normal, 1 commands, 2 command_result, 3 inspected, 4 history
+    pub what: str,
+}
+
+pub struct OutMsg {
+    pub seq: u64,
+    pub kind: u8, // 0 device broadcast, 1 agent event, 2 direct conn, 3 pubsub topic, 4 close device
+    pub target: str,
+    pub agent: str,
+    pub json: str,
+}
+
+pub struct ConnJob {
+    pub id: u64,
+    pub fd: i32,
+    pub buffered: std.bytes.Bytes,
+    pub kind: u8, // 0 device, 1 pubsub
+    pub device_id: str,
+    pub device_name: str,
+}
+
+@derive(Copy)
+pub struct LinkJob {
+    pub id: u64,
+    pub fd: i32,
+}
+
+pub struct HubState {
+    pub started_ms: u64 = 0u64,
+    pub cfg: HubConfig = HubConfig {},
+    pub command: Vec<str> = [],
+    pub next_conn: u64 = 1u64,
+    pub next_tag: u64 = 1u64,
+    pub next_cmd: u64 = 1u64,
+    pub next_out: u64 = 1u64,
+    pub next_agent: u64 = 1u64,
+    pub agents: Vec<AgentRec> = [],
+    pub starts: Vec<str> = [],
+    pub claimed_starts: Vec<str> = [],
+    pub cmds: Vec<AgentCmd> = [],
+    pub pending: Vec<PendingReq> = [],
+    pub outbox: Vec<OutMsg> = [],
+    pub conns: Vec<ConnJob> = [],
+    pub claimed: Map<u64, ConnJob> = Map.new(),
+    pub next_link: u64 = 1u64,
+    pub link_conns: Vec<LinkJob> = [],
+    pub claimed_links: Map<u64, LinkJob> = Map.new(),
+    pub stop: bool = false,
+}
+
+pub fn hub_new(command: Vec<str>, version: str) -> std.sync.Shared<std.sync.Mutex<HubState>>
+    needs { std.sys.Clock } {
+    std.sync.Shared.new_mutex<HubState>(HubState {
+        started_ms: now_ms(),
+        cfg: HubConfig { version: version.clone() },
+        command: command.clone(),
+    })
+}
+
+pub fn hub_configure(state: std.sync.Shared<std.sync.Mutex<HubState>>, cfg: HubConfig) {
+    std.sync.Shared.with_mutex<HubState, ()>(state, |mut st: HubState| {
+        st.cfg = cfg.clone()
+    })
+}
+
+pub fn hub_config(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> HubConfig {
+    std.sync.Shared.with_mutex<HubState, HubConfig>(state, |mut st: HubState| -> HubConfig { st.cfg.clone() })
+}
+
+pub fn hub_sessions_dir(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> str {
+    std.sync.Shared.with_mutex<HubState, str>(state, |mut st: HubState| -> str { st.cfg.sessions_dir.clone() })
+}
+
+pub fn hub_uploads_dir(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> str {
+    std.sync.Shared.with_mutex<HubState, str>(state, |mut st: HubState| -> str { st.cfg.uploads_dir.clone() })
+}
+
+pub fn hub_home(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> str {
+    std.sync.Shared.with_mutex<HubState, str>(state, |mut st: HubState| -> str { st.cfg.home.clone() })
+}
+
+pub fn hub_version(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> str {
+    std.sync.Shared.with_mutex<HubState, str>(state, |mut st: HubState| -> str { st.cfg.version.clone() })
+}
+
+pub fn hub_agent_state(state: std.sync.Shared<std.sync.Mutex<HubState>>, id: str) -> Option<str> {
+    std.sync.Shared.with_mutex<HubState, Option<str>>(state, |mut st: HubState| -> Option<str> {
+        match hub_find_agent(st, id) {
+            .Some(i) => .Some(st.agents[i].state.clone()),
+            .None => .None,
+        }
+    })
+}
+
+pub fn hub_hello_json(state: std.sync.Shared<std.sync.Mutex<HubState>>, device_id: str, device_name: str) -> str {
+    std.sync.Shared.with_mutex<HubState, str>(state, |mut st: HubState| -> str {
+        let o: std.json.ObjectBuilder = jobj()
+        o.push("type", jstr("hello"))
+        o.push("version", jstr(st.cfg.version))
+        o.push("protocol", ju64(PROTOCOL))
+        let dev: std.json.ObjectBuilder = jobj()
+        dev.push("id", jstr(device_id.clone()))
+        dev.push("name", jstr(device_name.clone()))
+        o.push("device", dev.finish())
+        o.push("agents", hub_agents_json(st))
+        if st.cfg.lan_urls.len() > 0u64 {
+            let l: std.json.ObjectBuilder = jobj()
+            let arr: std.json.Value = jarr()
+            for u in st.cfg.lan_urls.clone() { jpush(mut arr, jstr(u)) }
+            l.push("urls", arr)
+            l.push("fingerprint", jstr(st.cfg.lan_fingerprint))
+            o.push("lan", l.finish())
+        }
+        if st.cfg.profile.len() > 0u64 { o.push("profile", jstr(st.cfg.profile)) }
+        encode(o.finish())
+    })
+}
+
+pub fn hub_stop(state: std.sync.Shared<std.sync.Mutex<HubState>>) {
+    std.sync.Shared.with_mutex<HubState, ()>(state, |mut st: HubState| { st.stop = true })
+}
+
+pub fn hub_is_stopped(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> bool {
+    std.sync.Shared.with_mutex<HubState, bool>(state, |mut st: HubState| -> bool { st.stop })
+}
+
+pub fn hub_started_ms(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> u64 {
+    std.sync.Shared.with_mutex<HubState, u64>(state, |mut st: HubState| -> u64 { st.started_ms })
+}
+
+// --- outbox -------------------------------------------------------------------------------
+
+priv fn hub_emit_unlocked(mut st: HubState, kind: u8, target: str, agent: str, json: str) -> u64 {
+    let seq: u64 = st.next_out
+    st.next_out += 1u64
+    st.outbox.push(OutMsg { seq, kind, target: target.clone(), agent: agent.clone(), json: json.clone() })
+    seq
+}
+
+pub fn hub_emit(state: std.sync.Shared<std.sync.Mutex<HubState>>, kind: u8, target: str, agent: str, json: str) -> u64 {
+    std.sync.Shared.with_mutex<HubState, u64>(state, |mut st: HubState| -> u64 {
+        hub_emit_unlocked(mut st, kind, target, agent, json)
+    })
+}
+
+pub fn hub_out_since(state: std.sync.Shared<std.sync.Mutex<HubState>>, after: u64) -> Vec<OutMsg> {
+    std.sync.Shared.with_mutex<HubState, Vec<OutMsg>>(state, |mut st: HubState| -> Vec<OutMsg> {
+        let out: Vec<OutMsg> = []
+        for i in 0..st.outbox.len() {
+            let m: OutMsg = st.outbox[i].clone()
+            if m.seq > after {
+                out.push(m)
+            }
+        }
+        out
+    })
+}
+
+pub fn hub_out_head(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> u64 {
+    std.sync.Shared.with_mutex<HubState, u64>(state, |mut st: HubState| -> u64 { st.next_out - 1u64 })
+}
+
+// --- connections --------------------------------------------------------------------------
+
+pub fn hub_enqueue_conn(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    fd: i32,
+    move buffered: std.bytes.Bytes,
+    kind: u8,
+    device_id: str,
+    device_name: str,
+) -> u64 {
+    std.sync.Shared.with_mutex<HubState, u64>(state, |mut st: HubState| -> u64 {
+        let id: u64 = st.next_conn
+        st.next_conn += 1u64
+        st.conns.push(ConnJob { id, fd, buffered: move buffered, kind, device_id: device_id.clone(), device_name: device_name.clone() })
+        id
+    })
+}
+
+pub fn hub_claim_conn(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> Option<u64> {
+    std.sync.Shared.with_mutex<HubState, Option<u64>>(state, |mut st: HubState| -> Option<u64> {
+        match st.conns.try_pop() {
+            .Some(job) => {
+                let id: u64 = job.id
+                st.claimed.insert(id, job)
+                .Some(id)
+            },
+            .None => .None,
+        }
+    })
+}
+
+pub fn hub_take_conn(state: std.sync.Shared<std.sync.Mutex<HubState>>, id: u64) -> Option<ConnJob> {
+    std.sync.Shared.with_mutex<HubState, Option<ConnJob>>(state, |mut st: HubState| -> Option<ConnJob> {
+        st.claimed.remove(id)
+    })
+}
+
+pub fn hub_enqueue_link(state: std.sync.Shared<std.sync.Mutex<HubState>>, fd: i32) -> u64 {
+    std.sync.Shared.with_mutex<HubState, u64>(state, |mut st: HubState| -> u64 {
+        let id: u64 = st.next_link
+        st.next_link += 1u64
+        st.link_conns.push(LinkJob { id, fd })
+        id
+    })
+}
+
+pub fn hub_claim_link(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> Option<u64> {
+    std.sync.Shared.with_mutex<HubState, Option<u64>>(state, |mut st: HubState| -> Option<u64> {
+        match st.link_conns.try_pop() {
+            .Some(job) => {
+                let id: u64 = job.id
+                st.claimed_links.insert(id, job)
+                .Some(id)
+            },
+            .None => .None,
+        }
+    })
+}
+
+pub fn hub_take_link(state: std.sync.Shared<std.sync.Mutex<HubState>>, id: u64) -> Option<i32> {
+    std.sync.Shared.with_mutex<HubState, Option<i32>>(state, |mut st: HubState| -> Option<i32> {
+        match st.claimed_links.remove(id) {
+            .Some(job) => .Some(job.fd),
+            .None => .None,
+        }
+    })
+}
+
+// --- agents -------------------------------------------------------------------------------
+
+pub fn gist(text: str) -> str {
+    let flat: str = only_first_line(text)
+    let trimmed: str = std.text.trim(flat)
+    if trimmed.len() <= 160u64 { trimmed.clone() } else { "${trimmed[0..159u64].clone()}…" }
+}
+
+priv fn only_first_line(text: str) -> str {
+    let lines: Vec<str> = std.text.split(text, "\n")
+    if lines.len() == 0u64 { return "" }
+    let first: str = std.text.trim(lines[0].clone())
+    if first.len() == 0u64 && lines.len() > 1u64 { std.text.trim(lines[1].clone()) } else { first }
+}
+
+pub fn cap_title(prompt: str) -> str {
+    let first: str = only_first_line(prompt)
+    if first.len() > 80u64 { "${first[0..79u64].clone()}…" } else { first }
+}
+
+pub fn hub_agent_info_json(a: AgentRec) -> std.json.Value {
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("id", jstr(a.id))
+    o.push("origin", jstr(a.origin))
+    o.push("cwd", jstr(a.cwd))
+    o.push("project", jstr(a.project))
+    o.push("model", jstr(a.model))
+    o.push("state", jstr(a.state))
+    if a.session.len() > 0u64 { o.push("session", jstr(a.session)) }
+    if a.title.len() > 0u64 { o.push("title", jstr(a.title)) }
+    o.push("started", ju64(a.started))
+    o.push("activity", ju64(a.activity))
+    if a.error.len() > 0u64 { o.push("error", jstr(a.error)) }
+    if a.ended.len() > 0u64 { o.push("ended", jstr(a.ended)) }
+    if a.last.len() > 0u64 { o.push("last", jstr(a.last)) }
+    if a.jobs > 0u64 { o.push("jobs", ju64(a.jobs)) }
+    if a.approval_id.len() > 0u64 {
+        let p: std.json.ObjectBuilder = jobj()
+        p.push("id", jstr(a.approval_id))
+        p.push("call", a.approval_call)
+        p.push("reason", jstr(a.approval_reason))
+        o.push("approval", p.finish())
+    }
+    o.finish()
+}
+
+pub fn hub_agents_sorted(st: HubState) -> Vec<AgentRec> {
+    let list: Vec<AgentRec> = st.agents.clone()
+    let n: u64 = list.len()
+    if n > 1u64 {
+        for i in 0..n {
+            for j in 0..(n - 1u64) {
+                if list[j].activity < list[j + 1u64].activity {
+                    list.swap(j, j + 1u64)
+                }
+            }
+        }
+    }
+    list
+}
+
+pub fn hub_agents_json(st: HubState) -> std.json.Value {
+    let arr: std.json.Value = jarr()
+    for a in hub_agents_sorted(st) {
+        jpush(mut arr, hub_agent_info_json(a))
+    }
+    arr
+}
+
+priv fn hub_broadcast_agents_unlocked(mut st: HubState) needs { std.sys.Clock } {
+    let arr: std.json.Value = jarr()
+    for a in hub_agents_sorted(st) {
+        jpush(mut arr, hub_agent_info_json(a))
+    }
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("type", jstr("agents"))
+    o.push("agents", arr)
+    let _ = hub_emit_unlocked(mut st, 0u8, "", "", encode(o.finish()))
+    hub_pubsub_unlocked(mut st, "hub:agents", hub_agents_json(st))
+}
+
+priv fn hub_pubsub_unlocked(mut st: HubState, topic: str, event: std.json.Value) needs { std.sys.Clock } {
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("type", jstr("event"))
+    o.push("topic", jstr(topic))
+    o.push("event", event)
+    o.push("at", ju64(now_ms()))
+    let _ = hub_emit_unlocked(mut st, 3u8, topic, "", encode(o.finish()))
+}
+
+pub fn hub_agents_list_json(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> std.json.Value {
+    std.sync.Shared.with_mutex<HubState, std.json.Value>(state, |mut st: HubState| -> std.json.Value {
+        hub_agents_json(st)
+    })
+}
+
+pub fn hub_find_agent(st: HubState, id: str) -> Option<u64> {
+    for i in 0..st.agents.len() {
+        if st.agents[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn hub_agent_info(state: std.sync.Shared<std.sync.Mutex<HubState>>, id: str) -> Option<std.json.Value> {
+    std.sync.Shared.with_mutex<HubState, Option<std.json.Value>>(state, |mut st: HubState| -> Option<std.json.Value> {
+        match hub_find_agent(st, id) {
+            .Some(i) => .Some(hub_agent_info_json(st.agents[i].clone())),
+            .None => .None,
+        }
+    })
+}
+
+pub fn hub_agent_origin(state: std.sync.Shared<std.sync.Mutex<HubState>>, id: str) -> Option<str> {
+    std.sync.Shared.with_mutex<HubState, Option<str>>(state, |mut st: HubState| -> Option<str> {
+        match hub_find_agent(st, id) {
+            .Some(i) => .Some(st.agents[i].origin.clone()),
+            .None => .None,
+        }
+    })
+}
+
+pub fn hub_add_app_agent(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    cwd: str,
+    session: str,
+    model: str,
+) -> std.json.Value needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex<HubState, std.json.Value>(state, |mut st: HubState| -> std.json.Value {
+        let id: str = "${st.agents.len() + 1u64}"
+        let now: u64 = now_ms()
+        let rec: AgentRec = AgentRec {
+            id: id.clone(),
+            origin: "app",
+            cwd: cwd.clone(),
+            project: base_name(cwd.clone()),
+            model: model.clone(),
+            state: "starting",
+            session: session.clone(),
+            title: "",
+            started: now,
+            activity: now,
+            error: "",
+            ended: "",
+            last: "",
+            jobs: 0u64,
+            approval_id: "",
+            approval_call: .Null,
+            approval_reason: "",
+            live: [],
+        }
+        st.agents.push(rec.clone())
+        st.starts.push(id.clone())
+        let info: std.json.Value = hub_agent_info_json(rec)
+        hub_broadcast_agents_unlocked(mut st)
+        info
+    })
+}
+
+pub fn hub_add_terminal_agent(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    cwd: str,
+    model: str,
+    session: str,
+    running: bool,
+) -> std.json.Value needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex<HubState, std.json.Value>(state, |mut st: HubState| -> std.json.Value {
+        let id: str = "${st.agents.len() + 1u64}"
+        let now: u64 = now_ms()
+        let rec: AgentRec = AgentRec {
+            id: id.clone(),
+            origin: "terminal",
+            cwd: cwd.clone(),
+            project: base_name(cwd.clone()),
+            model: model.clone(),
+            state: if running { "running" } else { "idle" },
+            session: session.clone(),
+            title: "",
+            started: now,
+            activity: now,
+            error: "",
+            ended: "",
+            last: "",
+            jobs: 0u64,
+            approval_id: "",
+            approval_call: .Null,
+            approval_reason: "",
+            live: [],
+        }
+        st.agents.push(rec.clone())
+        let info: std.json.Value = hub_agent_info_json(rec)
+        hub_broadcast_agents_unlocked(mut st)
+        info
+    })
+}
+
+pub fn hub_remove_agent(state: std.sync.Shared<std.sync.Mutex<HubState>>, id: str) needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex<HubState, ()>(state, |mut st: HubState| {
+        match hub_find_agent(st, id) {
+            .Some(i) => {
+                let _ = st.agents.try_remove(i)
+                hub_broadcast_agents_unlocked(mut st)
+            },
+            .None => (),
+        }
+    })
+}
+
+pub fn hub_reserve_start(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> bool {
+    std.sync.Shared.with_mutex<HubState, bool>(state, |mut st: HubState| -> bool {
+        match st.starts.try_pop() {
+            .Some(id) => {
+                st.claimed_starts.push(id)
+                true
+            },
+            .None => false,
+        }
+    })
+}
+
+pub fn hub_take_start_id(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> Option<str> {
+    std.sync.Shared.with_mutex<HubState, Option<str>>(state, |mut st: HubState| -> Option<str> {
+        st.claimed_starts.try_pop()
+    })
+}
+
+pub fn hub_agent_spec(state: std.sync.Shared<std.sync.Mutex<HubState>>, id: str) -> Option<(str, str, str)> {
+    std.sync.Shared.with_mutex<HubState, Option<(str, str, str)>>(state, |mut st: HubState| -> Option<(str, str, str)> {
+        match hub_find_agent(st, id) {
+            .Some(i) => {
+                let a: AgentRec = st.agents[i].clone()
+                .Some((a.cwd, a.session, a.model))
+            },
+            .None => .None,
+        }
+    })
+}
+
+pub fn hub_set_command_args_for_agent(state: std.sync.Shared<std.sync.Mutex<HubState>>, id: str, model: str, session: str) {
+    std.sync.Shared.with_mutex<HubState, ()>(state, |mut st: HubState| {
+        match hub_find_agent(st, id) {
+            .Some(i) => {
+                if model.len() > 0u64 { st.agents[i].model = model.clone() }
+                if session.len() > 0u64 { st.agents[i].session = session.clone() }
+            },
+            .None => (),
+        }
+    })
+}
+
+pub fn hub_queue_agent_cmd(state: std.sync.Shared<std.sync.Mutex<HubState>>, agent: str, kind: u8, line: str) {
+    std.sync.Shared.with_mutex<HubState, ()>(state, |mut st: HubState| {
+        let seq: u64 = st.next_cmd
+        st.next_cmd += 1u64
+        st.cmds.push(AgentCmd { seq, agent: agent.clone(), kind, line: line.clone() })
+    })
+}
+
+pub fn hub_take_agent_cmds(state: std.sync.Shared<std.sync.Mutex<HubState>>, agent: str) -> Vec<AgentCmd> {
+    std.sync.Shared.with_mutex<HubState, Vec<AgentCmd>>(state, |mut st: HubState| -> Vec<AgentCmd> {
+        let out: Vec<AgentCmd> = []
+        let keep: Vec<AgentCmd> = []
+        for i in 0..st.cmds.len() {
+            let c: AgentCmd = st.cmds[i].clone()
+            if c.agent == agent { out.push(c) } else { keep.push(c) }
+        }
+        st.cmds = keep
+        out
+    })
+}
+
+pub fn hub_add_pending(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    conn_id: u64,
+    orig_id: str,
+    agent: str,
+    kind: u8,
+    what: str,
+) -> str {
+    std.sync.Shared.with_mutex<HubState, str>(state, |mut st: HubState| -> str {
+        let n: u64 = st.next_tag
+        st.next_tag += 1u64
+        let tag: str = "h${n}"
+        st.pending.push(PendingReq { tag: tag.clone(), conn_id, orig_id: orig_id.clone(), agent: agent.clone(), kind, what: what.clone() })
+        tag
+    })
+}
+
+pub fn hub_take_pending(state: std.sync.Shared<std.sync.Mutex<HubState>>, tag: str) -> Option<PendingReq> {
+    std.sync.Shared.with_mutex<HubState, Option<PendingReq>>(state, |mut st: HubState| -> Option<PendingReq> {
+        let out: Option<PendingReq> = .None
+        let keep: Vec<PendingReq> = []
+        for i in 0..st.pending.len() {
+            let p: PendingReq = st.pending[i].clone()
+            if out is .None && p.tag == tag {
+                out = .Some(p)
+            } else {
+                keep.push(p)
+            }
+        }
+        st.pending = keep
+        out
+    })
+}
+
+/// Emits a direct reply to a connection. `kind` 2 in outbox.
+pub fn hub_reply_conn(state: std.sync.Shared<std.sync.Mutex<HubState>>, conn_id: u64, json: str) {
+    let _ = hub_emit(state, 2u8, "${conn_id}", "", json)
+}
+
+/// Handles one JSONL line from an agent child or linked terminal.
+pub fn hub_handle_agent_line(state: std.sync.Shared<std.sync.Mutex<HubState>>, agent: str, line: str)
+    needs { std.sys.Clock } {
+    let parsed: Option<std.json.Value> = parse(line)
+    let .Some(msg) = parsed else { return }
+    let kind: str = field_str(msg, "type") ?? ""
+    if kind == "event" {
+        match field(msg, "event") {
+            .Some(ev) => hub_apply_event(state, agent, ev),
+            .None => (),
+        }
+        return
+    }
+    if kind == "ok" || kind == "error" {
+        let tag: str = field_str(msg, "id") ?? ""
+        if tag.len() == 0u64 { return }
+        let req_opt: Option<PendingReq> = hub_take_pending(state, tag)
+        let .Some(req) = req_opt else { return }
+        hub_deliver_reply(state, req, msg)
+    }
+}
+
+priv fn hub_deliver_reply(state: std.sync.Shared<std.sync.Mutex<HubState>>, req: PendingReq, msg: std.json.Value) {
+    let is_ok: bool = (field_str(msg, "type") ?? "") == "ok"
+    let o: std.json.ObjectBuilder = jobj()
+    if is_ok {
+        if req.kind == 1u8 {
+            o.push("type", jstr("commands"))
+            if req.orig_id.len() > 0u64 { o.push("id", jstr(req.orig_id)) }
+            o.push("agent", jstr(req.agent))
+            o.push("commands", field(msg, "commands") ?? jarr())
+            hub_reply_conn(state, req.conn_id, encode(o.finish()))
+        } else if req.kind == 2u8 {
+            o.push("type", jstr("command_result"))
+            if req.orig_id.len() > 0u64 { o.push("id", jstr(req.orig_id)) }
+            o.push("agent", jstr(req.agent))
+            o.push("result", field(msg, "result") ?? jobj().finish())
+            hub_reply_conn(state, req.conn_id, encode(o.finish()))
+        } else if req.kind == 3u8 {
+            o.push("type", jstr("inspected"))
+            if req.orig_id.len() > 0u64 { o.push("id", jstr(req.orig_id)) }
+            o.push("agent", jstr(req.agent))
+            o.push("what", jstr(req.what))
+            o.push("data", field(msg, "data") ?? .Null)
+            hub_reply_conn(state, req.conn_id, encode(o.finish()))
+        } else if req.kind == 4u8 {
+            hub_deliver_history(state, req, msg)
+        } else {
+            o.push("type", jstr("ok"))
+            if req.orig_id.len() > 0u64 { o.push("id", jstr(req.orig_id)) }
+            if field(msg, "text") is .Some(t) { o.push("text", t) }
+            if field(msg, "state") is .Some(s) { o.push("state", s) }
+            if field(msg, "messages") is .Some(m) { o.push("messages", sanitize_messages(m)) }
+            if field(msg, "commands") is .Some(c) { o.push("commands", c) }
+            if field(msg, "result") is .Some(r) { o.push("result", r) }
+            if field(msg, "data") is .Some(d) { o.push("data", d) }
+            hub_reply_conn(state, req.conn_id, encode(o.finish()))
+        }
+    } else {
+        o.push("type", jstr("error"))
+        if req.orig_id.len() > 0u64 { o.push("id", jstr(req.orig_id)) }
+        o.push("detail", jstr(field_str(msg, "detail") ?? "refused"))
+        hub_reply_conn(state, req.conn_id, encode(o.finish()))
+    }
+}
+
+priv fn hub_deliver_history(state: std.sync.Shared<std.sync.Mutex<HubState>>, req: PendingReq, msg: std.json.Value) {
+    let info: std.json.Value = hub_agent_info(state, req.agent) ?? .Null
+    let messages: std.json.Value = sanitize_messages(field(msg, "messages") ?? jarr())
+    let live: std.json.Value = jarr()
+    let running: bool = std.sync.Shared.with_mutex<HubState, bool>(state, |mut st: HubState| -> bool {
+        match hub_find_agent(st, req.agent.clone()) {
+            .Some(i) => {
+                let a: AgentRec = st.agents[i].clone()
+                if a.state == "running" {
+                    let last_end: i64 = last_run_event_index(a.live)
+                    let start: u64 = if last_end >= 0i64 { last_end.to_u64() + 1u64 } else { 0u64 }
+                    for k in start..(a.live.len() + start) {
+                        if k < a.live.len() {
+                            if parse(a.live[k]) is .Some(v) { jpush(mut live, v) }
+                        }
+                    }
+                }
+                true
+            },
+            .None => false,
+        }
+    })
+    let _ = running
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("type", jstr("history"))
+    if req.orig_id.len() > 0u64 { o.push("id", jstr(req.orig_id)) }
+    o.push("agent", jstr(req.agent))
+    o.push("info", info)
+    o.push("messages", messages)
+    o.push("live", live)
+    hub_reply_conn(state, req.conn_id, encode(o.finish()))
+}
+
+priv fn last_run_event_index(live: Vec<str>) -> i64 {
+    let idx: i64 = -1i64
+    for i in 0..live.len() {
+        let kind: str = match parse(live[i]) {
+            .Some(v) => field_str(v, "type") ?? "",
+            .None => "",
+        }
+        if kind == "message_end" || kind == "tool_end" { idx = i.to_i64() }
+    }
+    idx
+}
+
+priv fn hub_clear_approval(rec: AgentRec) -> AgentRec {
+    let out: AgentRec = rec.clone()
+    out.approval_id = ""
+    out.approval_call = .Null
+    out.approval_reason = ""
+    out
+}
+
+/// Applies one AgentEvent JSON to the agent's metadata, live buffer, device outbox and pub/sub.
+pub fn hub_apply_event(state: std.sync.Shared<std.sync.Mutex<HubState>>, agent: str, event: std.json.Value)
+    needs { std.sys.Clock } {
+    let clean: std.json.Value = sanitize_event(event)
+    let kind: str = field_str(clean, "type") ?? ""
+    let now: u64 = now_ms()
+    std.sync.Shared.with_mutex<HubState, ()>(state, |mut st: HubState| {
+        let i_opt: Option<u64> = hub_find_agent(st, agent)
+        let .Some(i) = i_opt else { return }
+        let changed: bool = false
+        if kind == "jobs" {
+            let running: u64 = field_u64(clean, "running") ?? 0u64
+            st.agents[i].jobs = running
+            changed = true
+        } else if kind == "model" {
+            st.agents[i].model = field_str(clean, "model") ?? ""
+            changed = true
+        } else {
+            st.agents[i].activity = now
+            if kind == "run_start" {
+                st.agents[i].live.clear()
+                st.agents[i].state = "running"
+                st.agents[i].ended = ""
+                let prompt: str = field_str(clean, "prompt") ?? ""
+                if st.agents[i].title.len() == 0u64 { st.agents[i].title = cap_title(prompt) }
+                changed = true
+            }
+            let raw: str = encode(clean.clone())
+            st.agents[i].live.push(raw)
+            if st.agents[i].live.len() > 4000u64 {
+                let keep: Vec<str> = st.agents[i].live.slice(st.agents[i].live.len() - 4000u64, st.agents[i].live.len())
+                st.agents[i].live = keep
+            }
+            if kind == "run_end" {
+                st.agents[i].state = "idle"
+                st.agents[i].ended = field_str(clean, "reason") ?? ""
+                st.agents[i] = hub_clear_approval(st.agents[i].clone())
+                changed = true
+            }
+            if kind == "approval_request" {
+                st.agents[i].approval_id = field_str(clean, "id") ?? ""
+                st.agents[i].approval_call = field(clean, "call") ?? .Null
+                st.agents[i].approval_reason = field_str(clean, "reason") ?? ""
+                changed = true
+            }
+            if kind == "approval_end" {
+                let aid: str = field_str(clean, "id") ?? ""
+                if st.agents[i].approval_id == aid {
+                    st.agents[i] = hub_clear_approval(st.agents[i].clone())
+                    changed = true
+                }
+            }
+            if kind == "message_end" {
+                match field(clean, "message") {
+                    .Some(m) => {
+                        let role: str = field_str(m, "role") ?? ""
+                        let content: str = field_str(m, "content") ?? ""
+                        if role == "assistant" && std.text.trim(content).len() > 0u64 {
+                            st.agents[i].last = gist(content)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            let json: str = encode(clean.clone())
+            let _ = hub_emit_unlocked(mut st, 1u8, "", agent.clone(), json)
+            hub_pubsub_unlocked(mut st, "agent:${agent}", clean.clone())
+            let session: str = st.agents[i].session.clone()
+            if session.len() > 0u64 { hub_pubsub_unlocked(mut st, "session:${session}", clean) }
+        }
+        if changed { hub_broadcast_agents_unlocked(mut st) }
+    })
+}
+
+pub fn hub_emit_agents(state: std.sync.Shared<std.sync.Mutex<HubState>>) needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex<HubState, ()>(state, |mut st: HubState| {
+        hub_broadcast_agents_unlocked(mut st)
+    })
+}
+
+/// Marks a child agent exited and removes its approval/state.
+pub fn hub_mark_exited(state: std.sync.Shared<std.sync.Mutex<HubState>>, id: str, code: i32, err: str) needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex<HubState, ()>(state, |mut st: HubState| {
+        match hub_find_agent(st, id) {
+            .Some(i) => {
+                if st.agents[i].origin == "terminal" {
+                    let _ = st.agents.try_remove(i)
+                } else {
+                    st.agents[i].state = "exited"
+                    if code != 0i32 && err.len() > 0u64 { st.agents[i].error = err.clone() } else if code != 0i32 { st.agents[i].error = "exit code ${code}" }
+                    st.agents[i] = hub_clear_approval(st.agents[i].clone())
+                }
+                hub_broadcast_agents_unlocked(mut st)
+            },
+            .None => (),
+        }
+    })
+}
+
+pub fn hub_set_session(state: std.sync.Shared<std.sync.Mutex<HubState>>, info: AgentSession) needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex<HubState, ()>(state, |mut st: HubState| {
+        match hub_find_agent(st, info.id.clone()) {
+            .Some(i) => {
+                if info.model.len() > 0u64 { st.agents[i].model = info.model.clone() }
+                if info.session.len() > 0u64 { st.agents[i].session = info.session.clone() }
+                if info.state_word.len() > 0u64 {
+                    if st.agents[i].state == "starting" { st.agents[i].state = info.state_word.clone() }
+                }
+                hub_broadcast_agents_unlocked(mut st)
+            },
+            .None => (),
+        }
+    })
+}
+
+pub fn hub_device_closed(state: std.sync.Shared<std.sync.Mutex<HubState>>, device_id: str) {
+    let _ = hub_emit(state, 4u8, device_id, "", "unpaired")
+}
+
+pub fn base_name(path: str) -> str {
+    std.path.file_name(path) ?? path.clone()
+}

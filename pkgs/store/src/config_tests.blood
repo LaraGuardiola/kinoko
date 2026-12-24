@@ -1,0 +1,213 @@
+namespace store.config_tests;
+
+fn sm(model: str, base_url: str, api_key: str) -> core.SavedModel {
+    core.SavedModel {
+        model: model.clone(),
+        base_url: base_url.clone(),
+        api_key: api_key.clone(),
+        provider: .None,
+        context_window: .None,
+        label: .None,
+        created: 0i64,
+        rotated_at: .None,
+    }
+}
+
+test "layered config: defaults < home < project < flags" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("KINOKO_API_KEY", "env-key")
+        std.sys.Fs.make_dir_all("/home/.kinoko")?
+        std.sys.Fs.make_dir_all("/proj/.kinoko")?
+        let home_cfg: str = "{\"model\":\"home-model\",\"maxTurns\":20,\"reasoningEffort\":\"high\",\"unknown\":1,\"projectExtensions\":\"bad\"}"
+        std.sys.Fs.write_atomic("/home/.kinoko/config.json", home_cfg)?
+        let proj_cfg: str = "{\"model\":\"proj-model\",\"maxCost\":7.5,\"baseUrl\":\"http://local\",\"apiKey\":\"proj-key\"}"
+        std.sys.Fs.write_atomic("/proj/.kinoko/config.json", proj_cfg)?
+        let flags: Vec<(str, str)> = [
+            ("model", "flag-model"),
+            ("projectExtensions", "1"),
+            ("maxOutputTokens", "2048"),
+            ("provider", "invalid-provider"),
+            ("nope", "ignored"),
+        ]
+        let cfg: core.Config = store.config.load_config("/home", "/proj", flags)
+        assert cfg.model == "flag-model"
+        assert cfg.base_url == "http://local"
+        assert cfg.api_key == "proj-key"
+        assert cfg.max_turns == 20u64
+        assert cfg.max_cost == 7.5
+        assert cfg.reasoning_effort == .Some("high")
+        assert cfg.max_output_tokens == 2048u64
+        assert cfg.project_extensions
+        assert cfg.provider == "openai-compat"
+        let raw: std.json.Value = store.config.config_to_json(cfg)
+        assert core.jsonx.object_get(raw, "unknown") is .None
+        assert core.jsonx.object_get(raw, "nope") is .None
+    }
+}
+
+test "missing and malformed config files are ignored" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.unset("KINOKO_API_KEY")
+        std.sys.Fs.make_dir_all("/home/.kinoko")?
+        std.sys.Fs.make_dir_all("/proj/.kinoko")?
+        std.sys.Fs.write_atomic("/home/.kinoko/config.json", "{not json")?
+        std.sys.Fs.write_atomic("/proj/.kinoko/config.json", "[]")?
+        let empty: Vec<(str, str)> = Vec.new()
+        let cfg: core.Config = store.config.load_config("/home", "/proj", empty)
+        assert cfg.provider == "openai-compat"
+        assert cfg.model == "gpt-4o-mini"
+        assert cfg.max_turns == 500u64
+        assert cfg.max_cost == 5.0
+        assert cfg.approval_timeout_ms is .None
+        assert !cfg.project_extensions
+        assert cfg.api_key == ""
+    }
+}
+
+test "all config keys sanitize, serialize and parse flags" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("KINOKO_API_KEY", "env-key")
+        let raw: std.json.Value = core.jsonx.parse("{\"label\":\"strata\",\"retries\":5,\"thinkingBudget\":2048,\"thinkingReplay\":\"none\",\"approvalTimeoutMs\":600000,\"extensionsRepo\":\"r1\",\"skillsRepo\":\"r2\",\"projectExtensions\":true,\"reasoningEffort\":\"low\",\"maxCost\":1.25}")?
+        let cfg: core.Config = store.config.config_from_json(raw)
+        assert cfg.api_key == ""
+        assert cfg.label == .Some("strata")
+        assert cfg.retries == .Some(5u64)
+        assert cfg.thinking_budget == .Some(2048i64)
+        assert cfg.thinking_replay == .Some("none")
+        assert cfg.approval_timeout_ms == .Some(600000u64)
+        assert cfg.extensions_repo == .Some("r1")
+        assert cfg.skills_repo == .Some("r2")
+        assert cfg.project_extensions
+        assert cfg.reasoning_effort == .Some("low")
+        assert cfg.max_cost == 1.25
+
+        let tricky: std.json.Value = core.jsonx.parse("{\"label\":7,\"retries\":\"5\",\"thinkingReplay\":\"bogus\",\"projectExtensions\":\"yes\"}")?
+        let baseline: core.Config = store.config.defaults("k")
+        let sanitized: core.Config = store.config.apply_patch(baseline, store.config.sanitize(tricky))
+        assert sanitized.label is .None
+        assert sanitized.retries is .None
+        assert sanitized.thinking_replay is .None
+        assert !sanitized.project_extensions
+
+        let flags: Vec<(str, str)> = [
+            ("thinkingReplay", "turn"),
+            ("retries", "3"),
+            ("maxCost", "2.5"),
+            ("projectExtensions", "false"),
+        ]
+        let flagged: core.Config = store.config.load_config("", "", flags)
+        assert flagged.thinking_replay == .Some("turn")
+        assert flagged.retries == .Some(3u64)
+        assert flagged.max_cost == 2.5
+        assert !flagged.project_extensions
+    }
+}
+
+test "thinking label: level, budget, OFF without one, DEFAULT" {
+    assert store.config.thinking_label(.Some("low"), .Some(2048)) == "LOW · 2048"
+    assert store.config.thinking_label(.Some("high"), .None) == "HIGH"
+    assert store.config.thinking_label(.None, .None) == "DEFAULT"
+    assert store.config.thinking_label(.Some("off"), .Some(2048)) == "OFF"
+    assert store.config.thinking_label(.Some("off"), .None) == "OFF"
+}
+
+test "resume model picks session model with key at same endpoint" {
+    let configured: core.SavedModel = core.SavedModel {
+        model: "coder", base_url: "http://local:8081/v1", api_key: "k1",
+        provider: .None, context_window: .Some(122880u64), label: .None,
+        created: 0i64, rotated_at: .None,
+    }
+    let remote: core.SavedModel = core.SavedModel {
+        model: "qwen", base_url: "http://local:8085/v1", api_key: "k2",
+        provider: .Some("openai-compat"), context_window: .Some(65536u64), label: .None,
+        created: 0i64, rotated_at: .None,
+    }
+    let known: Vec<core.SavedModel> = [configured, remote]
+    assert store.config.resume_model(.None, known) is .None
+    if store.config.resume_model(.Some(core.SessionModel { model: "qwen", base_url: "http://local:8085/v1", context_window: .None }), known) is .Some(m) {
+        assert m.model == "qwen" && m.api_key == "k2" && m.context_window == .Some(65536u64)
+        assert m.provider == .Some("openai-compat")
+    } else { assert false }
+    if store.config.resume_model(.Some(core.SessionModel { model: "beta", base_url: "http://local:8081/v1", context_window: .Some(4096u64) }), known) is .Some(m) {
+        assert m.model == "beta" && m.api_key == "k1" && m.context_window == .Some(4096u64)
+    } else { assert false }
+    if store.config.resume_model(.Some(core.SessionModel { model: "beta", base_url: "http://local:8081/v1", context_window: .None }), known) is .Some(m) {
+        assert m.model == "beta" && m.api_key == "k1" && m.context_window is .None
+    } else { assert false }
+    assert store.config.resume_model(.Some(core.SessionModel { model: "x", base_url: "http://gone:9/v1", context_window: .None }), known) is .None
+}
+
+test "saved models replace, remove, and set default config" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let a: core.SavedModel = sm("m1", "http://a", "k1")
+        let b: core.SavedModel = core.SavedModel {
+            model: "m2", base_url: "http://b", api_key: "k2",
+            provider: .Some("openai-compat"), context_window: .Some(4096u64), label: .Some("B"),
+            created: 0i64, rotated_at: .None,
+        }
+        let all: Vec<core.SavedModel> = store.config.save_model("/home", a)?
+        assert all.len() == 1u64
+        let all2: Vec<core.SavedModel> = store.config.save_model("/home", b)?
+        assert all2.len() == 2u64
+        let loaded: Vec<core.SavedModel> = store.config.load_saved_models("/home")
+        assert loaded.len() == 2u64
+        assert loaded[1].model == "m2" && loaded[1].context_window == .Some(4096u64)
+        let replaced: Vec<core.SavedModel> = store.config.save_model("/home", core.SavedModel {
+            model: "m1", base_url: "http://a", api_key: "newkey",
+            provider: .None, context_window: .Some(8192u64), label: .None,
+            created: 0i64, rotated_at: .None,
+        })?
+        assert replaced.len() == 2u64
+        let seen_new_key: bool = false
+        for m in replaced {
+            if m.model == "m1" && m.api_key == "newkey" { seen_new_key = true }
+        }
+        assert seen_new_key
+
+        let _ = store.config.set_default_model("/home", core.SavedModel {
+            model: "m2", base_url: "http://b", api_key: "k2",
+            provider: .Some("openai-compat"), context_window: .Some(4096u64), label: .Some("B"),
+            created: 0i64, rotated_at: .None,
+        })?
+        let raw: std.json.Value = store.config.read_json_file("/home/.kinoko/config.json") ?? core.jsonx.object()
+        assert core.jsonx.object_get_str(raw, "model") == .Some("m2")
+        assert core.jsonx.object_get_u64(raw, "contextWindow") == .Some(4096u64)
+        let empty_flags: Vec<(str, str)> = Vec.new()
+        let cfg: core.Config = store.config.load_config("/home", "", empty_flags)
+        assert cfg.model == "m2"
+        assert cfg.label == .Some("B")
+
+        let _ = store.config.set_default_model("/home", sm("m3", "http://c", "k3"))?
+        let raw2: std.json.Value = store.config.read_json_file("/home/.kinoko/config.json") ?? core.jsonx.object()
+        assert core.jsonx.object_get(raw2, "contextWindow") is .None
+        assert core.jsonx.object_get(raw2, "label") is .None
+        assert core.jsonx.object_get(raw2, "provider") is .None
+
+        let removed: Vec<core.SavedModel> = store.config.remove_model("/home", sm("m1", "http://a", ""))?
+        assert removed.len() == 1u64
+        assert removed[0].model == "m2"
+    }
+}
+
+test "saved models file is 0600 and thinking survives malformed file" (seed: u64) {
+    let _ = seed
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-config")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home: str = std.r#test.TempDir.join(dir, "home")?
+        let _ = store.config.save_model(home, sm("m", "http://local", "secret"))?
+        let path: str = store.home.models_path(home)
+        let stat: std.sys.Stat = std.sys.Fs.stat(path)?
+        assert (stat.mode & 511u16) == 384u16
+
+        assert store.config.load_saved_thinking(home) is .None
+        store.config.save_thinking(home, "high")?
+        assert store.config.load_saved_thinking(home) == .Some("high")
+        store.config.write_private_text(store.home.thinking_path(home), "garbage")?
+        assert store.config.load_saved_thinking(home) is .None
+    }
+}

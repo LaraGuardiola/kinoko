@@ -1,0 +1,35 @@
+/// Small shared helpers for the agent package.
+namespace agent
+
+pub fn new_id() -> str needs { std.sys.Random } {
+    try {
+        let u: std.Uuid = std.Uuid.v4()?
+        u.text()
+    } catch {
+        std.os.Errno { .. } => "id-${std.sync.next_unique_id()}",
+    }
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+pub fn now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+pub fn slice_char_len(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let at: u64 = std.text.floor_char_boundary(text, max)
+    text[0u64..at].clone()
+}
+
+/// Sleeps up to `ms`, yielding; false when cancelled by the task scope.
+pub fn pause_ms(ms: u64) -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.millis(ms.to_i64()))?
+        true
+    } catch {
+        std.tasks.Cancelled { .. } => false,
+    }
+}

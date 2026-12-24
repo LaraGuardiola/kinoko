@@ -1,0 +1,25 @@
+/// Prototype terminal renderer for Kinoko: markdown, syntax highlighting, tables, diffs and search.
+Package {
+    name: "render"
+    version: "0.1.0"
+    entry: "render.main"
+    deps: [
+        Dep { name: "md", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep {
+            name: "diff"
+            source: .Blood
+            allow_ffi: true
+            allow_callbacks: [
+                "blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch",
+                "blood_diff_unified", "blood_differ_free", "blood_differ_lines",
+                "blood_differ_new", "blood_differ_unified", "blood_edit_find",
+                "blood_edit_replace",
+            ]
+        }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+    ]
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Fs]
+}

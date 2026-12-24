@@ -1,0 +1,44 @@
+namespace kinoko;
+
+priv fn rt_msg(id: str, role: core.Role, content: str) -> core.Message {
+    core.Message { id: id.clone(), role, content: content.clone() }
+}
+
+test "root DB session route migrates legacy JSONL and creates DB sessions" (seed: u64) {
+    let _ = seed
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-root-db-route")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home: str = std.r#test.TempDir.join(dir, "home")?
+        let cwd: str = std.r#test.TempDir.join(dir, "proj")?
+        std.sys.Fs.make_dir_all(home.clone())?
+        std.sys.Fs.make_dir_all(cwd.clone())?
+        let route: store.session.SessionRouteOptions = root_route_options(false, false, .None, true)
+        assert store.session.route_backend(route.clone()) == store.session.SessionBackend.Db
+
+        let loc: store.session.SessionScope = store.session.SessionScope { home: home.clone(), cwd: cwd.clone(), model: "m" }
+        let legacy: store.session.Session = store.session.Session.create(loc, "legacy-root", 1000i64)?
+        let _ = store.session.Session.append(mut legacy, rt_msg("u1", core.Role.User, "legacy prompt"), .Some(10i64))?
+        let _ = store.session.Session.append(mut legacy, rt_msg("a1", core.Role.Assistant, "legacy answer"), .Some(20i64))?
+
+        let imported: Vec<str> = store.session.migrate_project_jsonl_route(home.clone(), cwd.clone(), route.clone())
+        assert imported == ["legacy-root"]
+        let loaded: store.session.Session = match root_session_load("kdb://legacy-root", home.clone(), cwd.clone(), route.clone()) {
+            .Ok(s) => s,
+            .Err(why) => { let _ = why; assert false; store.session.Session.create_memory(loc.clone(), "unreachable", 0i64) ?? fail store.session.SessionError.BadId { id: "unreachable" } },
+        }
+        assert store.session.Session.id(loaded.clone()) == "legacy-root"
+        assert store.session.Session.path(loaded.clone()) == "kdb://legacy-root"
+        let history: Vec<core.Message> = store.session.Session.history(loaded)
+        assert history.len() == 2u64 && history[0].content == "legacy prompt" && history[1].content == "legacy answer"
+
+        let created: store.session.Session = match root_session_create(home.clone(), cwd.clone(), "m", route.clone()) {
+            .Ok(s) => s,
+            .Err(why) => { let _ = why; assert false; store.session.Session.create_memory(loc.clone(), "unreachable2", 0i64) ?? fail store.session.SessionError.BadId { id: "unreachable2" } },
+        }
+        assert created.backend == store.session.SessionBackend.Db
+        assert created.path.starts_with("kdb://")
+        assert root_session_delete_empty(created.clone())
+        assert store.session.find_db_session_route(cwd.clone(), "legacy-root", home.clone(), route.clone()) == .Some("kdb://legacy-root")
+    }
+}

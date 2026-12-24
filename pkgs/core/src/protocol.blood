@@ -1,0 +1,570 @@
+/// JSON shapes for the protocol types: messages, tool calls, usage, stream and agent events.
+namespace core
+
+pub fn role_name(r: Role) -> str {
+    match r {
+        Role.System => "system",
+        Role.User => "user",
+        Role.Assistant => "assistant",
+        Role.Tool => "tool",
+    }
+}
+
+pub fn role_from_name(s: str) -> Option<Role> {
+    if s == "system" { Option.Some(Role.System) }
+    else if s == "user" { Option.Some(Role.User) }
+    else if s == "assistant" { Option.Some(Role.Assistant) }
+    else if s == "tool" { Option.Some(Role.Tool) }
+    else { Option.None }
+}
+
+pub fn stop_name(s: StopReason) -> str {
+    match s {
+        StopReason.End => "end",
+        StopReason.ToolUse => "tool_use",
+        StopReason.Length => "length",
+        StopReason.Aborted => "aborted",
+        StopReason.Error => "error",
+    }
+}
+
+pub fn stop_from_name(s: str) -> Option<StopReason> {
+    if s == "end" { Option.Some(StopReason.End) }
+    else if s == "tool_use" { Option.Some(StopReason.ToolUse) }
+    else if s == "length" { Option.Some(StopReason.Length) }
+    else if s == "aborted" { Option.Some(StopReason.Aborted) }
+    else if s == "error" { Option.Some(StopReason.Error) }
+    else { Option.None }
+}
+
+pub fn run_reason_name(r: RunReason) -> str {
+    match r {
+        RunReason.Done => "done",
+        RunReason.Aborted => "aborted",
+        RunReason.Error => "error",
+        RunReason.Limit => "limit",
+    }
+}
+
+pub fn run_reason_from_name(s: str) -> Option<RunReason> {
+    if s == "done" { Option.Some(RunReason.Done) }
+    else if s == "aborted" { Option.Some(RunReason.Aborted) }
+    else if s == "error" { Option.Some(RunReason.Error) }
+    else if s == "limit" { Option.Some(RunReason.Limit) }
+    else { Option.None }
+}
+
+pub fn approval_by_name(b: ApprovalBy) -> str {
+    match b {
+        ApprovalBy.Tui => "tui",
+        ApprovalBy.App => "app",
+        ApprovalBy.Telegram => "telegram",
+        ApprovalBy.Timeout => "timeout",
+        ApprovalBy.Abort => "abort",
+    }
+}
+
+pub fn approval_by_from_name(s: str) -> Option<ApprovalBy> {
+    if s == "tui" { Option.Some(ApprovalBy.Tui) }
+    else if s == "app" { Option.Some(ApprovalBy.App) }
+    else if s == "telegram" { Option.Some(ApprovalBy.Telegram) }
+    else if s == "timeout" { Option.Some(ApprovalBy.Timeout) }
+    else if s == "abort" { Option.Some(ApprovalBy.Abort) }
+    else { Option.None }
+}
+
+pub fn append_kind_name(k: AppendKind) -> str {
+    match k {
+        AppendKind.Prompt => "prompt",
+        AppendKind.Steer => "steer",
+        AppendKind.FollowUp => "follow_up",
+        AppendKind.Reply => "reply",
+        AppendKind.Result => "result",
+        AppendKind.Note => "note",
+        AppendKind.Nudge => "nudge",
+    }
+}
+
+pub fn guard_kind_name(k: GuardKind) -> str {
+    match k {
+        GuardKind.Repeat => "repeat",
+        GuardKind.Empty => "empty",
+        GuardKind.Length => "length",
+        GuardKind.SameCall => "same_call",
+        GuardKind.SameError => "same_error",
+        GuardKind.UnknownTool => "unknown_tool",
+    }
+}
+
+pub fn gate_decision_name(d: GateDecision) -> str {
+    match d {
+        GateDecision.Pass => "pass",
+        GateDecision.Block => "block",
+        GateDecision.Ask => "ask",
+    }
+}
+
+pub fn compact_phase_name(p: CompactPhase) -> str {
+    match p {
+        CompactPhase.Reading => "reading",
+        CompactPhase.Writing => "writing",
+    }
+}
+
+pub fn value_str(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+pub fn value_bool(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+pub fn value_u64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+pub fn value_i64(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+pub fn value_f64(n: f64) -> std.json.Value {
+    std.json.Value.from_f64(n)
+}
+
+pub fn value_array() -> std.json.Value {
+    .List { items: std.buf.new<std.json.Value>() }
+}
+
+pub fn value_object() -> std.json.ObjectBuilder {
+    std.json.object()
+}
+
+pub fn push_value(mut target: std.json.Value, value: std.json.Value) {
+    match target {
+        .List { items } => {
+            let buf = items.clone()
+            buf.push(value.clone())
+            target = .List { items: buf }
+        },
+        _ => (),
+    }
+}
+
+pub fn usage_to_json(u: Usage) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("input", value_u64(u.input))
+    o.push("output", value_u64(u.output))
+    match u.cache_read {
+        .Some(v) => o.push("cacheRead", value_u64(v)),
+        .None => (),
+    }
+    match u.cache_write {
+        .Some(v) => o.push("cacheWrite", value_u64(v)),
+        .None => (),
+    }
+    match u.cost {
+        .Some(v) => o.push("cost", value_f64(v)),
+        .None => (),
+    }
+    o.finish()
+}
+
+pub fn usage_from_json(v: std.json.Value) -> Usage {
+    Usage {
+        input: core.jsonx.object_get_u64(v, "input") ?? 0u64,
+        output: core.jsonx.object_get_u64(v, "output") ?? 0u64,
+        cache_read: core.jsonx.object_get_u64(v, "cacheRead"),
+        cache_write: core.jsonx.object_get_u64(v, "cacheWrite"),
+        cost: core.jsonx.object_get_f64(v, "cost"),
+    }
+}
+
+pub fn image_to_json(img: Image) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("mime", value_str(img.mime.clone()))
+    o.push("data", value_str(img.data.clone()))
+    o.finish()
+}
+
+pub fn image_from_json(v: std.json.Value) -> Option<Image> {
+    let mime: str = core.jsonx.object_get_str(v, "mime") ?? return Option.None
+    let data: str = core.jsonx.object_get_str(v, "data") ?? ""
+    Option.Some(Image { mime, data })
+}
+
+pub fn tool_call_to_json(c: ToolCall) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("id", value_str(c.id.clone()))
+    o.push("name", value_str(c.name.clone()))
+    o.push("args", c.args.clone())
+    o.finish()
+}
+
+pub fn tool_call_from_json(v: std.json.Value) -> Option<ToolCall> {
+    let id: str = core.jsonx.object_get_str(v, "id") ?? return Option.None
+    let name: str = core.jsonx.object_get_str(v, "name") ?? return Option.None
+    let args: std.json.Value = core.jsonx.object_get(v, "args") ?? .Null
+    Option.Some(ToolCall { id, name, args })
+}
+
+pub fn message_to_json(m: Message) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("id", value_str(m.id.clone()))
+    match m.parent_id {
+        .Some(p) => o.push("parentId", value_str(p.clone())),
+        .None => (),
+    }
+    o.push("role", value_str(role_name(m.role)))
+    o.push("content", value_str(m.content.clone()))
+    match m.thinking {
+        .Some(t) => o.push("thinking", value_str(t.clone())),
+        .None => (),
+    }
+    if m.tool_calls.len() > 0u64 {
+        let arr: std.json.Value = value_array()
+        for c in m.tool_calls {
+            push_value(mut arr, tool_call_to_json(c.clone()))
+        }
+        o.push("toolCalls", arr)
+    }
+    match m.tool_call_id {
+        .Some(id) => o.push("toolCallId", value_str(id.clone())),
+        .None => (),
+    }
+    if m.images.len() > 0u64 {
+        let arr: std.json.Value = value_array()
+        for img in m.images {
+            push_value(mut arr, image_to_json(img.clone()))
+        }
+        o.push("images", arr)
+    }
+    match m.diff {
+        .Some(d) => o.push("diff", value_str(d.clone())),
+        .None => (),
+    }
+    match m.code {
+        .Some(c) => o.push("code", value_str(c.clone())),
+        .None => (),
+    }
+    match m.stop {
+        .Some(s) => o.push("stop", value_str(stop_name(s))),
+        .None => (),
+    }
+    match m.usage {
+        .Some(u) => o.push("usage", usage_to_json(u)),
+        .None => (),
+    }
+    match m.replay {
+        .Some(r) => o.push("replay", r.clone()),
+        .None => (),
+    }
+    o.finish()
+}
+
+pub fn message_from_json(v: std.json.Value) -> Option<Message> {
+    let id: str = core.jsonx.object_get_str(v, "id") ?? return Option.None
+    let role_raw: str = core.jsonx.object_get_str(v, "role") ?? return Option.None
+    let role: Role = role_from_name(role_raw) ?? return Option.None
+    let content: str = core.jsonx.object_get_str(v, "content") ?? ""
+    let m: Message = Message { id, role, content }
+    m.parent_id = core.jsonx.object_get_str(v, "parentId")
+    m.thinking = core.jsonx.object_get_str(v, "thinking")
+    m.tool_call_id = core.jsonx.object_get_str(v, "toolCallId")
+    m.diff = core.jsonx.object_get_str(v, "diff")
+    m.code = core.jsonx.object_get_str(v, "code")
+    m.replay = core.jsonx.object_get(v, "replay")
+    if core.jsonx.object_get(v, "stop") is .Some(sv) {
+        if sv.as_str() is .Some(s) {
+            m.stop = stop_from_name(s)
+        }
+    }
+    if core.jsonx.object_get(v, "usage") is .Some(uv) {
+        m.usage = Option.Some(usage_from_json(uv))
+    }
+    if core.jsonx.object_get(v, "toolCalls") is .Some(tv) {
+        for c in core.jsonx.array_elems(tv) ?? [] {
+            if tool_call_from_json(c) is .Some(call) {
+                m.tool_calls.push(call)
+            }
+        }
+    }
+    if core.jsonx.object_get(v, "images") is .Some(iv) {
+        for img in core.jsonx.array_elems(iv) ?? [] {
+            if image_from_json(img) is .Some(image) {
+                m.images.push(image)
+            }
+        }
+    }
+    Option.Some(m)
+}
+
+pub fn request_size_json(r: RequestSize) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("messages", value_u64(r.messages))
+    o.push("tools", value_u64(r.tools))
+    o.push("chars", value_u64(r.chars))
+    o.push("tokens", value_u64(r.tokens))
+    o.finish()
+}
+
+pub fn run_result_to_json(r: RunResult) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("reason", value_str(run_reason_name(r.reason)))
+    match r.dropped {
+        .Some(items) => {
+            let arr: std.json.Value = value_array()
+            for item in items {
+                push_value(mut arr, value_str(item.clone()))
+            }
+            o.push("dropped", arr)
+        },
+        .None => (),
+    }
+    match r.detail {
+        .Some(d) => o.push("detail", value_str(d.clone())),
+        .None => (),
+    }
+    o.finish()
+}
+
+pub fn string_array(v: Vec<str>) -> std.json.Value {
+    let arr: std.json.Value = value_array()
+    for s in v {
+        push_value(mut arr, value_str(s.clone()))
+    }
+    arr
+}
+
+pub fn pending_map_json(m: Map<str, str>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    let keys: Vec<str> = m.keys_view().to_vec()
+    for k in keys {
+        if m.lookup(k.clone()) is .Some(val) {
+            o.push(k, value_str(val))
+        }
+    }
+    o.finish()
+}
+
+pub fn agent_event_to_json(e: AgentEvent) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    match e.clone() {
+        AgentEvent.RunStart { prompt } => {
+            o.push("type", value_str("run_start"))
+            o.push("prompt", value_str(prompt))
+        },
+        AgentEvent.RequestStart { at, model, messages, tools, chars, tokens } => {
+            o.push("type", value_str("request_start"))
+            o.push("at", value_i64(at))
+            o.push("model", value_str(model))
+            o.push("messages", value_u64(messages))
+            o.push("tools", value_u64(tools))
+            o.push("chars", value_u64(chars))
+            o.push("tokens", value_u64(tokens))
+        },
+        AgentEvent.Prefill { done, total } => {
+            o.push("type", value_str("prefill"))
+            o.push("done", value_u64(done))
+            o.push("total", value_u64(total))
+        },
+        AgentEvent.FirstToken { at } => {
+            o.push("type", value_str("first_token"))
+            o.push("at", value_i64(at))
+        },
+        AgentEvent.MessageDelta { delta } => {
+            o.push("type", value_str("message_delta"))
+            o.push("delta", value_str(delta))
+        },
+        AgentEvent.ThinkingDelta { delta } => {
+            o.push("type", value_str("thinking_delta"))
+            o.push("delta", value_str(delta))
+        },
+        AgentEvent.MessageEnd { message } => {
+            o.push("type", value_str("message_end"))
+            o.push("message", message_to_json(message))
+        },
+        AgentEvent.ToolPending { name, args, index } => {
+            o.push("type", value_str("tool_pending"))
+            o.push("name", value_str(name))
+            match args {
+                .Some(m) => o.push("args", pending_map_json(m)),
+                .None => (),
+            }
+            match index {
+                .Some(i) => o.push("index", value_u64(i)),
+                .None => (),
+            }
+        },
+        AgentEvent.ToolStart { call } => {
+            o.push("type", value_str("tool_start"))
+            o.push("call", tool_call_to_json(call))
+        },
+        AgentEvent.Gate { call, decision, by, reason, rewritten, skipped } => {
+            o.push("type", value_str("gate"))
+            o.push("call", tool_call_to_json(call))
+            o.push("decision", value_str(gate_decision_name(decision)))
+            match by {
+                .Some(b) => o.push("by", value_str(b)),
+                .None => (),
+            }
+            match reason {
+                .Some(r) => o.push("reason", value_str(r)),
+                .None => (),
+            }
+            if rewritten { o.push("rewritten", value_bool(true)) }
+            match skipped {
+                .Some(s) => o.push("skipped", value_str(match s { GateSkip.Auto => "auto", GateSkip.Remembered => "remembered" })),
+                .None => (),
+            }
+        },
+        AgentEvent.ToolOutput { call, output, diff, code, images } => {
+            o.push("type", value_str("tool_output"))
+            o.push("call", tool_call_to_json(call))
+            o.push("output", value_str(output))
+            match diff {
+                .Some(d) => o.push("diff", value_str(d)),
+                .None => (),
+            }
+            match code {
+                .Some(c) => o.push("code", value_str(c)),
+                .None => (),
+            }
+            if images.len() > 0u64 {
+                let arr: std.json.Value = value_array()
+                for img in images {
+                    push_value(mut arr, image_to_json(img.clone()))
+                }
+                o.push("images", arr)
+            }
+        },
+        AgentEvent.ToolEnd { call } => {
+            o.push("type", value_str("tool_end"))
+            o.push("call", tool_call_to_json(call))
+        },
+        AgentEvent.Appended { role, kind, chars, text } => {
+            o.push("type", value_str("appended"))
+            o.push("role", value_str(role_name(role)))
+            o.push("kind", value_str(append_kind_name(kind)))
+            o.push("chars", value_u64(chars))
+            match text {
+                .Some(t) => o.push("text", value_str(t)),
+                .None => (),
+            }
+        },
+        AgentEvent.Guard { what, detail } => {
+            o.push("type", value_str("guard"))
+            o.push("what", value_str(guard_kind_name(what)))
+            o.push("detail", value_str(detail))
+        },
+        AgentEvent.QueueChange { steer, follow_up } => {
+            o.push("type", value_str("queue_change"))
+            o.push("steer", string_array(steer))
+            o.push("followUp", string_array(follow_up))
+        },
+        AgentEvent.Delivered { text } => {
+            o.push("type", value_str("delivered"))
+            o.push("text", value_str(text))
+        },
+        AgentEvent.Compacting { phase, done, total } => {
+            o.push("type", value_str("compacting"))
+            o.push("phase", value_str(compact_phase_name(phase)))
+            o.push("done", value_u64(done))
+            match total {
+                .Some(t) => o.push("total", value_u64(t)),
+                .None => (),
+            }
+        },
+        AgentEvent.Compacted { keep } => {
+            o.push("type", value_str("compacted"))
+            o.push("keep", value_i64(keep))
+        },
+        AgentEvent.ApprovalRequest { id, call, reason } => {
+            o.push("type", value_str("approval_request"))
+            o.push("id", value_str(id))
+            o.push("call", tool_call_to_json(call))
+            o.push("reason", value_str(reason))
+        },
+        AgentEvent.ApprovalEnd { id, allow, by } => {
+            o.push("type", value_str("approval_end"))
+            o.push("id", value_str(id))
+            o.push("allow", value_bool(allow))
+            o.push("by", value_str(approval_by_name(by)))
+        },
+        AgentEvent.Jobs { running } => {
+            o.push("type", value_str("jobs"))
+            o.push("running", value_u64(running))
+        },
+        AgentEvent.Model { model } => {
+            o.push("type", value_str("model"))
+            o.push("model", value_str(model))
+        },
+        AgentEvent.Retry { attempt, of, in_ms, error } => {
+            o.push("type", value_str("retry"))
+            o.push("attempt", value_u64(attempt))
+            o.push("of", value_u64(of))
+            o.push("inMs", value_u64(in_ms))
+            o.push("error", value_str(error))
+        },
+        AgentEvent.RunEnd { reason, dropped, detail } => {
+            o.push("type", value_str("run_end"))
+            o.push("reason", value_str(run_reason_name(reason)))
+            match dropped {
+                .Some(items) => o.push("dropped", string_array(items)),
+                .None => (),
+            }
+            match detail {
+                .Some(d) => o.push("detail", value_str(d)),
+                .None => (),
+            }
+        },
+    }
+    o.finish()
+}
+
+pub fn message_event_json(m: Message) -> std.json.Value {
+    message_to_json(m)
+}
+
+pub fn without_image_bytes(m: Message) -> Message {
+    let imgs: Vec<Image> = []
+    for img in m.images {
+        let size: u64 = (img.data.len * 3u64) / 4u64
+        let _ = size
+        imgs.push(Image { mime: img.mime.clone(), data: "" })
+    }
+    let out: Message = m.clone()
+    out.images = imgs
+    out
+}
+
+pub fn stream_event_to_json(e: StreamEvent) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    match e.clone() {
+        StreamEvent.Text { delta } => { o.push("type", value_str("text")); o.push("delta", value_str(delta)) },
+        StreamEvent.Thinking { delta } => { o.push("type", value_str("thinking")); o.push("delta", value_str(delta)) },
+        StreamEvent.ToolPending { name, args, index } => {
+            o.push("type", value_str("tool_pending"))
+            o.push("name", value_str(name))
+            match args { .Some(m) => o.push("args", pending_map_json(m)), .None => () }
+            match index { .Some(i) => o.push("index", value_u64(i)), .None => () }
+        },
+        StreamEvent.ToolCall { call } => { o.push("type", value_str("tool_call")); o.push("call", tool_call_to_json(call)) },
+        StreamEvent.Replay { data } => { o.push("type", value_str("replay")); o.push("data", data) },
+        StreamEvent.Progress { done, total } => { o.push("type", value_str("progress")); o.push("done", value_u64(done)); o.push("total", value_u64(total)) },
+        StreamEvent.Done { stop, usage } => {
+            o.push("type", value_str("done"))
+            o.push("stop", value_str(stop_name(stop)))
+            match usage { .Some(u) => o.push("usage", usage_to_json(u)), .None => () }
+        },
+        StreamEvent.Error { message, retry } => {
+            o.push("type", value_str("error"))
+            o.push("message", value_str(message))
+            if retry { o.push("retry", value_bool(true)) }
+        },
+    }
+    o.finish()
+}
+
+pub fn value_is_array(v: std.json.Value) -> bool {
+    v is .List { .. }
+}

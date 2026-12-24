@@ -1,0 +1,126 @@
+/// Side panel state: terminal size reports, model todo calls, resumed history, changes refresh.
+namespace tui
+
+pub struct SidePanel {
+    pub todos: Vec<Todo> = []
+    pub changes: Option<Vec<FileChange>> = .Some([])
+    pub head: Option<str> = .None
+    pub expanded: bool = false
+    pub scroll: u64 = 0u64
+    pub height: u64 = 0u64
+    pub window_px: Option<u64> = .None
+    pub screen_px: Option<u64> = .None
+    pub fetched: bool = false
+}
+
+pub fn SidePanel.new() -> SidePanel { SidePanel {} }
+
+pub fn SidePanel.share(s: SidePanel) -> Option<f64> {
+    match (s.window_px, s.screen_px) {
+        (.Some(w), .Some(sc)) => if sc > 0u64 { .Some(w.to_f64() / sc.to_f64()) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn SidePanel.size_report(mut s: SidePanel, of_window: bool, width: u64) {
+    if of_window { s.window_px = .Some(width) } else { s.screen_px = .Some(width) }
+}
+
+pub fn SidePanel.visible(s: SidePanel, cols: Option<u64>) -> bool {
+    match cols {
+        .None => false,
+        .Some(c) => wide_enough(c, s.share()),
+    }
+}
+
+pub fn SidePanel.tool_call(mut s: SidePanel, call: core.ToolCall) {
+    if call.name != TODO_TOOL { return }
+    match todos_of(call.args) {
+        .Some(todos) => s.todos = todos,
+        .None => (),
+    }
+}
+
+pub fn SidePanel.history(mut s: SidePanel, messages: Vec<core.Message>) {
+    s.todos = latest_todos(messages)
+}
+
+pub fn SidePanel.refresh(mut s: SidePanel, cwd: str) needs { std.sys.Process, std.sys.Fs } {
+    s.fetched = true
+    match git_changes(cwd) {
+        .Some(tree) => {
+            s.changes = .Some(tree.files)
+            s.head = tree.head
+        },
+        .None => s.changes = .None,
+    }
+}
+
+pub fn SidePanel.toggle(mut s: SidePanel) {
+    s.expanded = !s.expanded
+    let first: i64 = -1i64
+    for i in 0..s.todos.len() {
+        if !(s.todos[i].status is .Done) { first = i.to_i64(); break }
+    }
+    let at: u64 = if first < 0i64 { s.todos.len() } else { first.to_u64() }
+    s.scroll = if at > 0u64 { at - 1u64 } else { 0u64 }
+}
+
+pub fn SidePanel.fold(mut s: SidePanel) { s.expanded = false }
+
+pub fn SidePanel.scroll_by(mut s: SidePanel, by: i64, width: u64) {
+    let most: u64 = max_scroll(s.todos.clone(), width, s.height)
+    let next: i64 = s.scroll.to_i64() + by
+    let clamped: u64 = if next < 0i64 { 0u64 } else if next.to_u64() > most { most } else { next.to_u64() }
+    s.scroll = clamped
+}
+
+pub fn SidePanel.scroll_to(mut s: SidePanel, end: bool, width: u64) {
+    if end {
+        s.scroll = max_scroll(s.todos.clone(), width, s.height)
+    } else { s.scroll = 0u64 }
+}
+
+pub fn SidePanel.resized(mut s: SidePanel) {
+    s.window_px = .None
+}
+
+pub struct SideColumn {
+    pub width: u64
+    pub rows: Vec<str>
+    pub key: str
+    pub text: u64
+}
+
+pub fn SidePanel.column(s: SidePanel, cols: Option<u64>) -> Option<SideColumn> {
+    let .Some(c) = cols else { return .None }
+    if !s.visible(.Some(c)) { return .None }
+    let width: u64 = panel_width(c)
+    let facts: PanelFacts = PanelFacts { todos: s.todos.clone(), changes: s.changes.clone(), head: s.head.clone() }
+    let view: PlanView = PlanView { expanded: s.expanded, scroll: s.scroll }
+    let key: str = side_key(facts, width, view)
+    .Some(SideColumn { width, rows: [], key, text: if c > width + 2u64 { c - width - 2u64 } else { 1u64 } })
+}
+
+fn side_key(facts: PanelFacts, width: u64, view: PlanView) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, width)
+    out.push("|")
+    std.text.push_u64(mut out, facts.todos.len())
+    out.push("|")
+    match facts.changes {
+        .Some(list) => std.text.push_u64(mut out, list.len()),
+        .None => out.push("none"),
+    }
+    out.push(if view.expanded { "|1|" } else { "|0|" })
+    std.text.push_u64(mut out, view.scroll)
+    match facts.head {
+        .Some(h) => out.push(h),
+        .None => (),
+    }
+    out
+}
+
+pub fn SidePanel.rows_for(s: SidePanel, width: u64, height: u64) -> Vec<str> {
+    panel_rows(PanelFacts { todos: s.todos.clone(), changes: s.changes.clone(), head: s.head.clone() }, width, height, PlanView { expanded: s.expanded, scroll: s.scroll })
+}

@@ -1,0 +1,238 @@
+namespace kterm;
+
+priv fn k(name: KeyName) -> Key { Key.simple(name) }
+priv fn kc(ch: str) -> Key { Key { name: .Char, char: Option.Some(ch.clone()) } }
+priv fn km(name: KeyName, alt: bool, ctrl: bool) -> Key { Key { name, alt, ctrl } }
+priv fn typed(mut e: Editor, text: str) -> () {
+    for c in text.chars() {
+        let _ = e.handle(Key { name: .Char, char: Option.Some(std.text.from_scalar(c)) })
+    }
+}
+
+test "typing, cursor position and backspace" {
+    let e: Editor = Editor.new()
+    typed(mut e, "hello")
+    assert e.text == "hello" && e.cursor == 5u64
+    assert e.handle(k(.Backspace)) is .Changed
+    assert e.text == "hell" && e.cursor == 4u64
+    for _i in 0..4u64 { let _ = e.handle(k(.Backspace)) }
+    assert e.text == "" && e.handle(k(.Backspace)) is .None
+}
+
+test "insert happens at the cursor" {
+    let e: Editor = Editor.new()
+    typed(mut e, "hello")
+    let _ = e.handle(k(.Left))
+    let _ = e.handle(k(.Left))
+    let _ = e.insert("XY")
+    assert e.text == "helXYlo" && e.cursor == 5u64
+}
+
+test "enter submits, shift-enter makes a line, empty enter does nothing" {
+    let e: Editor = Editor.new()
+    assert e.handle(k(.Enter)) is .None
+    typed(mut e, "do it")
+    assert e.handle(k(.Enter)) is .Submit
+    e.clear()
+    assert e.is_empty()
+    let _ = e.handle(k(.ShiftEnter))
+    let _ = e.handle(k(.ShiftEnter))
+    typed(mut e, "line3")
+    assert e.text == "\n\nline3" && e.lines().len() == 3u64
+}
+
+test "pasting is one edit, CRLF and CR become LF" {
+    let e: Editor = Editor.new()
+    typed(mut e, "start:")
+    let _ = e.handle(Key { name: .Paste, char: Option.Some("one\r\ntwo\rthree") })
+    assert e.text == "start:one\ntwo\nthree"
+    assert e.cursor == e.text.len()
+}
+
+test "up/down move between lines and keep the column" {
+    let e: Editor = Editor.new()
+    e.set_text("first line\nsecond line\nthird", 999u64)
+    let _ = e.handle(k(.End))
+    let _ = e.handle(k(.Up))
+    let second: u64 = 11u64
+    assert e.cursor == second + 5u64
+    let _ = e.handle(k(.Up))
+    assert e.cursor == 5u64
+    let _ = e.handle(k(.Up))
+    assert e.cursor == 0u64
+    let _ = e.handle(k(.Up))
+    assert e.cursor == 0u64
+    let _ = e.handle(k(.Down))
+    assert e.cursor == second
+    let _ = e.handle(k(.Down))
+    let _ = e.handle(k(.Down))
+    assert e.cursor == e.text.len()
+}
+
+test "home, end and ctrl-a/ctrl-e work per line" {
+    let e: Editor = Editor.new()
+    e.set_text("alpha\nbravo", 999u64)
+    let _ = e.handle(k(.Down))
+    assert e.cursor == e.text.len()
+    let _ = e.handle(k(.Home))
+    assert e.cursor == 6u64
+    let _ = e.handle(k(.CtrlE))
+    assert e.cursor == e.text.len()
+    let _ = e.handle(k(.CtrlA))
+    assert e.cursor == 6u64
+}
+
+test "ctrl-k kills to end of line, ctrl-u kills to start" {
+    let e: Editor = Editor.new()
+    e.set_text("keep this\ndrop this", 999u64)
+    let _ = e.handle(k(.CtrlU))
+    assert e.text == "keep this\n"
+    e.set_text("keep this\ndrop this", 12u64)
+    let _ = e.handle(k(.CtrlK))
+    assert e.text == "keep this\ndr"
+    e.set_text("keep this\ndrop this", 12u64)
+    let _ = e.handle(k(.CtrlU))
+    assert e.text == "keep this\nop this"
+    e.set_text("keep this", 999u64)
+    let _ = e.handle(k(.End))
+    let _ = e.handle(k(.CtrlU))
+    assert e.text == ""
+}
+
+test "ctrl-w deletes the previous word" {
+    let e: Editor = Editor.new()
+    typed(mut e, "one two three")
+    let _ = e.handle(k(.CtrlW))
+    assert e.text == "one two "
+    let _ = e.handle(k(.CtrlW))
+    assert e.text == "one "
+}
+
+test "word movement with ctrl or alt, character movement without" {
+    let e: Editor = Editor.new()
+    e.set_text("alpha beta gamma", 999u64)
+    assert e.handle(k(.Left)) is .Changed
+    assert e.cursor == 15u64
+    let _ = e.handle(km(.Left, false, true))
+    assert e.cursor == 11u64
+    let _ = e.handle(km(.Left, false, true))
+    assert e.cursor == 6u64
+    let _ = e.handle(km(.Left, true, false))
+    assert e.cursor == 0u64
+    let _ = e.handle(km(.Right, false, true))
+    assert e.cursor == 5u64
+    e.set_text("word", 0u64)
+    let _ = e.handle(km(.Left, false, true))
+    assert e.cursor == 0u64
+    e.set_text("word", 4u64)
+    let _ = e.handle(km(.Right, false, true))
+    assert e.cursor == 4u64
+}
+
+test "history on ctrl-p/ctrl-n, and the live buffer comes back" {
+    let e: Editor = Editor.new()
+    let _ = e.remember("first ask")
+    let _ = e.remember("second ask")
+    typed(mut e, "draft")
+    assert e.handle(k(.CtrlP)) is .HistoryPrev && e.text == "second ask"
+    let _ = e.handle(k(.CtrlP))
+    assert e.text == "first ask"
+    let _ = e.handle(k(.CtrlP))
+    assert e.text == "first ask"
+    let _ = e.handle(k(.CtrlN))
+    assert e.text == "second ask"
+    let _ = e.handle(k(.CtrlN))
+    assert e.text == "draft" && e.cursor == e.text.len()
+}
+
+test "history ignores blanks and repeats, and is capped" {
+    let e: Editor = Editor.from_options(EditorOptions { max_history: 2u64 })
+    assert e.remember("a") is .Some(v) && v == "a"
+    assert e.remember("a") is .None
+    assert e.remember("  ") is .None
+    assert e.remember("b") is .Some(v) && v == "b"
+    assert e.remember("c") is .Some(v) && v == "c"
+    let _ = e.handle(k(.CtrlP))
+    assert e.text == "c"
+    let _ = e.handle(k(.CtrlP))
+    assert e.text == "b"
+    let _ = e.handle(k(.CtrlP))
+    assert e.text == "b"
+}
+
+test "remember returns added values; initial history is recalled" {
+    let h: Vec<str> = ["from an earlier run"]
+    let e: Editor = Editor.from_options(EditorOptions { history: h })
+    assert e.remember("a") is .Some(v1) && v1 == "a"
+    assert e.remember("a") is .None
+    assert e.remember("   ") is .None
+    assert e.remember(" b ") is .Some(v2) && v2 == "b"
+    let _ = e.handle(k(.Up))
+    let _ = e.handle(k(.Up))
+    let _ = e.handle(k(.Up))
+    assert e.text == "from an earlier run"
+}
+
+test "alt+up/down reported to TUI and do not touch history" {
+    let h: Vec<str> = ["older"]
+    let e: Editor = Editor.from_options(EditorOptions { history: h })
+    typed(mut e, "draft")
+    assert e.handle(km(.Up, true, false)) is .AltUp
+    assert e.handle(km(.Down, true, false)) is .AltDown
+    assert e.text == "draft"
+}
+
+test "up and down reach history from either end of text" {
+    let e: Editor = Editor.new()
+    let _ = e.remember("first ask")
+    let _ = e.remember("two\nlines")
+    assert e.handle(k(.Up)) is .HistoryPrev && e.text == "two\nlines"
+    assert e.handle(k(.Up)) is .Changed && e.cursor == 3u64
+    assert e.handle(k(.Up)) is .Changed && e.cursor == 0u64
+    assert e.handle(k(.Up)) is .HistoryPrev && e.text == "first ask"
+    assert e.handle(k(.Down)) is .HistoryNext
+    assert e.handle(k(.Down)) is .HistoryNext && e.text == ""
+    typed(mut e, "draft text")
+    let _ = e.handle(k(.Left))
+    assert e.handle(k(.Up)) is .Changed && e.cursor == 0u64
+    assert e.handle(k(.Up)) is .HistoryPrev
+    assert e.handle(k(.Down)) is .HistoryNext && e.text == "draft text"
+}
+
+test "alt+characters are ignored" {
+    let e: Editor = Editor.new()
+    assert e.handle(Key { name: .Char, char: Option.Some("b"), alt: true }) is .None
+    assert e.text == ""
+}
+
+test "delete removes forward and multibyte counts once" {
+    let e: Editor = Editor.new()
+    typed(mut e, "a→b")
+    let _ = e.handle(k(.Home))
+    let _ = e.handle(k(.Delete))
+    assert e.text == "→b"
+    let _ = e.handle(k(.Right))
+    let _ = e.handle(k(.Backspace))
+    assert e.text == "b"
+}
+
+priv fn wrap4(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if line.len() <= 4u64 { out.push(line.clone()); return out }
+    let at: u64 = 0u64
+    while at < line.len() {
+        let end: u64 = std.num.min<u64>(at + 4u64, line.len())
+        out.push(line[at..end].clone())
+        at = end
+    }
+    out
+}
+
+test "view reports cursor inside wrapped buffer" {
+    let e: Editor = Editor.new()
+    e.set_text("abcdefghij", 5u64)
+    let v: EditorView = e.view(wrap4)
+    assert v.lines.len() == 3u64
+    assert v.lines[0] == "abcd" && v.lines[1] == "efgh" && v.lines[2] == "ij"
+    assert v.row == 1u64 && v.col == 1u64
+}

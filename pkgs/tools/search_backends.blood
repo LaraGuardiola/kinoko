@@ -1,0 +1,313 @@
+namespace ktools;
+
+const SEARCH_HARD_NS: u64 = 10_000_000_000u64;
+const SEARCH_POLL_NS: u64 = 10_000_000u64;
+
+pub fn query_cancelled(q: SearchQuery) -> bool needs { std.tasks.Tasks } {
+    match q.cancel {
+        .Some(tok) => std.tasks.CancelToken.is_cancelled(tok),
+        .None => false,
+    }
+}
+
+pub fn rg_exe() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("KINOKO_RG_BACKEND") is .Some(v) {
+        if v == "kino" { return Option.None }
+    };
+    std.sys.which("rg", std.sys.WhichMode.BinaryOnly)
+}
+
+fn norm_path(raw: str) -> str {
+    let posix: str = std.text.replace(raw, "\\", "/");
+    if posix.starts_with("./") { posix[2..posix.len].clone() } else { posix }
+}
+
+fn trim_line(raw: str) -> str {
+    if raw.ends_with("\n") { raw[0..raw.len - 1u64].clone() } else { raw.clone() }
+}
+
+fn parse_rg_line(line: str) -> Option<SearchHit> {
+    let event: std.json.Value = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => return Option.None };
+    let kind_raw: str = match core.jsonx.lookup_str(event, "type") { .Some(v) => v, .None => return Option.None };
+    let is_match: bool = if kind_raw == "match" { true } else if kind_raw == "context" { false } else { return Option.None };
+    let raw_path: str = match core.jsonx.lookup_str(event, "data.path.text") { .Some(v) => v, .None => return Option.None };
+    let raw_text: str = match core.jsonx.lookup_str(event, "data.lines.text") { .Some(v) => v, .None => return Option.None };
+    let line_no: u64 = match core.jsonx.lookup_u64(event, "data.line_number") { .Some(v) => v, .None => return Option.None };
+    Option.Some(SearchHit { path: norm_path(raw_path), line: line_no, text: trim_line(raw_text), is_match })
+}
+
+fn rg_command(exe: str, query: SearchQuery, files: bool) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command(exe);
+    if files {
+        std.sys.arg(mut cmd, "--files");
+        if query.hidden { std.sys.arg(mut cmd, "--hidden") };
+        if query.no_ignore { std.sys.arg(mut cmd, "--no-ignore") };
+        if query.glob.len > 0u64 {
+            std.sys.arg(mut cmd, "-g");
+            std.sys.arg(mut cmd, query.glob)
+        };
+        std.sys.arg(mut cmd, "--");
+        std.sys.arg(mut cmd, ".")
+    } else {
+        std.sys.arg(mut cmd, "--json");
+        std.sys.arg(mut cmd, "--smart-case");
+        if query.context > 0u64 { std.sys.arg(mut cmd, "-C${query.context}") };
+        if query.hidden { std.sys.arg(mut cmd, "--hidden") };
+        if query.no_ignore { std.sys.arg(mut cmd, "--no-ignore") };
+        if query.glob.len > 0u64 {
+            std.sys.arg(mut cmd, "-g");
+            std.sys.arg(mut cmd, query.glob)
+        };
+        std.sys.arg(mut cmd, "--");
+        std.sys.arg(mut cmd, query.pattern);
+        std.sys.arg(mut cmd, ".")
+    };
+    std.sys.in_dir(mut cmd, query.path);
+    cmd
+}
+
+fn spawn_rg(exe: str, query: SearchQuery, files: bool) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = rg_command(exe, query, files);
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    };
+    try {
+        Result.Ok { value: std.sys.spawn_io(cmd, opts)? }
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err { error: kind.message() },
+    }
+}
+
+fn first_stderr_line(text: str) -> str {
+    let trimmed: str = std.text.trim(text);
+    if trimmed.len == 0u64 { return "" };
+    let lines: Vec<str> = split_lines_keep_trailing(trimmed);
+    if lines.len() == 0u64 { return "" };
+    std.text.trim(lines[0])
+}
+
+/// Runs rg content search and feeds hits into `st` until EOF, budget refusal, cancel, or timeout.
+/// Returns true when cancelled by the caller's token.
+pub fn rg_content(exe: str, query: SearchQuery, mut st: ContentState) -> bool needs { std.sys.Process, std.tasks.Tasks } {
+    let child: std.sys.IoChild = match spawn_rg(exe, query, false) {
+        .Ok { value } => value,
+        .Err { error } => { st.error = error; return false },
+    };
+    let t0: u64 = std.perf.now_ns();
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new();
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new();
+    let aborted: bool = false;
+    let early: bool = false;
+    let timed_out: bool = false;
+    let hard_err: str = "";
+    while true {
+        if query_cancelled(query) { aborted = true; break };
+        if std.perf.now_ns() - t0 >= SEARCH_HARD_NS { timed_out = true; break };
+        chunk.clear();
+        let rr: Result<u64, std.sys.IoError> = try {
+            Result.Ok { value: child.read_stdout_within(mut chunk, SEARCH_POLL_NS)? }
+        } catch { e => Result.Err { error: e } };
+        match rr {
+            .Ok { value: n } => {
+                if n == 0u64 { break };
+                pending.push_bytes(chunk.view_of());
+                let mut_loop: bool = true;
+                while mut_loop {
+                    let view: [u8] = pending.view_of();
+                    let nl: u64 = std.bytes.find_byte(view, 0u64, view.len, 10u8);
+                    if nl >= view.len { mut_loop = false; continue };
+                    let line: str = std.text.from_utf8_lossy(view[0..nl]);
+                    let rest: std.bytes.Bytes = std.bytes.Bytes.new();
+                    if nl + 1u64 < view.len { rest.push_bytes(view[nl + 1u64..view.len]) };
+                    pending.clear();
+                    pending.push_bytes(rest.view_of());
+                    if parse_rg_line(line) is .Some(hit) {
+                        if !content_accept(mut st, hit) { early = true; mut_loop = false; break }
+                    }
+                };
+                if early { break }
+            },
+            .Err { error: e } => match e.kind {
+                std.sys.IoKind.TimedOut => continue,
+                std.sys.IoKind.Other { code } => if code == std.os.EINTR { continue } else { hard_err = e.kind.message(); break },
+                _ => { hard_err = e.kind.message(); break },
+            },
+        }
+    };
+    if !aborted && !early && !timed_out && hard_err.len == 0u64 {
+        let leftover: str = std.text.from_utf8_lossy(pending.view_of());
+        if leftover.len > 0u64 {
+            if parse_rg_line(leftover) is .Some(hit) {
+                if !content_accept(mut st, hit) { early = true }
+            }
+        }
+    };
+    if aborted || early || timed_out || hard_err.len > 0u64 {
+        std.sys.IoChild.abort(move child);
+        if timed_out { st.timed_out = true };
+        if hard_err.len > 0u64 { st.error = hard_err };
+        return aborted
+    };
+    let out_opt: Option<std.sys.Output> = try {
+        Option.Some { value: child.close()? }
+    } catch {
+        std.sys.IoError { kind, .. } => { st.error = kind.message(); Option.None },
+    };
+    if out_opt is .Some(out) {
+        let err_line: str = first_stderr_line(out.stderr);
+        if st.error.len == 0u64 && err_line.len > 0u64 { st.error = err_line }
+    };
+    false
+}
+
+pub fn rg_files(exe: str, query: SearchQuery, mut st: FilesState) -> bool needs { std.sys.Process, std.tasks.Tasks } {
+    let child: std.sys.IoChild = match spawn_rg(exe, query, true) {
+        .Ok { value } => value,
+        .Err { error } => { st.error = error; return false },
+    };
+    let t0: u64 = std.perf.now_ns();
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new();
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new();
+    let aborted: bool = false;
+    let timed_out: bool = false;
+    let hard_err: str = "";
+    while true {
+        if query_cancelled(query) { aborted = true; break };
+        if std.perf.now_ns() - t0 >= SEARCH_HARD_NS { timed_out = true; break };
+        chunk.clear();
+        let rr: Result<u64, std.sys.IoError> = try {
+            Result.Ok { value: child.read_stdout_within(mut chunk, SEARCH_POLL_NS)? }
+        } catch { e => Result.Err { error: e } };
+        match rr {
+            .Ok { value: n } => {
+                if n == 0u64 { break };
+                pending.push_bytes(chunk.view_of());
+                let mut_loop: bool = true;
+                while mut_loop {
+                    let view: [u8] = pending.view_of();
+                    let nl: u64 = std.bytes.find_byte(view, 0u64, view.len, 10u8);
+                    if nl >= view.len { mut_loop = false; continue };
+                    let raw: str = std.text.from_utf8_lossy(view[0..nl]);
+                    let rest: std.bytes.Bytes = std.bytes.Bytes.new();
+                    if nl + 1u64 < view.len { rest.push_bytes(view[nl + 1u64..view.len]) };
+                    pending.clear();
+                    pending.push_bytes(rest.view_of());
+                    let line: str = if raw.len > 0u64 && raw.byte(raw.len - 1u64) == 13u8 { raw[0..raw.len - 1u64].clone() } else { raw };
+                    if line.len > 0u64 { files_accept(mut st, norm_path(line)) }
+                }
+            },
+            .Err { error: e } => match e.kind {
+                std.sys.IoKind.TimedOut => continue,
+                std.sys.IoKind.Other { code } => if code == std.os.EINTR { continue } else { hard_err = e.kind.message(); break },
+                _ => { hard_err = e.kind.message(); break },
+            },
+        }
+    };
+    if !aborted && !timed_out && hard_err.len == 0u64 {
+        let leftover: str = std.text.from_utf8_lossy(pending.view_of());
+        if leftover.len > 0u64 { files_accept(mut st, norm_path(leftover)) }
+    };
+    if aborted || timed_out || hard_err.len > 0u64 {
+        std.sys.IoChild.abort(move child);
+        if timed_out { st.timed_out = true };
+        if hard_err.len > 0u64 { st.error = hard_err };
+        return aborted
+    };
+    let out_opt: Option<std.sys.Output> = try {
+        Option.Some { value: child.close()? }
+    } catch {
+        std.sys.IoError { kind, .. } => { st.error = kind.message(); Option.None },
+    };
+    if out_opt is .Some(out) {
+        let err_line: str = first_stderr_line(out.stderr);
+        if st.error.len == 0u64 && err_line.len > 0u64 { st.error = err_line }
+    };
+    false
+}
+
+pub fn fallback_matcher(pattern: str) -> Option<regex.Matcher> {
+    let pat: str = if has_upper(pattern) { pattern.clone() } else { "(?i)${pattern}" };
+    try {
+        Option.Some { value: regex.Matcher.compile(pat, regex.CompileOptions {})? }
+    } catch {
+        regex.Refused { .. } => Option.None,
+    }
+}
+
+pub fn fallback_content(query: SearchQuery, mut st: ContentState, matcher: regex.Matcher) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let roots: Vec<str> = [query.path.clone()];
+    let opts: walk.Options = walk.Options.new(roots);
+    opts.hidden = query.hidden;
+    opts.no_ignore = query.no_ignore;
+    let w: walk.Walk = walk.Walk.new(opts);
+    let globber: Option<walk.Glob> = if query.glob.len > 0u64 { Option.Some { value: walk.Glob.parse(query.glob) } } else { Option.None };
+    while true {
+        if query_cancelled(query) { return true };
+        let next: Option<walk.Entry> = w.next();
+        let e: walk.Entry = match next { .Some(v) => v, .None => break };
+        if !(e.kind is std.sys.FileKind.File) { continue };
+        if globber is .Some(g) {
+            if !g.matches(e.rel, walk.EntryKind.File) { continue }
+        };
+        let path: str = std.path.join_in(std.path.host_flavor(), query.path, e.rel);
+        let text_opt: Option<str> = try {
+            Option.Some { value: std.sys.Fs.read_text(path)? }
+        } catch {
+            std.sys.IoError { .. } => Option.None {},
+            std.Malformed { .. } => Option.None {},
+        };
+        let text: str = match text_opt { .Some(v) => v, .None => continue };
+        if is_binary(text) { continue };
+        if text.len == 0u64 { continue };
+        let lines: Vec<str> = split_lines(text);
+        let flags: Vec<bool> = Vec.with_capacity(lines.len());
+        let any_match: bool = false;
+        for i in 0..lines.len() {
+            let m: bool = regex.is_match(matcher, lines[i]);
+            flags.push(m);
+            if m { any_match = true }
+        };
+        if !any_match { continue };
+        for i in 0..lines.len() {
+            if query_cancelled(query) { return true };
+            let is_match: bool = flags.get(i) ?? false;
+            let in_context: bool = false;
+            if !is_match && query.context > 0u64 {
+                let lo: u64 = if i > query.context { i - query.context } else { 0u64 };
+                let hi: u64 = std.num.min(lines.len(), i + query.context + 1u64);
+                for j in lo..hi {
+                    if flags.get(j) ?? false { in_context = true; break }
+                }
+            };
+            if is_match || in_context {
+                let hit: SearchHit = SearchHit { path: e.rel.clone(), line: i + 1u64, text: lines[i].clone(), is_match };
+                if !content_accept(mut st, hit) { return false }
+            }
+        }
+    };
+    false
+}
+
+pub fn fallback_files(query: SearchQuery, mut st: FilesState) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let roots: Vec<str> = [query.path.clone()];
+    let opts: walk.Options = walk.Options.new(roots);
+    opts.hidden = query.hidden;
+    opts.no_ignore = query.no_ignore;
+    let w: walk.Walk = walk.Walk.new(opts);
+    let globber: Option<walk.Glob> = if query.glob.len > 0u64 { Option.Some { value: walk.Glob.parse(query.glob) } } else { Option.None };
+    while true {
+        if query_cancelled(query) { return true };
+        let next: Option<walk.Entry> = w.next();
+        let e: walk.Entry = match next { .Some(v) => v, .None => break };
+        if !(e.kind is std.sys.FileKind.File) { continue };
+        if globber is .Some(g) {
+            if !g.matches(e.rel, walk.EntryKind.File) { continue }
+        };
+        files_accept(mut st, e.rel)
+    };
+    false
+}

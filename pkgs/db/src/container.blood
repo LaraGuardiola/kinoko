@@ -1,0 +1,324 @@
+/// Authenticated encrypted SQLite-image container (`KBDB`) for Kinoko in Blood.
+///
+/// Layout (all integers little-endian):
+///   header (1344 bytes):
+///     0..4    magic "KBDB"
+///     4       version = 1
+///     5       key mode (1 = X25519-ML-KEM-768 PQ, 2 = passphrase PBKDF2-HMAC-SHA512)
+///     6       cipher (1 = AES-256-GCM, 2 = ChaCha20-Poly1305)
+///     7       flags = 0
+///     8..24   db_id (16 bytes)
+///     24..32  logical SQLite image size (u64)
+///     32..36  chunk size = 4096 (u32)
+///     36..40  PBKDF2 iterations (u32; 0 for PQ)
+///     40..72  salt (32 bytes)
+///     72..84  file nonce base (12 bytes)
+///     84..88  wrapped DEK length (u32)
+///     88..92  reserved
+///     92..1292  wrapped DEK (1200 bytes, zero-padded; KPQ1 envelope for PQ or nonce+AEAD for passphrase)
+///     1292..1324 HMAC-SHA256 over header[0..1292]
+///     1324..1344 reserved zeros
+///   body: consecutive AEAD chunks; each is ciphertext of 4096 bytes (last may be shorter) + 16-byte tag.
+namespace kinoko_db
+
+pub const KDB_MAGIC: str = "KBDB"
+pub const KDB_VERSION: u8 = 1u8
+pub const KDB_HEADER_SIZE: u64 = 1344u64
+pub const KDB_CHUNK_SIZE: u64 = 4096u64
+pub const KDB_MAX_WRAPPED: u64 = 1200u64
+priv const KDB_MAX_KDF_ITERATIONS: u32 = 10_000_000u32
+pub const KDB_KEY_MODE_PQ: u8 = 1u8
+pub const KDB_KEY_MODE_PASSPHRASE: u8 = 2u8
+pub const KDB_HDR_MAC_OFF: u64 = 1292u64
+pub const KDB_HDR_MAC_END: u64 = 1324u64
+pub const KDB_DEK_AAD_PREFIX: str = "KBDB-DEK-v1"
+pub const KDB_HDR_MAC_INFO: str = "KBDB-HDR-MAC-v1"
+pub const KDB_CHUNK_AAD_PREFIX: str = "KBDB-CHUNK-v1"
+
+pub struct ContainerState {
+    pub key_mode: u8,
+    pub cipher: u8,
+    pub db_id: [u8; 16],
+    pub dek: [u8; 32],
+    pub salt: [u8; 32],
+    pub kdf_iterations: u32,
+    pub pq_public_key: Vec<u8>,
+    pub kek: [u8; 32],
+}
+
+@derive(Copy)
+pub struct ContainerInfo {
+    pub key_mode: u8,
+    pub cipher: u8,
+    pub db_id: [u8; 16],
+    pub logical_size: u64,
+    pub kdf_iterations: u32,
+}
+
+priv fn ct_sub16(src: [u8], at: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { out[i] = src[at + i] }
+    out
+}
+
+priv fn ct_sub12(src: [u8], at: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { out[i] = src[at + i] }
+    out
+}
+
+priv fn ct_sub32(src: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = src[at + i] }
+    out
+}
+
+priv fn ct_vec_to_arr32(v: Vec<u8>) -> [u8; 32] fails { PqError } {
+    if v.len() != 32u64 { fail PqError.InvalidLength }
+    ct_sub32(v.view_of(), 0u64)
+}
+
+priv fn ct_random_n(n: u64) -> Vec<u8> needs { std.sys.Random } fails { PqError } {
+    try { std.sys.Random.bytes(n)? } catch { _ => fail PqError.Random }
+}
+
+priv fn ct_random12() -> [u8; 12] needs { std.sys.Random } fails { PqError } {
+    let v: Vec<u8> = ct_random_n(12u64)?
+    ct_sub12(v.view_of(), 0u64)
+}
+
+priv fn ct_random16() -> [u8; 16] needs { std.sys.Random } fails { PqError } {
+    let v: Vec<u8> = ct_random_n(16u64)?
+    ct_sub16(v.view_of(), 0u64)
+}
+
+priv fn ct_random32() -> [u8; 32] needs { std.sys.Random } fails { PqError } {
+    let v: Vec<u8> = ct_random_n(32u64)?
+    ct_sub32(v.view_of(), 0u64)
+}
+
+priv fn dek_aad(db_id: [u8; 16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(27u64)
+    out.push_bytes(KDB_DEK_AAD_PREFIX)
+    out.push_bytes(db_id)
+    out
+}
+
+priv fn chunk_aad(db_id: [u8; 16], idx: u64, is_last: bool, mac: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(70u64)
+    out.push_bytes(KDB_CHUNK_AAD_PREFIX)
+    out.push_bytes(db_id)
+    let idx_bytes: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut idx_bytes, 0u64, idx)
+    out.push_bytes(idx_bytes)
+    out.push(if is_last { 1u8 } else { 0u8 })
+    out.push_bytes(mac)
+    out
+}
+
+priv fn chunk_nonce(base: [u8; 12], idx: u64) -> [u8; 12] {
+    let nonce: [u8; 12] = base
+    let idx_bytes: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut idx_bytes, 0u64, idx)
+    for i in 0..8u64 { nonce[4u64 + i] = nonce[4u64 + i] ^ idx_bytes[i] }
+    nonce
+}
+
+pub fn container_new_pq(cipher: u8, public_key: [u8]) -> ContainerState needs { std.sys.Random } fails { PqError } {
+    if cipher != CIPHER_AES_256_GCM && cipher != CIPHER_CHACHA20_POLY1305 { fail PqError.InvalidCiphertext }
+    if public_key.len() != HYBRID_PK_LEN { fail PqError.InvalidKey }
+    let db_id: [u8; 16] = ct_random16()?
+    let dek: [u8; 32] = ct_random32()?
+    let salt: [u8; 32] = ct_random32()?
+    let pk: Vec<u8> = Vec.with_capacity(1216u64)
+    pk.push_bytes(public_key)
+    let zero: [u8; 32] = [0u8; 32]
+    ContainerState {
+        key_mode: KDB_KEY_MODE_PQ,
+        cipher,
+        db_id,
+        dek,
+        salt,
+        kdf_iterations: 0u32,
+        pq_public_key: move pk,
+        kek: zero,
+    }
+}
+
+pub fn container_new_passphrase(cipher: u8, passphrase: str, iterations: u32) -> ContainerState needs { std.sys.Random } fails { PqError } {
+    if cipher != CIPHER_AES_256_GCM && cipher != CIPHER_CHACHA20_POLY1305 { fail PqError.InvalidCiphertext }
+    if iterations == 0u32 || iterations > KDB_MAX_KDF_ITERATIONS { fail PqError.InvalidKey }
+    let db_id: [u8; 16] = ct_random16()?
+    let dek: [u8; 32] = ct_random32()?
+    let salt: [u8; 32] = ct_random32()?
+    let kek: [u8; 32] = derive_key_passphrase(passphrase, salt, iterations)?
+    ContainerState {
+        key_mode: KDB_KEY_MODE_PASSPHRASE,
+        cipher,
+        db_id,
+        dek,
+        salt,
+        kdf_iterations: iterations,
+        pq_public_key: Vec.new<u8>(),
+        kek,
+    }
+}
+
+pub fn container_inspect(raw: [u8]) -> ContainerInfo fails { PqError } {
+    if raw.len() < KDB_HEADER_SIZE { fail PqError.InvalidCiphertext }
+    if raw[0..4] != b"KBDB" || raw[4u64] != KDB_VERSION { fail PqError.InvalidCiphertext }
+    let key_mode: u8 = raw[5u64]
+    let cipher: u8 = raw[6u64]
+    if key_mode != KDB_KEY_MODE_PQ && key_mode != KDB_KEY_MODE_PASSPHRASE { fail PqError.InvalidCiphertext }
+    if cipher != CIPHER_AES_256_GCM && cipher != CIPHER_CHACHA20_POLY1305 { fail PqError.InvalidCiphertext }
+    ContainerInfo {
+        key_mode,
+        cipher,
+        db_id: ct_sub16(raw, 8u64),
+        logical_size: std.bytes.load_u64_le(raw, 24u64),
+        kdf_iterations: std.bytes.load_u32_le(raw, 36u64),
+    }
+}
+
+priv fn unwrap_dek(raw: [u8], key_mode: u8, cipher: u8, passphrase: str, secret_key: [u8]) -> ([u8; 32], [u8; 32], u32, [u8; 32], Vec<u8>) fails { PqError } {
+    let db_id: [u8; 16] = ct_sub16(raw, 8u64)
+    let kdf_iters: u32 = std.bytes.load_u32_le(raw, 36u64)
+    let salt: [u8; 32] = ct_sub32(raw, 40u64)
+    let wrapped_len: u64 = std.bytes.load_u32_le(raw, 84u64).to_u64()
+    if wrapped_len == 0u64 || wrapped_len > KDB_MAX_WRAPPED { fail PqError.InvalidCiphertext }
+    let wrapped: [u8] = raw[92u64..(92u64 + wrapped_len)]
+    let aad: Vec<u8> = dek_aad(db_id)
+    let dek_vec: Vec<u8> = if key_mode == KDB_KEY_MODE_PQ {
+        if secret_key.len() != HYBRID_SK_LEN { fail PqError.InvalidKey }
+        open(wrapped, secret_key, aad.view_of())?
+    } else {
+        if kdf_iters == 0u32 || kdf_iters > KDB_MAX_KDF_ITERATIONS || wrapped_len < 12u64 + 16u64 { fail PqError.InvalidCiphertext }
+        let kek: [u8; 32] = derive_key_passphrase(passphrase, salt, kdf_iters)?
+        let nonce: [u8; 12] = ct_sub12(wrapped, 0u64)
+        aead_open(kek, cipher, nonce, aad.view_of(), wrapped[12u64..])?
+    }
+    let dek: [u8; 32] = ct_vec_to_arr32(dek_vec)?
+    let kek_out: [u8; 32] = [0u8; 32]
+    if key_mode == KDB_KEY_MODE_PASSPHRASE {
+        kek_out = derive_key_passphrase(passphrase, salt, kdf_iters)?
+    }
+    let pk_out: Vec<u8> = Vec.new<u8>()
+    if key_mode == KDB_KEY_MODE_PQ {
+        // Reconstruct 32-byte X25519 public key || 1184-byte ML-KEM ek from the hybrid secret key.
+        pk_out = Vec.with_capacity(1216u64)
+        pk_out.push_bytes(secret_key[32u64..64u64])
+        pk_out.push_bytes(secret_key[1216u64..2400u64])
+    }
+    (dek, salt, kdf_iters, kek_out, move pk_out)
+}
+
+pub fn container_open_expected(raw: [u8], key_mode: u8, cipher: u8, passphrase: str, secret_key: [u8]) -> (ContainerState, Vec<u8>) fails { PqError } {
+    if raw.len() < KDB_HEADER_SIZE { fail PqError.InvalidCiphertext }
+    if raw[0..4] != b"KBDB" || raw[4u64] != KDB_VERSION { fail PqError.InvalidCiphertext }
+    if raw[5u64] != key_mode || raw[6u64] != cipher { fail PqError.InvalidCiphertext }
+    let logical_size: u64 = std.bytes.load_u64_le(raw, 24u64)
+    if std.bytes.load_u32_le(raw, 32u64).to_u64() != KDB_CHUNK_SIZE { fail PqError.InvalidCiphertext }
+    let db_id: [u8; 16] = ct_sub16(raw, 8u64)
+    let file_nonce: [u8; 12] = ct_sub12(raw, 72u64)
+    let mac: [u8; 32] = ct_sub32(raw, KDB_HDR_MAC_OFF)
+    let (dek, salt, kdf_iters, kek, pq_pk) = unwrap_dek(raw, key_mode, cipher, passphrase, secret_key)?
+    let mac_key: [u8; 32] = hkdf_subkey(dek, KDB_HDR_MAC_INFO)
+    if !std.crypto.hmac_sha256_verify(mac_key, raw[0..KDB_HDR_MAC_OFF], mac) {
+        fail PqError.BadTag
+    }
+    let chunks: u64 = if logical_size == 0u64 { 0u64 } else { (logical_size + KDB_CHUNK_SIZE - 1u64) / KDB_CHUNK_SIZE }
+    let expected_len: u64 = KDB_HEADER_SIZE + logical_size + chunks * 16u64
+    if raw.len() != expected_len { fail PqError.InvalidCiphertext }
+    let image: Vec<u8> = Vec.with_capacity(logical_size)
+    let offset: u64 = KDB_HEADER_SIZE
+    for i in 0..chunks {
+        let rem: u64 = logical_size - i * KDB_CHUNK_SIZE
+        let plain_len: u64 = if rem < KDB_CHUNK_SIZE { rem } else { KDB_CHUNK_SIZE }
+        let cipher_len: u64 = plain_len + 16u64
+        let is_last: bool = i + 1u64 == chunks
+        let nonce: [u8; 12] = chunk_nonce(file_nonce, i)
+        let aad: Vec<u8> = chunk_aad(db_id, i, is_last, mac)
+        let pt: Vec<u8> = aead_open(dek, cipher, nonce, aad.view_of(), raw[offset..offset + cipher_len])?
+        if pt.len() != plain_len { fail PqError.BadTag }
+        image.push_bytes(pt.view_of())
+        offset += cipher_len
+    }
+    let state = ContainerState {
+        key_mode,
+        cipher,
+        db_id,
+        dek,
+        salt,
+        kdf_iterations: kdf_iters,
+        pq_public_key: pq_pk,
+        kek,
+    };
+    (state, move image)
+}
+
+pub fn container_open_pq(raw: [u8], cipher: u8, secret_key: [u8]) -> (ContainerState, Vec<u8>) fails { PqError } {
+    container_open_expected(raw, KDB_KEY_MODE_PQ, cipher, "", secret_key)?
+}
+
+pub fn container_open_passphrase(raw: [u8], cipher: u8, passphrase: str) -> (ContainerState, Vec<u8>) fails { PqError } {
+    let empty: [u8; 0] = []
+    container_open_expected(raw, KDB_KEY_MODE_PASSPHRASE, cipher, passphrase, empty)?
+}
+
+pub fn container_seal(state: ContainerState, image: [u8]) -> Vec<u8> needs { std.sys.Random } fails { PqError } {
+    let cipher: u8 = state.cipher
+    let aad: Vec<u8> = dek_aad(state.db_id)
+    let wrapped: Vec<u8> = if state.key_mode == KDB_KEY_MODE_PQ {
+        seal(state.dek, state.pq_public_key.view_of(), aad.view_of(), cipher)?
+    } else {
+        let nonce: [u8; 12] = ct_random12()?
+        let body: Vec<u8> = aead_seal(state.kek, cipher, nonce, aad.view_of(), state.dek)?
+        let out: Vec<u8> = Vec.with_capacity(12u64 + body.len())
+        out.push_bytes(nonce)
+        out.push_bytes(body.view_of())
+        out
+    }
+    if wrapped.len() == 0u64 || wrapped.len() > KDB_MAX_WRAPPED { fail PqError.InvalidCiphertext }
+    let file_nonce: [u8; 12] = ct_random12()?
+    let logical_size: u64 = image.len()
+    let header: Vec<u8> = Vec.filled(KDB_HEADER_SIZE, 0u8)
+    header[0u64] = 'K'
+    header[1u64] = 'B'
+    header[2u64] = 'D'
+    header[3u64] = 'B'
+    header[4u64] = KDB_VERSION
+    header[5u64] = state.key_mode
+    header[6u64] = cipher
+    for i in 0..16u64 { header[8u64 + i] = state.db_id[i] }
+    let num: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut num, 0u64, logical_size)
+    for i in 0..8u64 { header[24u64 + i] = num[i] }
+    let u32b: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut u32b, 0u64, KDB_CHUNK_SIZE.to_u32())
+    for i in 0..4u64 { header[32u64 + i] = u32b[i] }
+    std.bytes.store_u32_le_slice(mut u32b, 0u64, state.kdf_iterations)
+    for i in 0..4u64 { header[36u64 + i] = u32b[i] }
+    for i in 0..32u64 { header[40u64 + i] = state.salt[i] }
+    for i in 0..12u64 { header[72u64 + i] = file_nonce[i] }
+    std.bytes.store_u32_le_slice(mut u32b, 0u64, wrapped.len().to_u32())
+    for i in 0..4u64 { header[84u64 + i] = u32b[i] }
+    for i in 0..wrapped.len() { header[92u64 + i] = wrapped[i] }
+    let mac_key: [u8; 32] = hkdf_subkey(state.dek, KDB_HDR_MAC_INFO)
+    let mac: [u8; 32] = hmac_sha256_bytes(mac_key, header[0..KDB_HDR_MAC_OFF])
+    for i in 0..32u64 { header[KDB_HDR_MAC_OFF + i] = mac[i] }
+    let chunks: u64 = if logical_size == 0u64 { 0u64 } else { (logical_size + KDB_CHUNK_SIZE - 1u64) / KDB_CHUNK_SIZE }
+    let out: Vec<u8> = Vec.with_capacity(KDB_HEADER_SIZE + logical_size + chunks * 16u64)
+    out.push_bytes(header.view_of())
+    let offset: u64 = 0u64
+    for i in 0..chunks {
+        let rem: u64 = logical_size - offset
+        let plain_len: u64 = if rem < KDB_CHUNK_SIZE { rem } else { KDB_CHUNK_SIZE }
+        let is_last: bool = i + 1u64 == chunks
+        let nonce: [u8; 12] = chunk_nonce(file_nonce, i)
+        let caad: Vec<u8> = chunk_aad(state.db_id, i, is_last, mac)
+        let ct: Vec<u8> = aead_seal(state.dek, cipher, nonce, caad.view_of(), image[offset..offset + plain_len])?
+        out.push_bytes(ct.view_of())
+        offset += plain_len
+    }
+    out
+}

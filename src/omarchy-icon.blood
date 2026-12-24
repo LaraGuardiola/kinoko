@@ -1,0 +1,248 @@
+/// Places Kinoko's mushroom mark in Omarchy's Agents plugin (src/omarchy-icon.ts).
+namespace kinoko;
+
+/// Verbatim contents of assets/kinoko.svg.
+pub const KINOKO_ICON_SVG: str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="23 25 62 63">
+  <path fill="#EEDEBA" d="M43,55 L65,55 Q67,71 69,80 Q54,86 39,80 Q41,71 43,55 Z"/>
+  <path fill="#E82424" d="M26,58 Q26,29 54,27 Q82,29 82,58 Q54,64 26,58 Z"/>
+  <path fill="#EEDEBA" d="M41,40 m-4,0 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0"/>
+  <path fill="#EEDEBA" d="M59,35 m-3,0 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0"/>
+  <path fill="#EEDEBA" d="M69,48 m-3.5,0 a3.5,3.5 0 1,0 7,0 a3.5,3.5 0 1,0 -7,0"/>
+  <path fill="#EEDEBA" d="M52,48 m-2.5,0 a2.5,2.5 0 1,0 5,0 a2.5,2.5 0 1,0 -5,0"/>
+  <path fill="#EEDEBA" d="M34,52 m-2,0 a2,2 0 1,0 4,0 a2,2 0 1,0 -4,0"/>
+  <path fill="#F28B8B" fill-opacity="0.75" d="M45.5,71.5 m-2.6,0 a2.6,1.6 0 1,0 5.2,0 a2.6,1.6 0 1,0 -5.2,0"/>
+  <path fill="#F28B8B" fill-opacity="0.75" d="M62.5,71.5 m-2.6,0 a2.6,1.6 0 1,0 5.2,0 a2.6,1.6 0 1,0 -5.2,0"/>
+  <path fill="#15161E" d="M49,67 m-2.2,0 a2.2,2.6 0 1,0 4.4,0 a2.2,2.6 0 1,0 -4.4,0"/>
+  <path fill="#15161E" d="M59,67 m-2.2,0 a2.2,2.6 0 1,0 4.4,0 a2.2,2.6 0 1,0 -4.4,0"/>
+  <path fill="#FFFFFF" d="M49.8,66 m-0.8,0 a0.8,0.8 0 1,0 1.6,0 a0.8,0.8 0 1,0 -1.6,0"/>
+  <path fill="#FFFFFF" d="M59.8,66 m-0.8,0 a0.8,0.8 0 1,0 1.6,0 a0.8,0.8 0 1,0 -1.6,0"/>
+  <path fill="none" stroke="#15161E" stroke-width="1.4" stroke-linecap="round" d="M51.5,72.5 Q54,75.2 56.5,72.5"/>
+</svg>
+"##
+
+pub struct OmarchyIconOptions {
+    pub home: Option<str> = .None
+    pub allow_clone: bool = false
+    pub stock_dir: Option<str> = .None
+}
+
+pub struct OmarchyIconResult {
+    pub installed: Vec<str> = []
+    pub unchanged: Vec<str> = []
+    pub cloned: bool = false
+    pub note: Option<str> = .None
+}
+
+priv const OMARCHY_AGENTS_PLUGIN_ID: str = "omarchy.agents";
+priv const OMARCHY_CLONE_TIMEOUT_NS: u64 = 15_000_000_000u64;
+
+priv fn icon_config_home(home: str) -> str needs { std.sys.Env } {
+    let uh: Option<str> = store.home.user_home()
+    if uh is .Some(u) && u == home {
+        if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(x) && x.len() > 0u64 { return x }
+    }
+    std.path.join(home, ".config")
+}
+
+priv fn icon_state_home(home: str) -> str needs { std.sys.Env } {
+    let uh: Option<str> = store.home.user_home()
+    if uh is .Some(u) && u == home {
+        if std.sys.Env.var("XDG_STATE_HOME") is .Some(x) && x.len() > 0u64 { return x }
+    }
+    std.path.join(home, ".local/state")
+}
+
+priv fn icon_default_stock_dir() -> str needs { std.sys.Env } {
+    let base: str = std.sys.Env.var("OMARCHY_PATH") ?? "/usr/share/omarchy"
+    std.path.join(std.path.join(std.path.join(base, "shell"), "plugins"), "agents")
+}
+
+priv fn icon_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn icon_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn icon_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match icon_stat(path) {
+        .Some(st) => st.kind is std.sys.FileKind.Dir,
+        .None => false,
+    }
+}
+
+priv fn icon_is_writable_dir(path: str) -> bool needs { std.sys.Fs } {
+    match icon_stat(path) {
+        .Some(st) => {
+            if !(st.kind is std.sys.FileKind.Dir) { return false }
+            if st.mode == 0u16 { return true }
+            (st.mode & 146u16) != 0u16
+        },
+        .None => false,
+    }
+}
+
+priv fn icon_is_agents_plugin(dir: str) -> bool needs { std.sys.Fs } {
+    match icon_read_text(std.path.join(dir, "manifest.json")) {
+        .Some(text) => match core.jsonx.parse_opt(text) {
+            .Some(v) => {
+                let cloned_from: Option<str> = match core.jsonx.object_get(v, "omarchy") {
+                    .Some(o) => core.jsonx.object_get_str(o, "clonedFrom"),
+                    .None => .None,
+                }
+                if cloned_from is .Some(c) && c == OMARCHY_AGENTS_PLUGIN_ID { return true }
+                if core.jsonx.object_get_str(v, "id") is .Some(id) && id == OMARCHY_AGENTS_PLUGIN_ID { return true }
+                false
+            },
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn icon_find_user_agents_plugins(config_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let plugins_dir: str = std.path.join(std.path.join(config_dir, "omarchy"), "plugins")
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(plugins_dir.clone())?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+    }
+    let out: Vec<str> = Vec.new<str>()
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let ok_kind: bool = e.kind is .Dir || e.kind is .Symlink
+        if !ok_kind { continue }
+        let dir: str = std.path.join(plugins_dir, e.name)
+        if icon_is_agents_plugin(dir) { out.push(dir) }
+    }
+    out.sort()
+    out
+}
+
+priv fn icon_write_atomic(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = try { std.path.parent(path.clone())? } catch { std.NotFound { .. } => "." }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write_atomic(path, content)?
+}
+
+priv fn icon_default_clone_agents(home: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let bin: str = match std.sys.which("omarchy", std.sys.WhichMode.AllowScripts) {
+        .Some(b) => b,
+        .None => return false,
+    }
+    let cmd: std.sys.Command = std.sys.command(bin)
+    std.sys.arg(mut cmd, "plugin")
+    std.sys.arg(mut cmd, "clone")
+    std.sys.arg(mut cmd, "omarchy.agents")
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    std.sys.timeout(mut cmd, OMARCHY_CLONE_TIMEOUT_NS)
+    let uh: Option<str> = store.home.user_home()
+    let custom_home: bool = match uh { .Some(u) => u != home, .None => true }
+    if custom_home {
+        let envs: Vec<str> = Vec.new<str>()
+        for pair in std.sys.Env.vars() {
+            if pair.0 != "HOME" { envs.push("${pair.0}=${pair.1}") }
+        }
+        envs.push("HOME=${home}")
+        cmd.env = .Some(envs)
+    }
+    let res: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match res {
+        .Some(out) => {
+            if out.timed_out { return false }
+            out.status is std.sys.Exit.Code { code: 0u8 }
+        },
+        .None => false,
+    }
+}
+
+/// Ensures assets/kinoko.svg is in Omarchy's Agents plugin when Omarchy is installed.
+pub fn install_omarchy_icon_with(
+    opts: OmarchyIconOptions,
+    clone_agents: (str) -> bool from {},
+) -> OmarchyIconResult needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home: str = match opts.home {
+        .Some(h) => h,
+        .None => store.home.user_home() ?? "",
+    }
+    let config_dir: str = icon_config_home(home.clone())
+    let state_dir: str = icon_state_home(home.clone())
+    let present: bool = icon_is_dir(std.path.join(config_dir.clone(), "omarchy"))
+        || icon_is_dir(std.path.join(state_dir, "omarchy"))
+    if !present { return OmarchyIconResult {} }
+
+    let stock_dir: Option<str> = match opts.stock_dir {
+        .Some(s) => .Some(s.clone()),
+        .None => {
+            let uh: Option<str> = store.home.user_home()
+            match uh {
+                .Some(u) => if u == home { .Some(icon_default_stock_dir()) } else { .None },
+                .None => .None,
+            }
+        },
+    }
+    let targets: Vec<str> = icon_find_user_agents_plugins(config_dir.clone())
+    let stock_opt: Option<str> = stock_dir.clone()
+    match stock_opt {
+        .Some(stock) => {
+            let assets: str = std.path.join(stock.clone(), "assets")
+            if icon_is_writable_dir(assets) && !targets.contains(stock) {
+                targets.push(stock.clone())
+            }
+        },
+        .None => {},
+    }
+    let cloned: bool = false
+    if targets.len() == 0u64 && opts.allow_clone {
+        if stock_opt is .Some(stock) && icon_is_dir(stock) {
+            let ok: bool = clone_agents(home.clone())
+            if ok {
+                cloned = true
+                let found: Vec<str> = icon_find_user_agents_plugins(config_dir.clone())
+                for d in move found { targets.push(d) }
+            }
+            if targets.len() == 0u64 {
+                return OmarchyIconResult {
+                    installed: Vec.new<str>(),
+                    unchanged: Vec.new<str>(),
+                    cloned,
+                    note: .Some("could not clone omarchy.agents right now; run `omarchy plugin clone omarchy.agents` once Omarchy is running, then run `kinoko --install-omarchy-icon`"),
+                }
+            }
+        }
+    }
+
+    let installed: Vec<str> = Vec.new<str>()
+    let unchanged: Vec<str> = Vec.new<str>()
+    for dir in targets {
+        let dest: str = std.path.join(std.path.join(dir.clone(), "assets"), "kinoko.svg")
+        let same: bool = match icon_read_text(dest.clone()) {
+            .Some(existing) => existing == KINOKO_ICON_SVG,
+            .None => false,
+        }
+        if same {
+            unchanged.push(dest)
+        } else {
+            icon_write_atomic(dest.clone(), KINOKO_ICON_SVG)?
+            installed.push(dest)
+        }
+    }
+    OmarchyIconResult { installed, unchanged, cloned, note: .None }
+}
+
+/// Production installer: may run `omarchy plugin clone omarchy.agents` when allowed.
+pub fn install_omarchy_icon(opts: OmarchyIconOptions) -> OmarchyIconResult
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    install_omarchy_icon_with(opts, { home => icon_default_clone_agents(home) })?
+}

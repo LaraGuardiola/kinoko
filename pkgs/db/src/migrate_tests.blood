@@ -1,0 +1,48 @@
+namespace kinoko_db
+
+test "migrate_jsonl imports session messages head compaction model and is idempotent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("kinoko-migrate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.r#test.TempDir.path(dir)
+        let proj = std.path.join(std.path.join(home, ".kinoko/sessions"), "abc123")
+        std.sys.Fs.make_dir_all(proj)?
+        let legacy = std.path.join(proj, "sess-legacy.jsonl")
+        let jsonl = "{\"type\":\"session\",\"meta\":{\"id\":\"sess-legacy\",\"created\":100,\"cwd\":\"/work/demo\",\"model\":\"local/llama\"}}\n{\"type\":\"message\",\"message\":{\"id\":\"m1\",\"role\":\"user\",\"content\":\"first prompt\"},\"at\":101}\n{\"type\":\"message\",\"message\":{\"id\":\"m2\",\"role\":\"assistant\",\"content\":\"answer with helix\",\"thinking\":\"reasoned\",\"toolCalls\":[]},\"at\":102}\n{\"type\":\"model\",\"model\":\"other/model\",\"baseUrl\":\"http://localhost:8000/v1\",\"contextWindow\":16384}\n{\"type\":\"compaction\",\"summary\":\"m2\",\"keepFrom\":\"m1\"}\n{\"type\":\"head\",\"id\":\"m2\"}\n{broken trailing line\n"
+        std.sys.write_text(legacy, jsonl)?
+
+        let db_path: str = std.path.join(home, "kinoko.db")
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            apply_schema(1_700_000_000_000)?
+            let first = migrate_jsonl(home, true)?
+            assert first.files_scanned == 1i64
+            assert first.sessions_imported == 1i64
+            assert first.messages_imported == 2i64
+            assert first.skipped == 0i64
+            assert !std.sys.Fs.exists(legacy)?
+            let detail = get_session("sess-legacy")?
+            let .Some(detail) = detail else { fail sql.Error.NotFound }
+            assert detail.messages.len() == 2
+            assert detail.messages[0u64].id == "m1"
+            assert detail.messages[1u64].id == "m2"
+            assert detail.messages[1u64].parent_id == .Some("m1")
+            assert detail.messages[1u64].thinking == .Some("reasoned")
+            assert detail.messages[1u64].tool_calls_json == .Some("[]")
+            assert detail.session.active_model == .Some("other/model")
+            assert detail.session.head_message_id == .Some("m2")
+            assert detail.compactions.len() == 1
+            assert detail.compactions[0u64].summary_message_id == "m2"
+            assert search_sessions("helix", 5i64)?.len() == 1
+            // Write legacy again to check idempotence.
+            std.sys.write_text(legacy, jsonl)?
+            let second = migrate_jsonl(home, false)?
+            assert second.sessions_imported == 0i64
+            assert second.skipped == 1i64
+            assert sd_count("SELECT COUNT(*) FROM messages")? == 2i64
+        }
+    }
+}
+
+fn sd_count(q: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>(q, [])?
+}

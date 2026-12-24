@@ -1,0 +1,83 @@
+namespace integrations.bridge_files
+
+priv fn message(photo: Option<Vec<integrations.telegram.TgFile>> = .None, document: Option<integrations.telegram.TgFile> = .None, caption: Option<str> = .None) -> integrations.telegram.TgMessage {
+    integrations.telegram.TgMessage {
+        message_id: 3i64,
+        chat: integrations.telegram.TgChat { id: 777i64, kind: "private" },
+        photo: photo.clone(),
+        document: document.clone(),
+        caption: caption.clone(),
+    }
+}
+
+test "fileOf names documents with their safe last component and photos as the largest size" {
+    let doc = message(.None, .Some(integrations.telegram.TgFile { file_id: "d", file_name: .Some("../notes.txt"), file_size: .Some(10u64) }))
+    let found = match file_of(doc, 1_791_799_200_000u64) { .Some(v) => v, .None => { assert false; return } }
+    assert found.name == "20261012-100000-notes.txt"
+    assert !found.photo
+    assert found.file.file_id == "d"
+
+    let photo = message(.Some([
+        integrations.telegram.TgFile { file_id: "small", file_size: .Some(1u64) },
+        integrations.telegram.TgFile { file_id: "big", file_size: .Some(3u64) },
+    ]))
+    let got = match file_of(photo, 1_791_799_200_000u64) { .Some(v) => v, .None => { assert false; return } }
+    assert got.name == "20261012-100000-photo.jpg"
+    assert got.photo
+    assert got.file.file_id == "big"
+
+    let voice = message(.None, .None)
+    assert file_of(voice, 0u64) is .None
+}
+
+test "receive downloads a document or photo with a fake Telegram API and rejects oversized files" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Clock.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-tg-files")?
+        defer td.close_quiet()
+        let dir: str = td.path()
+        http.ClientStubCtrl.on_post("/bot123456:good-token-for-tests/getFile", 200u16, "{\"ok\":true,\"result\":{\"file_id\":\"doc1\",\"file_path\":\"docs/doc1\"}}")
+        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: "/file/bot123456:good-token-for-tests/docs/doc1" }, 200u16, [104u8, 101u8, 108u8, 108u8, 111u8])
+        let api = integrations.telegram.Telegram.new("123456:good-token-for-tests", "https://api.telegram.org")
+        let m = message(.None, .Some(integrations.telegram.TgFile { file_id: "doc1", file_name: .Some("notes.txt"), file_size: .Some(5u64) }), .Some("summarize this"))
+        let got = match receive(api.clone(), m, dir.clone(), 1_791_799_200_000u64) {
+            .Ok(v) => v,
+            .Err(why) => { assert false; let _ = why; return }
+        }
+        assert got.path.ends_with("-notes.txt")
+        assert got.path.starts_with(dir)
+        assert got.size == 5u64
+        assert got.image is .None
+        assert std.sys.Fs.read_text(got.path.clone())? == "hello"
+        assert file_prompt(.None, got.clone()) == "[sent from Telegram: ${got.path} (5 B)]"
+        assert file_prompt(.Some(" hi "), got.clone()) == "hi\n\n[sent from Telegram: ${got.path} (5 B)]"
+
+        // photo -> image/jpeg base64
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/bot123456:good-token-for-tests/getFile", 200u16, "{\"ok\":true,\"result\":{\"file_id\":\"ph1\",\"file_path\":\"docs/ph1\"}}")
+        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: "/file/bot123456:good-token-for-tests/docs/ph1" }, 200u16, [255u8, 216u8, 255u8])
+        let pm = message(.Some([integrations.telegram.TgFile { file_id: "ph1", file_size: .Some(3u64) }]))
+        let photo = match receive(api.clone(), pm, dir.clone(), 1_791_799_200_000u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert photo.path.ends_with("-photo.jpg")
+        let img = match photo.image { .Some(i) => i, .None => { assert false; return } }
+        assert img.mime == "image/jpeg"
+        assert img.data == "/9j/"
+
+        // too big is refused before any HTTP
+        http.ClientStubCtrl.clear_requests()
+        let big = message(.None, .Some(integrations.telegram.TgFile { file_id: "big", file_name: .Some("movie.mkv"), file_size: .Some(30u64 * 1024u64 * 1024u64) }))
+        match receive(api, big, dir, 0u64) {
+            .Err(why) => assert why.contains("more than a bot may download"),
+            .Ok(_) => assert false,
+        }
+    }
+}

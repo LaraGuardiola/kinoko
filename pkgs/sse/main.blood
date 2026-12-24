@@ -1,0 +1,113 @@
+namespace sse
+
+priv fn run_demo() -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, http.Tls, http.HostLookup }
+    fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+        std.sys.ListenOptions { backlog: 8i32 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let base: str = "http://127.0.0.1:$port/v1"
+    let models_listener: std.os.Fd = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+        std.sys.ListenOptions { backlog: 8i32 },
+    )?
+    defer std.sys.Net.close_quiet(move models_listener)
+    let models_port: u16 = std.sys.Net.local_port(models_listener)?
+    let models_base: str = "http://127.0.0.1:$models_port/v1"
+    let events: Vec<core.StreamEvent> = []
+    let schema: std.json.Value = try {
+        std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let config_text: str = "{\"baseUrl\":\"$base\",\"apiKey\":\"demo-key\",\"reasoningEffort\":\"low\",\"maxOutputTokens\":64,\"thinkingReplay\":\"turn\"}"
+    let config: core.Config = match parse_config(config_text) {
+        .Ok(c) => c,
+        .Err(_) => core.Config { base_url: base.clone(), api_key: "demo-key" },
+    }
+    let opts: core.ProviderOptions = provider_options(config)
+    let ok: bool = scope {
+        let models_server = fork {
+            try {
+                Result<str, std.sys.IoError>.Ok {
+                    value: serve_one(models_listener, json_response(r#"{"data":[{"id":"demo-model","meta":{"n_ctx":32768}}]}"#))?,
+                }
+            } catch {
+                err => Result<str, std.sys.IoError>.Err { error: err },
+            }
+        }
+        let server = fork {
+            try {
+                serve_events_once(listener, [
+                    r#"{"prompt_progress":{"total":10,"processed":4},"choices":[{"delta":{"reasoning_content":"plan "}}]}"#,
+                    r#"{"choices":[{"delta":{"content":"hello"}}]}"#,
+                    r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":"{\"path\":\"a"}}]}}]}"#,
+                    r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":".txt\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":2}}}"#,
+                    "[DONE]",
+                ])?
+            } catch {
+                err => "server error: $err",
+            }
+        }
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let listed_res: Result<Vec<Served>, ListModelsError> = list_models(models_base, "", 2000u64, src.token())
+        let models_joined: Result<str, std.sys.IoError> = std.tasks.Task.join_ok(move models_server)
+        let _models_request: str = match models_joined {
+            .Ok(v) => v,
+            .Err(_) => "models request failed",
+        }
+        let listed: Vec<Served> = match listed_res {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        let req = core.ProviderRequest {
+            model: "demo-model",
+            system: "you are a demo",
+            messages: [core.Message { id: "u1", role: core.Role.User, content: "show me a tool call" }],
+            tools: [core.ToolSpec { name: "read", description: "read a file", schema }],
+            cancel: src.token(),
+        }
+        let result: core.StreamResult = stream_chat(opts, req, |ev: core.StreamEvent| -> bool {
+            events.push(ev.clone())
+            true
+        })
+        let _req: str = std.tasks.Task.join_ok(move server)
+        let out: str = ""
+        for ev in events {
+            match ev {
+                .Text { delta } => out.push("text: $delta\n"),
+                .Thinking { delta } => out.push("thinking: $delta\n"),
+                .ToolPending { name, .. } => out.push("tool_pending: $name\n"),
+                .ToolCall { call } => out.push("tool_call: ${call.name}\n"),
+                .Progress { done, total } => out.push("progress: $done/$total\n"),
+                .Error { message, .. } => out.push("error: $message\n"),
+                .Done { stop, .. } => out.push("done: ${core.stop_name(stop)}\n"),
+                .Replay { .. } => (),
+            }
+        }
+        out.push("tool_calls: ${result.tool_calls.len()}\n")
+        out.push("models: ${listed.len()}\n")
+        let bytes: Vec<u8> = std.bytes.of_str(out)
+        std.sys.Stdio.write_out(bytes.view_of())?
+        result.stop is .ToolUse && result.tool_calls.len() == 1u64 && listed.len() == 1u64
+    }
+    ok
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup } {
+        try {
+            let ok: bool = run_demo()?
+            if ok { 0u8 } else { 1u8 }
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("sse demo failed: $err")
+                1u8
+            },
+        }
+    }
+}

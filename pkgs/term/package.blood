@@ -1,0 +1,13 @@
+/// Kinoko terminal foundation: keys/input, multiline editor, live-region renderer, ANSI styling,
+/// place line, clipboard and image previews. Namespace `kterm`.
+Package {
+    name: "kinoko_term"
+    version: "0.1.0"
+    caps: [.Env, .Fs, .Process, .Stdio, .Tty]
+    test_caps: [.Env, .Fs, .Process, .Stdio, .Tty, .Clock]
+    ffi: Ffi { symbols: ["kterm_abi_version"] }
+    deps: [
+        Dep { name: "core" },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+    ]
+}

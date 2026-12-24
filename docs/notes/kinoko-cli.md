@@ -1,7 +1,7 @@
 # Kinoko CLI
 
-Everything below is read off `src/main.ts` (modes and flags), `src/rpc.ts` (RPC commands) and
-`src/ext.ts` (slash commands).
+Everything below is read off `src/main.blood` (modes and flags), `src/rpc.blood` (RPC commands) and
+`src/ext.blood` (slash commands).
 
 ## Invocations
 
@@ -48,11 +48,10 @@ One object per line in, one per line out. `steer`, `follow_up` and `abort` work 
 
 | command | what it does |
 | --- | --- |
-| `kino run src/main.ts --tui` | run from source without building. |
-| `kino run build` | compile to `kinoko-out/kinoko`. |
-| `kino run lint` | `kino-lint src` (`mycelium lint`). |
-| `kino run typecheck` | `tsc --noEmit` and the Lab page's `tsc --noEmit -p src/serve/lab`. |
-| `kino test src/testing` | run the `*.test.ts` files. |
-| `kino run check` | lint + `tsc --noEmit` + `tsc --noEmit -p src/serve/lab` + tests, all must pass clean. |
-| `kino run src/tui/demo.ts` | watch the region repaint while the editor stays live. |
-| `kino run scripts/probe-engine.ts` | report what your local engine can do. |
+| `blood run src/main.blood -- --tui` | run from source without building. |
+| `blood build kinoko.main -o kinoko-out/kinoko` | compile the binary. |
+| `blood check` | typecheck, ownership and service wiring. |
+| `blood lint` | lints; must exit 0 with zero warnings. |
+| `blood test --engine native --release` | run all `*_tests.blood` and `test` blocks. |
+| `blood run src/main.blood -- check` | `blood check` + `blood lint` + tests (use the three commands above). |
+| `blood run scripts/probe-engine.blood` | report what your local engine can do. |

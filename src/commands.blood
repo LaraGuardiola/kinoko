@@ -1,0 +1,747 @@
+/// Slash commands for clients without the TUI menu (src/commands.ts).
+namespace kinoko;
+
+pub struct CommandInfo {
+    pub name: str,
+    pub description: str,
+    pub kind: str, // "list" or "run"
+}
+
+pub struct CommandItem {
+    pub name: str,
+    pub description: str,
+    pub current: Option<bool> = .None,
+    pub off: Option<bool> = .None,
+    pub installed: Option<bool> = .None,
+    pub shared: Option<bool> = .None,
+}
+
+pub struct CommandResult {
+    pub title: Option<str> = .None,
+    pub text: Option<str> = .None,
+    pub items: Option<Vec<CommandItem>> = .None,
+    pub hint: Option<str> = .None,
+    pub reset: bool = false,
+    pub clear: bool = false,
+}
+
+pub struct ThinkingProfile {
+    pub name: str,
+    pub description: str,
+    pub effort: Option<str>,
+    pub budget: i64,
+}
+
+pub fn thinking_profiles() -> Vec<ThinkingProfile> {
+    [
+        ThinkingProfile { name: "off", description: "No thinking: answers at once", effort: .Some("off"), budget: 0i64 },
+        ThinkingProfile { name: "low", description: "Brief: at most 2,048 tokens", effort: .Some("low"), budget: 2048i64 },
+        ThinkingProfile { name: "medium", description: "At most 4,096 tokens", effort: .Some("medium"), budget: 4096i64 },
+        ThinkingProfile { name: "high", description: "At most 8,192 tokens", effort: .Some("high"), budget: 8192i64 },
+        ThinkingProfile { name: "extreme", description: "Thinks as long as it wants (no cap)", effort: .Some("high"), budget: 0i64 },
+    ]
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CatalogChange {
+    Install,
+    Remove,
+    Enable,
+    Disable,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CommandError {
+    pub detail: str,
+}
+
+/// Catalog operations (kinoko.Catalog) behind a service so tests and hosts can substitute them.
+pub service CatalogOps {
+    fn local(cat: Catalog) -> Vec<CatalogEntry>;
+    fn list(cat: Catalog, timeout_ms: u64) -> Result<Vec<CatalogEntry>, str>;
+    fn install(cat: Catalog, name: str, timeout_ms: u64) -> CatalogOutcome;
+    fn remove(cat: Catalog, name: str) -> CatalogOutcome;
+    fn enable(cat: Catalog, name: str, on: bool) -> CatalogOutcome;
+}
+
+pub layer CatalogOps.Kinoko: CatalogOps needs { std.sys.Fs, std.sys.Process } {
+    fn local(cat: Catalog) -> Vec<CatalogEntry> {
+        Catalog.local(cat)
+    }
+    fn list(cat: Catalog, timeout_ms: u64) -> Result<Vec<CatalogEntry>, str> {
+        let _ = timeout_ms
+        Catalog.list(cat)
+    }
+    fn install(cat: Catalog, name: str, timeout_ms: u64) -> CatalogOutcome {
+        let _ = timeout_ms
+        Catalog.install(cat, name)
+    }
+    fn remove(cat: Catalog, name: str) -> CatalogOutcome {
+        Catalog.remove(cat, name)
+    }
+    fn enable(cat: Catalog, name: str, on: bool) -> CatalogOutcome {
+        Catalog.enable(cat, name, on)
+    }
+}
+
+/// Host callbacks for slash commands (TUI, hub link, rpc main).
+pub service CommandActions {
+    fn new_session() -> Result<(), str>;
+    fn apply(kind: store.Toggleable, name: str, change: CatalogChange) -> Result<str, str>;
+    fn thinking_current() -> Option<str>;
+    fn thinking_set(name: str) -> str;
+    fn models_list(timeout_ms: u64) -> Vec<CommandItem>;
+    fn models_set(name: str) -> str;
+    fn clear();
+    fn fork() -> Result<str, str>;
+    fn session_info() -> str;
+    fn told(note: str);
+}
+
+pub layer CommandActions.None: CommandActions {
+    fn new_session() -> Result<(), str> { .Ok(()) }
+    fn apply(kind: store.Toggleable, name: str, change: CatalogChange) -> Result<str, str> {
+        let _ = kind; let _ = name; let _ = change; .Ok("")
+    }
+    fn thinking_current() -> Option<str> { .None }
+    fn thinking_set(name: str) -> str { let _ = name; "" }
+    fn models_list(timeout_ms: u64) -> Vec<CommandItem> { let _ = timeout_ms; [] }
+    fn models_set(name: str) -> str { let _ = name; "" }
+    fn clear() {}
+    fn fork() -> Result<str, str> { .Ok("") }
+    fn session_info() -> str { "" }
+    fn told(note: str) { let _ = note }
+}
+
+pub struct CommandHost {
+    pub agent: std.sync.Shared<std.sync.Mutex<agent.AgentState>>,
+    pub home: str = "",
+    pub extensions: Option<Catalog> = .None,
+    pub skills: Option<Catalog> = .None,
+    pub jobs: Option<std.sync.Shared<std.sync.Mutex<agent.JobsState>>> = .None,
+    pub has_new_session: bool = false,
+    pub has_thinking: bool = false,
+    pub has_models: bool = false,
+    pub has_apply: bool = false,
+    pub has_clear: bool = false,
+    pub has_fork: bool = false,
+    pub has_session: bool = false,
+    pub has_told: bool = false,
+}
+
+priv fn command_host_new(agent_handle: std.sync.Shared<std.sync.Mutex<agent.AgentState>>) -> CommandHost {
+    CommandHost { agent: std.sync.Shared.share(agent_handle) }
+}
+
+pub fn command_host_close(move host: CommandHost) {
+    match move host.jobs {
+        .Some(jobs) => std.sync.Shared.release_mutex(move jobs),
+        .None => (),
+    }
+    std.sync.Shared.release_mutex(move host.agent)
+}
+
+priv fn host_home(host: CommandHost) -> str needs { std.sys.Env } {
+    if host.home.len() > 0u64 { return host.home.clone() }
+    store.home.user_home() ?? "/"
+}
+
+/// Commands this host can run, in menu order.
+pub fn command_list(host: CommandHost) -> Vec<CommandInfo> {
+    let out: Vec<CommandInfo> = Vec.new<CommandInfo>()
+    if host.has_new_session {
+        out.push(CommandInfo { name: "new", description: "Start a new session: empty context, same model", kind: "run" })
+    }
+    out.push(CommandInfo { name: "compact", description: "Summarize the history now", kind: "run" })
+    if host.has_thinking {
+        out.push(CommandInfo { name: "thinking", description: "How much the model thinks", kind: "list" })
+    }
+    out.push(CommandInfo { name: "models", description: "Pick the model for the next requests", kind: "list" })
+    if host.extensions is .Some(_) {
+        out.push(CommandInfo { name: "extensions", description: "Switch extensions on or off, install, update, remove", kind: "list" })
+    }
+    if host.skills is .Some(_) {
+        out.push(CommandInfo { name: "skills", description: "Switch skills on or off, install, update, remove", kind: "list" })
+    }
+    if host.extensions is .Some(_) || host.skills is .Some(_) {
+        out.push(CommandInfo { name: "profile", description: "Switch profile: what is on, how much it thinks, what it asks", kind: "list" })
+    }
+    if host.jobs is .Some(_) {
+        out.push(CommandInfo { name: "jobs", description: "The shells running in the background: what each is doing", kind: "list" })
+    }
+    if host.has_session {
+        out.push(CommandInfo { name: "session", description: "This session: id, messages, tokens", kind: "run" })
+    }
+    out.push(CommandInfo { name: "clear", description: "Clear the view (the context stays)", kind: "run" })
+    if host.has_fork {
+        out.push(CommandInfo { name: "fork", description: "Move the session head back one message", kind: "run" })
+    }
+    out.push(CommandInfo { name: "help", description: "The commands", kind: "run" })
+    out
+}
+
+pub fn command_info_to_json(info: CommandInfo) -> std.json.Value {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("name", core.jsonx.str_value(info.name))
+    o.push("description", core.jsonx.str_value(info.description))
+    o.push("kind", core.jsonx.str_value(info.kind))
+    o.finish()
+}
+
+pub fn command_list_json(host: CommandHost) -> std.json.Value {
+    let arr: std.json.Value = core.jsonx.array()
+    for info in command_list(host) {
+        let _ = core.jsonx.push_item(mut arr, command_info_to_json(info))
+    }
+    arr
+}
+
+pub fn command_item_to_json(item: CommandItem) -> std.json.Value {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("name", core.jsonx.str_value(item.name))
+    o.push("description", core.jsonx.str_value(item.description))
+    if item.current is .Some(v) { o.push("current", core.jsonx.bool_value(v)) }
+    if item.off is .Some(v) { o.push("off", core.jsonx.bool_value(v)) }
+    if item.installed is .Some(v) { o.push("installed", core.jsonx.bool_value(v)) }
+    if item.shared is .Some(v) { o.push("shared", core.jsonx.bool_value(v)) }
+    o.finish()
+}
+
+pub fn command_result_to_json(result: CommandResult) -> std.json.Value {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    if result.title is .Some(t) { o.push("title", core.jsonx.str_value(t)) }
+    if result.text is .Some(t) { o.push("text", core.jsonx.str_value(t)) }
+    if result.items is .Some(items) {
+        let arr: std.json.Value = core.jsonx.array()
+        for item in items { let _ = core.jsonx.push_item(mut arr, command_item_to_json(item)) }
+        o.push("items", arr)
+    }
+    if result.hint is .Some(h) { o.push("hint", core.jsonx.str_value(h)) }
+    if result.reset { o.push("reset", core.jsonx.bool_value(true)) }
+    if result.clear { o.push("clear", core.jsonx.bool_value(true)) }
+    o.finish()
+}
+
+priv fn text_result(text: str) -> CommandResult {
+    CommandResult { text: .Some(text.clone()) }
+}
+
+priv fn job_state_name(state: agent.JobState) -> str {
+    match state {
+        agent.JobState.Running => "running",
+        agent.JobState.Done => "done",
+        agent.JobState.Failed => "failed",
+        agent.JobState.Killed => "killed",
+    }
+}
+
+priv fn now_ms_local() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn bounded_timeout(timeout_ms: u64, max_ms: u64) -> u64 {
+    if timeout_ms == 0u64 || timeout_ms > max_ms { max_ms } else { timeout_ms }
+}
+
+priv fn last_path_part(name: str) -> str {
+    let start: u64 = 0u64
+    for i in 0..name.len() {
+        if name.byte(i) == '/' { start = i + 1u64 }
+    }
+    name[start..name.len()].clone()
+}
+
+priv fn find_job(jobs: Vec<agent.Job>, arg: str) -> Option<agent.Job> {
+    if arg.len() == 0u64 && jobs.len() == 1u64 { return jobs.get_cloned(0u64) }
+    for j in jobs {
+        if "#${j.id}" == arg || "${j.id}" == arg { return .Some(j.clone()) }
+    }
+    .None
+}
+
+priv fn sort_jobs(move jobs: Vec<agent.Job>) -> Vec<agent.Job> {
+    let out: Vec<agent.Job> = Vec.with_capacity(jobs.len())
+    for j in move jobs {
+        let j_rank: u64 = if j.state is agent.JobState.Running { 0u64 } else { 1u64 }
+        let pos: u64 = loop (i: u64 = 0u64) {
+            if i >= out.len() { break i }
+            match out.get_view(i) {
+                .Some(cur) => {
+                    let cur_rank: u64 = if cur.state is agent.JobState.Running { 0u64 } else { 1u64 }
+                    if j_rank < cur_rank || (j_rank == cur_rank && j.id > cur.id) { break i }
+                },
+                .None => (),
+            }
+            continue(i + 1u64)
+        }
+        let next: Vec<agent.Job> = Vec.with_capacity(out.len() + 1u64)
+        for i in 0..pos {
+            if out.get_cloned(i) is .Some(v) { next.push(v) }
+        }
+        next.push(j)
+        for i in pos..out.len() {
+            if out.get_cloned(i) is .Some(v) { next.push(v) }
+        }
+        out = next
+    }
+    out
+}
+
+priv fn jobs_command(jobs: std.sync.Shared<std.sync.Mutex<agent.JobsState>>, typed: str, timeout_ms: u64) -> CommandResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = timeout_ms
+    let trimmed: str = typed.trim()
+    let is_stop: bool = trimmed.starts_with("stop ") || trimmed.starts_with("stop\t")
+    let arg: str = if is_stop { trimmed[5u64..trimmed.len()].trim().clone() } else { trimmed.clone() }
+    if is_stop {
+        let target: Option<agent.Job> = find_job(agent.jobs_list(jobs), arg)
+        let .Some(t) = target else { return text_result("no shell ${arg}") }
+        let _ = agent.jobs_kill(jobs, t.id)
+    }
+    let all_raw: Vec<agent.Job> = agent.jobs_list(jobs)
+    let all: Vec<agent.Job> = sort_jobs(move all_raw)
+    let one: Option<agent.Job> = find_job(all, arg)
+    if one is .Some(j) {
+        let now: i64 = now_ms_local()
+        let ended: i64 = match j.ended { .Some(e) => e, .None => now }
+        let took: str = agent.elapsed(ended - j.started)
+        let how: str = if j.state is agent.JobState.Running {
+            "running ${took}"
+        } else if j.state is agent.JobState.Failed {
+            let code_text: str = match j.code { .Some(c) => "${c}", .None => "?" }
+            "failed (exit ${code_text}) after ${took}"
+        } else {
+            "${job_state_name(j.state)} after ${took}"
+        }
+        let lines: Vec<str> = agent.jobs_tail(jobs, j.id, 300u64)
+        let text: str = if lines.len() > 0u64 { std.text.join(lines, "\n") } else { "(nothing printed yet)" }
+        return CommandResult {
+            title: .Some("#${j.id} · ${how}"),
+            text: .Some(text),
+            hint: .Some("$ ${j.command}"),
+        }
+    }
+    if arg.len() > 0u64 { return text_result("no shell ${arg}") }
+    let now: i64 = now_ms_local()
+    let items: Vec<CommandItem> = Vec.with_capacity(all.len())
+    for j in all {
+        let ended: i64 = match j.ended { .Some(e) => e, .None => now }
+        let took: str = agent.elapsed(ended - j.started)
+        let state_text: str = if j.state is agent.JobState.Running { "running ${took}" } else { "${job_state_name(j.state)} after ${took}" }
+        items.push(CommandItem {
+            name: "#${j.id}",
+            description: "${j.command} · ${state_text}",
+            current: .Some(j.state is agent.JobState.Running),
+        })
+    }
+    let hint: str = if items.len() > 0u64 {
+        "tap one to see what it is doing (and stop it)"
+    } else {
+        "no shells yet: the model starts one with bash background: true"
+    }
+    CommandResult { title: .Some("Shells"), items: .Some(items), hint: .Some(hint) }
+}
+
+priv fn catalog_item(e: CatalogEntry) -> CommandItem {
+    let installed: bool = e.installed
+    let enabled_on: bool = installed && e.enabled != .Some(false)
+    let off: bool = installed && e.enabled == .Some(false)
+    let shared: bool = e.shared == .Some(true)
+    let description: str = if e.here == .Some(false) {
+        let ps: Vec<str> = match e.platforms { .Some(p) => p.clone(), .None => [] }
+        "${store.platforms.platforms_label(ps)} · ${e.description}"
+    } else {
+        e.description.clone()
+    }
+    CommandItem {
+        name: e.name.clone(),
+        description,
+        current: .Some(enabled_on),
+        off: .Some(off),
+        installed: .Some(installed),
+        shared: .Some(shared),
+    }
+}
+
+priv fn catalog_command(
+    host: CommandHost,
+    kind: store.Toggleable,
+    arg: str,
+    timeout_ms: u64,
+) -> CommandResult needs { CatalogOps, CommandActions } {
+    let cat_opt: Option<Catalog> = match kind {
+        store.Toggleable.Extensions => host.extensions.clone(),
+        store.Toggleable.Skills => host.skills.clone(),
+    }
+    let .Some(cat) = cat_opt else {
+        let name: str = if kind is store.Toggleable.Skills { "skills" } else { "extensions" }
+        return text_result("no command /${name} here")
+    }
+    let title: str = if kind is store.Toggleable.Skills { "Skills" } else { "Extensions" }
+    let words: Vec<str> = arg.trim().split_whitespace()
+    let has_action: bool = words.len() == 2u64
+    let verb: str = if has_action { words.get_cloned(0u64) ?? "" } else { "" }
+    let entry_name: str = if has_action { words.get_cloned(1u64) ?? "" } else { "" }
+    let valid_verb: bool = verb == "on" || verb == "off" || verb == "install" || verb == "update" || verb == "remove"
+    let note: Option<str> = .None
+    if has_action && valid_verb {
+        let change: CatalogChange = if verb == "on" {
+            CatalogChange.Enable
+        } else if verb == "off" {
+            CatalogChange.Disable
+        } else if verb == "remove" {
+            CatalogChange.Remove
+        } else {
+            CatalogChange.Install
+        }
+        let done: CatalogOutcome = if verb == "on" || verb == "off" {
+            CatalogOps.enable(cat, entry_name, verb == "on")
+        } else if verb == "remove" {
+            CatalogOps.remove(cat, entry_name)
+        } else {
+            CatalogOps.install(cat, entry_name, bounded_timeout(timeout_ms, 300_000u64))
+        }
+        let mut_note: str = done.note.clone()
+        if done.ok && host.has_apply {
+            let applied: Result<str, str> = CommandActions.apply(kind, entry_name, change)
+            match applied {
+                .Ok(s) => if s.len() > 0u64 { mut_note = "${done.note}: ${s}" },
+                .Err(e) => mut_note = "${done.note}: not applied: ${e}",
+            }
+        }
+        let _ = mut_note
+        note = .Some(mut_note)
+    }
+    let mut_hint: str = "tap to switch on or off, or to install · hold for update or remove"
+    let entries: Vec<CatalogEntry> = if has_action && valid_verb {
+        CatalogOps.local(cat)
+    } else {
+        let bounded: u64 = bounded_timeout(timeout_ms, 60_000u64)
+        match CatalogOps.list(cat, bounded) {
+            .Ok(list) => list,
+            .Err(e) => {
+                mut_hint = "${e} · showing what is on this computer"
+                CatalogOps.local(cat)
+            },
+        }
+    }
+    let _ = mut_hint
+    if note is .Some(n) && host.has_told {
+        CommandActions.told("${n.clone()} (from the phone)")
+    }
+    let items: Vec<CommandItem> = Vec.with_capacity(entries.len())
+    for e in entries { items.push(catalog_item(e)) }
+    CommandResult { title: .Some(title), text: note, items: .Some(items), hint: .Some(mut_hint) }
+}
+
+priv fn apply_profile_kind(
+    host: CommandHost,
+    profile: store.Profile,
+    kind: store.Toggleable,
+    cat_opt: Option<Catalog>,
+    timeout_ms: u64,
+) -> (u64, u64, u64, Vec<str>) needs { CatalogOps, CommandActions } fails { CommandError } {
+    let installed_count: u64 = 0u64
+    let on_count: u64 = 0u64
+    let off_count: u64 = 0u64
+    let missing: Vec<str> = Vec.new<str>()
+    let .Some(cat) = cat_opt else { return (0u64, 0u64, 0u64, missing) }
+    let bounded: u64 = bounded_timeout(timeout_ms, 300_000u64)
+    let listed: Vec<CatalogEntry> = match CatalogOps.list(cat, bounded) {
+        .Ok(v) => v,
+        .Err(_) => CatalogOps.local(cat),
+    }
+    let names: Vec<str> = Vec.with_capacity(listed.len())
+    for e in listed.clone() { names.push(e.name.clone()) }
+    for e in listed {
+        if e.here == .Some(false) { continue }
+        let want: bool = store.profiles.profile_wants(profile, kind, e.name)
+        let on: bool = e.installed && e.enabled != .Some(false)
+        if want == on { continue }
+        let outcome_opt: Option<CatalogOutcome> = if !e.installed {
+            if e.shared == .Some(true) { .None } else { .Some(CatalogOps.install(cat, e.name, bounded)) }
+        } else {
+            .Some(CatalogOps.enable(cat, e.name, want))
+        }
+        let .Some(outcome) = outcome_opt else { continue }
+        if !outcome.ok { continue }
+        let change: CatalogChange = if !e.installed {
+            CatalogChange.Install
+        } else if want {
+            CatalogChange.Enable
+        } else {
+            CatalogChange.Disable
+        }
+        if host.has_apply {
+            match CommandActions.apply(kind, e.name, change) {
+                .Ok(_) => (),
+                .Err(err) => fail CommandError { detail: err },
+            }
+        }
+        if change is CatalogChange.Install { installed_count += 1u64 }
+        else if change is CatalogChange.Enable { on_count += 1u64 }
+        else { off_count += 1u64 }
+    }
+    let wanted: Option<Vec<str>> = match kind {
+        store.Toggleable.Extensions => match profile.extensions {
+            store.ProfileList.All => .None,
+            store.ProfileList.Names(ns) => .Some(ns.clone()),
+        },
+        store.Toggleable.Skills => match profile.skills {
+            store.ProfileList.All => .None,
+            store.ProfileList.Names(ns) => .Some(ns.clone()),
+        },
+    }
+    match wanted {
+        .Some(ns) => for n in ns {
+            if !names.contains(n.clone()) { missing.push(n.clone()) }
+        },
+        .None => (),
+    }
+    (installed_count, on_count, off_count, missing)
+}
+
+priv fn apply_profile(
+    host: CommandHost,
+    home: str,
+    profile: store.Profile,
+    timeout_ms: u64,
+) -> str needs { CatalogOps, CommandActions, std.sys.Fs } fails { CommandError } {
+    try {
+        store.profiles.save_current_profile(home, profile.name)?
+    } catch {
+        std.sys.IoError { .. } => fail CommandError { detail: "could not save the profile" },
+    }
+    let bounded: u64 = bounded_timeout(timeout_ms, 300_000u64)
+    let (i1, o1, f1, m1): (u64, u64, u64, Vec<str>) =
+        apply_profile_kind(host, profile, store.Toggleable.Extensions, host.extensions, bounded)?
+    let (i2, o2, f2, m2): (u64, u64, u64, Vec<str>) =
+        apply_profile_kind(host, profile, store.Toggleable.Skills, host.skills, bounded)?
+    let installed_count: u64 = i1 + i2
+    let on_count: u64 = o1 + o2
+    let off_count: u64 = f1 + f2
+    let missing: Vec<str> = Vec.new<str>()
+    for m in move m1 { missing.push(m) }
+    for m in move m2 { missing.push(m) }
+    if profile.thinking is .Some(t) {
+        try {
+            store.config.save_thinking(home, t)?
+        } catch {
+            std.sys.IoError { .. } => fail CommandError { detail: "could not save thinking" },
+        }
+        if host.has_thinking {
+            let _ = CommandActions.thinking_set(t)
+        }
+    }
+    agent.set_auto_approve(host.agent, profile.approvals == .Some("auto"))
+    let changed_parts: Vec<str> = Vec.new<str>()
+    if installed_count > 0u64 { changed_parts.push("${installed_count} installed") }
+    if on_count > 0u64 { changed_parts.push("${on_count} on") }
+    if off_count > 0u64 { changed_parts.push("${off_count} off") }
+    let changed: str = if changed_parts.len() > 0u64 { std.text.join(changed_parts, ", ") } else { "nothing to switch" }
+    let extra: Vec<str> = Vec.new<str>()
+    if profile.thinking is .Some(t) { extra.push("thinking ${t}") }
+    if profile.approvals == .Some("auto") { extra.push("nothing asked") }
+    if missing.len() > 0u64 { extra.push("not found: ${std.text.join(missing, ", ")}") }
+    if extra.len() > 0u64 {
+        "${profile.title}: ${changed}; ${std.text.join(extra, "; ")}"
+    } else {
+        "${profile.title}: ${changed}"
+    }
+}
+
+priv fn profile_command(
+    host: CommandHost,
+    home: str,
+    arg: str,
+    timeout_ms: u64,
+) -> CommandResult needs { CatalogOps, CommandActions, std.sys.Fs } fails { CommandError } {
+    let all: Vec<store.Profile> = store.profiles.read_profiles(home)
+    let typed: str = arg.trim()
+    let chosen: Option<store.Profile> = if typed.len() == 0u64 {
+        .None
+    } else {
+        let low: str = std.text.lower(typed)
+        let found: Option<store.Profile> = .None
+        for p in all.clone() {
+            if found is .None && (p.name == typed || std.text.lower(p.title) == low) { found = .Some(p.clone()) }
+        }
+        if found is .None { return text_result("no profile ${typed}") }
+        found
+    }
+    let note: Option<str> = match chosen {
+        .Some(p) => .Some(apply_profile(host, home, p, timeout_ms)?),
+        .None => .None,
+    }
+    if note is .Some(n) && host.has_told {
+        CommandActions.told("profile ${n.clone()}")
+    }
+    let current: Option<str> = store.profiles.current_profile(home)
+    let items: Vec<CommandItem> = Vec.with_capacity(all.len())
+    for p in all {
+        let cur: bool = match current {
+            .Some(c) => c == p.name,
+            .None => false,
+        }
+        items.push(CommandItem {
+            name: p.name.clone(),
+            description: "${p.title} · ${p.description}",
+            current: .Some(cur),
+        })
+    }
+    CommandResult { title: .Some("Profiles"), text: note, items: .Some(items) }
+}
+
+priv fn models_command(host: CommandHost, arg: str, timeout_ms: u64) -> CommandResult
+    needs { agent.Provider, agent.Events, agent.Extensions, CommandActions } {
+    let name: str = arg.trim()
+    let mut_text: Option<str> = .None
+    if name.len() > 0u64 {
+        let text: str = if host.has_models {
+            CommandActions.models_set(name)
+        } else {
+            agent.set_model(host.agent, name)
+            "model: ${last_path_part(name)} from the next request"
+        }
+        mut_text = .Some(text.clone())
+        if host.has_told { CommandActions.told("${text} (from the phone)") }
+    }
+    let bounded: u64 = bounded_timeout(timeout_ms, 10_000u64)
+    let items: Vec<CommandItem> = if host.has_models {
+        CommandActions.models_list(bounded)
+    } else {
+        let ids: Vec<str> = agent.models(host.agent, bounded)
+        let mapped: Vec<CommandItem> = Vec.with_capacity(ids.len())
+        for id in ids {
+            mapped.push(CommandItem { name: id.clone(), description: "", current: .Some(false) })
+        }
+        mapped
+    }
+    let current: str = agent.agent_model(host.agent)
+    let mut_has_current: bool = false
+    for item in items {
+        if item.name == current { mut_has_current = true }
+    }
+    let mut_items: Vec<CommandItem> = items
+    if !mut_has_current {
+        let first: CommandItem = CommandItem { name: current.clone(), description: "in use", current: .Some(true) }
+        let next: Vec<CommandItem> = Vec.with_capacity(mut_items.len() + 1u64)
+        next.push(first)
+        for it in mut_items { next.push(it.clone()) }
+        mut_items = next
+    }
+    let updated_items: Vec<CommandItem> = Vec.with_capacity(mut_items.len())
+    for item in mut_items {
+        let name_i: str = item.name.clone()
+        let updated: CommandItem = item.clone()
+        updated.current = .Some(name_i == current)
+        updated_items.push(updated)
+    }
+    mut_items = updated_items
+    CommandResult { title: .Some("Models"), text: mut_text, items: .Some(mut_items) }
+}
+
+pub fn run_command(
+    host: CommandHost,
+    name: str,
+    arg: str,
+    timeout_ms: u64,
+) -> CommandResult needs {
+    CatalogOps,
+    CommandActions,
+    agent.Provider,
+    agent.Extensions,
+    agent.Events,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} fails { CommandError } {
+    let home: str = host_home(host)
+    match name {
+        "new" => {
+            if host.has_new_session {
+                match CommandActions.new_session() {
+                    .Ok(_) => (),
+                    .Err(e) => fail CommandError { detail: e },
+                }
+                if host.has_told { CommandActions.told("new session, from the phone") }
+                return CommandResult { text: .Some("new session: the model starts with no history"), reset: true }
+            }
+        },
+        "compact" => {
+            let done: bool = agent.compact_now(host.agent)
+            return text_result(if done { "compacted: the history is a summary now" } else { "nothing to compact yet" })
+        },
+        "thinking" => {
+            if host.has_thinking {
+                let typed: str = arg.trim()
+                let note: Option<str> = if typed.len() > 0u64 {
+                    let n: str = CommandActions.thinking_set(typed)
+                    if host.has_told { CommandActions.told(n) }
+                    .Some(n)
+                } else {
+                    .None
+                }
+                let current: Option<str> = CommandActions.thinking_current()
+                let items: Vec<CommandItem> = Vec.new<CommandItem>()
+                for p in thinking_profiles() {
+                    let cur: bool = match current {
+                        .Some(c) => c == p.name,
+                        .None => false,
+                    }
+                    items.push(CommandItem { name: p.name.clone(), description: p.description.clone(), current: .Some(cur) })
+                }
+                return CommandResult { title: .Some("Thinking"), text: note, items: .Some(items) }
+            }
+        },
+        "extensions" => {
+            if host.extensions is .Some(_) {
+                return catalog_command(host, store.Toggleable.Extensions, arg, timeout_ms)
+            }
+        },
+        "skills" => {
+            if host.skills is .Some(_) {
+                return catalog_command(host, store.Toggleable.Skills, arg, timeout_ms)
+            }
+        },
+        "profile" => {
+            if host.extensions is .Some(_) || host.skills is .Some(_) {
+                return profile_command(host, home, arg, timeout_ms)?
+            }
+        },
+        "jobs" => {
+            match host.jobs {
+                .Some(jobs) => return jobs_command(jobs, arg, timeout_ms),
+                .None => (),
+            }
+        },
+        "session" => {
+            if host.has_session {
+                return CommandResult { title: .Some("Session"), text: .Some(CommandActions.session_info()) }
+            }
+        },
+        "models" => return models_command(host, arg, timeout_ms),
+        "clear" => {
+            if host.has_clear { CommandActions.clear() }
+            return CommandResult { text: .Some("cleared: the context stays"), clear: true }
+        },
+        "fork" => {
+            if host.has_fork {
+                match CommandActions.fork() {
+                    .Ok(text) => return CommandResult { text: .Some(text), reset: true },
+                    .Err(e) => fail CommandError { detail: e },
+                }
+            }
+        },
+        "help" => {
+            let lines: Vec<str> = Vec.new<str>()
+            for c in command_list(host) { lines.push("/${c.name}  ${c.description}") }
+            return CommandResult { title: .Some("Commands"), text: .Some(std.text.join(lines, "\n")) }
+        },
+        _ => (),
+    }
+    text_result("no command /${name} here")
+}

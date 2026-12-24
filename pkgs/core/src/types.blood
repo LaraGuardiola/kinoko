@@ -1,0 +1,307 @@
+/// Shared data model, stream events, agent events and configuration contracts for Kinoko.
+namespace core
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StopReason {
+    End,
+    ToolUse,
+    Length,
+    Aborted,
+    Error,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ApprovalBy {
+    Tui,
+    App,
+    Telegram,
+    Timeout,
+    Abort,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RunReason {
+    Done,
+    Aborted,
+    Error,
+    Limit,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AppendKind {
+    Prompt,
+    Steer,
+    FollowUp,
+    Reply,
+    Result,
+    Note,
+    Nudge,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum GuardKind {
+    Repeat,
+    Empty,
+    Length,
+    SameCall,
+    SameError,
+    UnknownTool,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum GateDecision {
+    Pass,
+    Block,
+    Ask,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum GateSkip {
+    Auto,
+    Remembered,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CompactPhase {
+    Reading,
+    Writing,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ThinkingReplay {
+    Turn,
+    None,
+}
+
+pub struct Usage {
+    pub input: u64 = 0,
+    pub output: u64 = 0,
+    pub cache_read: Option<u64> = Option.None,
+    pub cache_write: Option<u64> = Option.None,
+    pub cost: Option<f64> = Option.None,
+}
+
+pub struct Image {
+    pub mime: str,
+    pub data: str,
+}
+
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub args: std.json.Value,
+}
+
+pub struct Message {
+    pub id: str,
+    pub parent_id: Option<str> = Option.None,
+    pub role: Role,
+    pub content: str = "",
+    pub thinking: Option<str> = Option.None,
+    pub tool_calls: Vec<ToolCall> = [],
+    pub tool_call_id: Option<str> = Option.None,
+    pub images: Vec<Image> = [],
+    pub diff: Option<str> = Option.None,
+    pub code: Option<str> = Option.None,
+    pub stop: Option<StopReason> = Option.None,
+    pub usage: Option<Usage> = Option.None,
+    pub replay: Option<std.json.Value> = Option.None,
+}
+
+pub struct ToolSpec {
+    pub name: str,
+    pub description: str,
+    pub schema: std.json.Value,
+}
+
+pub struct ToolResult {
+    pub text: str,
+    pub images: Vec<Image> = [],
+    pub diff: Option<str> = Option.None,
+    pub code: Option<str> = Option.None,
+    pub ok: bool = true,
+}
+
+pub struct ToolContext {
+    pub cwd: str,
+    pub cancel: std.tasks.CancelToken,
+    pub background: bool = false,
+}
+
+pub struct ProviderRequest {
+    pub model: str,
+    pub system: str,
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolSpec>,
+    pub effort: Option<str> = Option.None,
+    pub budget: Option<i64> = Option.None,
+    pub cancel: std.tasks.CancelToken,
+}
+
+pub struct ProviderOptions {
+    pub base_url: str,
+    pub api_key: str,
+    pub reasoning_effort: Option<str> = Option.None,
+    pub max_output_tokens: Option<u64> = Option.None,
+    pub thinking_budget: Option<i64> = Option.None,
+    pub thinking_replay: ThinkingReplay = ThinkingReplay.Turn,
+}
+
+pub enum StreamEvent {
+    Text { delta: str },
+    Thinking { delta: str },
+    ToolPending { name: str, args: Option<Map<str, str>> = Option.None, index: Option<u64> = Option.None },
+    ToolCall { call: ToolCall },
+    Replay { data: std.json.Value },
+    Progress { done: u64, total: u64 },
+    Done { stop: StopReason, usage: Option<Usage> = Option.None },
+    Error { message: str, retry: bool = false },
+}
+
+pub struct StreamResult {
+    pub stop: StopReason,
+    pub usage: Option<Usage> = Option.None,
+    pub tool_calls: Vec<ToolCall> = [],
+}
+
+pub struct RequestSize {
+    pub messages: u64,
+    pub tools: u64,
+    pub chars: u64,
+    pub tokens: u64,
+}
+
+pub enum AgentEvent {
+    RunStart { prompt: str },
+    RequestStart { at: i64, model: str, messages: u64, tools: u64, chars: u64, tokens: u64 },
+    Prefill { done: u64, total: u64 },
+    FirstToken { at: i64 },
+    MessageDelta { delta: str },
+    ThinkingDelta { delta: str },
+    MessageEnd { message: Message },
+    ToolPending { name: str, args: Option<Map<str, str>> = Option.None, index: Option<u64> = Option.None },
+    ToolStart { call: ToolCall },
+    Gate {
+        call: ToolCall,
+        decision: GateDecision,
+        by: Option<str> = Option.None,
+        reason: Option<str> = Option.None,
+        rewritten: bool = false,
+        skipped: Option<GateSkip> = Option.None,
+    },
+    ToolOutput {
+        call: ToolCall,
+        output: str,
+        diff: Option<str> = Option.None,
+        code: Option<str> = Option.None,
+        images: Vec<Image> = [],
+    },
+    ToolEnd { call: ToolCall },
+    Appended { role: Role, kind: AppendKind, chars: u64, text: Option<str> = Option.None },
+    Guard { what: GuardKind, detail: str },
+    QueueChange { steer: Vec<str>, follow_up: Vec<str> },
+    Delivered { text: str },
+    Compacting { phase: CompactPhase, done: u64, total: Option<u64> = Option.None },
+    Compacted { keep: i64 },
+    ApprovalRequest { id: str, call: ToolCall, reason: str },
+    ApprovalEnd { id: str, allow: bool, by: ApprovalBy },
+    Jobs { running: u64 },
+    Model { model: str },
+    Retry { attempt: u64, of: u64, in_ms: u64, error: str },
+    RunEnd { reason: RunReason, dropped: Option<Vec<str>> = Option.None, detail: Option<str> = Option.None },
+}
+
+pub struct RunResult {
+    pub reason: RunReason,
+    pub dropped: Option<Vec<str>> = Option.None,
+    pub detail: Option<str> = Option.None,
+}
+
+pub struct CompactResult {
+    pub view: Vec<Message>,
+    pub summary: Message,
+    pub keep_from: str,
+}
+
+pub struct AgentOptions {
+    pub model: str,
+    pub system: str,
+    pub max_turns: u64 = 500,
+    pub max_cost: f64 = 5.0,
+    pub context_window: u64 = 128_000,
+    pub retries: u64 = 3,
+    pub retry_ms: u64 = 2000,
+    pub approval_timeout_ms: u64 = 600_000,
+    pub auto_approve: bool = false,
+}
+
+pub struct Config {
+    pub provider: str = "openai-compat",
+    pub base_url: str = "https://api.openai.com/v1",
+    pub api_key: str = "",
+    pub model: str = "gpt-4o-mini",
+    pub max_turns: u64 = 500,
+    pub max_cost: f64 = 5.0,
+    pub context_window: u64 = 128_000,
+    pub max_output_tokens: u64 = 8192,
+    pub reasoning_effort: Option<str> = Option.None,
+    pub thinking_budget: Option<i64> = Option.None,
+    pub label: Option<str> = Option.None,
+    pub thinking_replay: Option<str> = Option.None,
+    pub retries: Option<u64> = Option.None,
+    pub approval_timeout_ms: Option<u64> = Option.None,
+    pub extensions_repo: Option<str> = Option.None,
+    pub skills_repo: Option<str> = Option.None,
+    pub project_extensions: bool = false,
+}
+
+pub struct SavedModel {
+    pub model: str,
+    pub base_url: str,
+    pub api_key: str,
+    pub provider: Option<str> = Option.None,
+    pub context_window: Option<u64> = Option.None,
+    pub label: Option<str> = Option.None,
+    pub created: i64 = 0,
+    pub rotated_at: Option<i64> = Option.None,
+}
+
+pub struct PqIdentity {
+    pub version: u64 = 1,
+    pub algorithm: str = "X25519-ML-KEM-768",
+    pub created_at: i64 = 0,
+    pub rotated_at: Option<i64> = Option.None,
+    pub public_key: Vec<u8>,
+    pub secret_key: Vec<u8>,
+}
+
+pub struct SessionModel {
+    pub model: str,
+    pub base_url: str,
+    pub context_window: Option<u64> = Option.None,
+}
+
+pub struct SessionMeta {
+    pub id: str,
+    pub created: i64,
+    pub cwd: str,
+    pub model: str,
+}
+
+pub struct BackgroundJob {
+    pub id: u64,
+    pub pid: u32,
+    pub log: str,
+}
+
+pub fn default_provider_options(api_key: str) -> ProviderOptions {
+    ProviderOptions { base_url: "https://api.openai.com/v1", api_key: api_key.clone() }
+}

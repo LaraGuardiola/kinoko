@@ -1,0 +1,174 @@
+/// Engine tokens/s: pure parsing and the counter delta logic for the status line.
+namespace tui
+
+@derive(Copy)
+pub struct BackendStats {
+    pub tok_s: Option<f64> = .None
+    pub live: bool = false
+    pub total: Option<f64> = .None
+    pub at: Option<u64> = .None
+}
+
+pub const BACKEND_STATS_MS: u64 = 1_000u64
+
+pub fn delta_speed(prev_total: f64, prev_at: u64, next_total: f64, next_at: u64) -> Option<f64> {
+    if next_at <= prev_at { return .None }
+    let seconds: f64 = (next_at - prev_at).to_f64() / 1000.0
+    if seconds <= 0.0 { return .None }
+    let rate: f64 = (next_total - prev_total) / seconds
+    if rate > 0.0 { .Some(rate) } else { .None }
+}
+
+priv fn positive(s: str) -> Option<f64> {
+    let text: str = std.text.trim(s)
+    let n: f64 = std.num.parse_f64(text) ?? 0.0
+    if n > 0.0 { .Some(n) } else { .None }
+}
+
+/// Parses a Prometheus metrics body (llama.cpp / vLLM / Strata text) for the counters we know.
+pub fn parse_prometheus(text: str, now_ms: u64) -> Option<BackendStats> {
+    let lines: Vec<str> = text.split("\n")
+    let reported: Option<f64> = .None
+    let total: Option<f64> = .None
+    let vllm_total: Option<f64> = .None
+    for line in lines {
+        if line.len == 0u64 || line.starts_with("#") { continue }
+        if prom_value(line, "predicted_tokens_seconds") is .Some(v) { reported = positive(v) }
+        if prom_value(line, "predicted_tokens_total") is .Some(v) {
+            let n: f64 = std.num.parse_f64(std.text.trim(v)) ?? -1.0
+            if n >= 0.0 { total = .Some(n) }
+        }
+        if prom_value(line, "vllm:generation_tokens_total") is .Some(v) {
+            let n: f64 = std.num.parse_f64(std.text.trim(v)) ?? -1.0
+            if n >= 0.0 { vllm_total = .Some(n) }
+        }
+    }
+    match total {
+        .Some(t) => .Some(BackendStats { tok_s: reported, live: true, total: .Some(t), at: .Some(now_ms) }),
+        .None => match reported {
+            .Some(r) => .Some(BackendStats { tok_s: .Some(r), live: true, total: .None, at: .None }),
+            .None => match vllm_total {
+                .Some(t) => .Some(BackendStats { tok_s: .None, live: true, total: .Some(t), at: .Some(now_ms) }),
+                .None => .None,
+            },
+        },
+    }
+}
+
+/// Reads one metric line: optional `llamacpp:` prefix, metric name (with optional `{labels}`), value.
+priv fn prom_value(line: str, want: str) -> Option<str> {
+    let rest: str = if line.starts_with("llamacpp:") { line[9u64..line.len].clone() } else { line.clone() }
+    let mut_name_end: u64 = 0u64
+    while mut_name_end < rest.len {
+        let b: u8 = rest.byte(mut_name_end)
+        if b == 32u8 || b == 9u8 || b == 123u8 { break }
+        mut_name_end += 1u64
+    }
+    let name: str = rest[0..mut_name_end].clone()
+    if name != want { return .None }
+    let mut_at: u64 = mut_name_end
+    if mut_at < rest.len && rest.byte(mut_at) == 123u8 {
+        while mut_at < rest.len && rest.byte(mut_at) != 125u8 { mut_at += 1u64 }
+        if mut_at < rest.len { mut_at += 1u64 }
+    }
+    while mut_at < rest.len && (rest.byte(mut_at) == 32u8 || rest.byte(mut_at) == 9u8) { mut_at += 1u64 }
+    let value: str = rest[mut_at..rest.len].clone()
+    if value == "" { .None } else { .Some(value) }
+}
+
+/// Parses Strata's JSON metrics (`live.tok_s`, `live.tok_s_mean`, `requests[0].decode_tok_s`).
+pub fn parse_strata_json(text: str) -> Option<BackendStats> {
+    let v: Option<std.json.Value> = core.jsonx.parse_opt(text)
+    let .Some(root) = v else { return .None }
+    let live_obj: Option<std.json.Value> = core.jsonx.object_get(root.clone(), "live")
+    let .Some(live_v) = live_obj else { return .None }
+    if core.jsonx.object_get_f64(live_v.clone(), "tok_s") is .Some(now) {
+        if now > 0.0 { return .Some(BackendStats { tok_s: .Some(now), live: true, total: .None, at: .None }) }
+    }
+    let mut_mean: Option<f64> = .None
+    if core.jsonx.object_get_f64(live_v, "tok_s_mean") is .Some(m) {
+        if m > 0.0 { mut_mean = .Some(m) }
+    }
+    if mut_mean is .None {
+        if core.jsonx.object_get(root, "requests") is .Some(req) {
+            if core.jsonx.array_get(req, 0u64) is .Some(first) {
+                if core.jsonx.object_get_f64(first, "decode_tok_s") is .Some(d) {
+                    if d > 0.0 { mut_mean = .Some(d) }
+                }
+            }
+        }
+    }
+    match mut_mean {
+        .Some(m) => .Some(BackendStats { tok_s: .Some(m), live: false, total: .None, at: .None }),
+        .None => .Some(BackendStats { tok_s: .None, live: false, total: .None, at: .None }),
+    }
+}
+
+/// Pure watcher state: feed endpoint changes and samples; returns what the status line should show.
+pub struct BackendWatcher {
+    pub watched: str = ""
+    pub previous_total: Option<f64> = .None
+    pub previous_at: Option<u64> = .None
+    pub last_rate: Option<f64> = .None
+    pub current: Option<BackendStats> = .None
+    pub changed: bool = false
+}
+
+pub fn BackendWatcher.new() -> BackendWatcher { BackendWatcher {} }
+
+pub fn BackendWatcher.on_endpoint(mut w: BackendWatcher, endpoint: str) -> Option<BackendStats> {
+    if w.watched == endpoint { return .None }
+    w.watched = endpoint.clone()
+    w.previous_total = .None
+    w.previous_at = .None
+    w.last_rate = .None
+    w.current = .None
+    w.changed = true
+    .Some(BackendStats {}) // sentinel not used; App sets undefined on endpoint change
+}
+
+pub fn BackendWatcher.apply(mut w: BackendWatcher, stats: Option<BackendStats>) -> Option<BackendStats> {
+    w.changed = false
+    let .Some(sample) = stats else {
+        w.previous_total = .None
+        w.previous_at = .None
+        w.last_rate = .None
+        w.current = .None
+        w.changed = true
+        return .None
+    }
+    match (sample.total, sample.at) {
+        (.Some(total), .Some(at)) => {
+            let mut_next: Option<BackendStats> = .None
+            if w.previous_total is .Some(pt) && w.previous_at is .Some(pa) {
+                if total < pt { w.last_rate = .None }
+                match delta_speed(pt, pa, total, at) {
+                    .Some(rate) => {
+                        w.last_rate = .Some(rate)
+                        mut_next = .Some(BackendStats { tok_s: .Some(rate), live: true, total: .Some(total), at: .Some(at) })
+                    },
+                    .None => {
+                        match w.last_rate {
+                            .Some(rate) => mut_next = .Some(BackendStats { tok_s: .Some(rate), live: false }),
+                            .None => mut_next = .Some(BackendStats { tok_s: sample.tok_s, live: false }),
+                        }
+                    },
+                }
+            } else {
+                mut_next = .Some(BackendStats { tok_s: sample.tok_s, live: false, total: .Some(total), at: .Some(at) })
+            }
+            w.previous_total = .Some(total)
+            w.previous_at = .Some(at)
+            w.current = mut_next
+            w.changed = true
+            mut_next
+        },
+        _ => {
+            w.previous_total = .None
+            w.previous_at = .None
+            w.current = .Some(sample)
+            w.changed = true
+            .Some(sample)
+        },
+    }
+}

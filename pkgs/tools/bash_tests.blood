@@ -1,0 +1,169 @@
+namespace ktools;
+
+fn digits_after(text: str, marker: str) -> u64 {
+    let at: u64 = if marker.len == 0u64 {
+        0u64
+    } else {
+        let found: Option<u64> = try {
+            Option.Some { value: text.find(marker)? }
+        } catch { std.NotFound { .. } => Option.None };
+        match found {
+            .Some(v) => v + marker.len,
+            .None => return 0u64,
+        }
+    };
+    let start: u64 = at;
+    let mut_i: u64 = at;
+    while mut_i < text.len && text.byte(mut_i) >= 48u8 && text.byte(mut_i) <= 57u8 { mut_i += 1u64 };
+    if mut_i == start { return 0u64 };
+    std.num.parse_u64(text[start..mut_i]) ?? 0u64
+}
+
+fn wait_a_bit(dir: str, ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let _ = bash_run("sleep 0.05", dir, 1000u64, |_s: str| -> () {}, Option.None);
+    let _ = ms
+}
+
+test "bash: no stdin ends cat, exit note exact, and no leftover on plain command" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ktools-bash")?;
+        defer { std.r#test.TempDir.close_quiet(move td) };
+        let dir: str = std.r#test.TempDir.path(td);
+        scope {
+            let ctx: core.ToolContext = core.ToolContext { cwd: dir.clone(), cancel: std.tasks.scope_token(), background: false };
+            let cat: core.ToolResult = run_tool("bash", core.jsonx.parse(r#"{"command":"cat; echo done"}"#)?, ctx);
+            assert cat.ok && cat.text == "done\n";
+            let ex: core.ToolResult = run_tool("bash", core.jsonx.parse(r#"{"cmd":"echo hi; exit 3"}"#)?, ctx);
+            assert ex.ok && ex.text == "hi\n\n[exit code 3]";
+            let ok: core.ToolResult = run_tool("bash", core.jsonx.parse(r#"{"cmd":"echo hi"}"#)?, ctx);
+            assert ok.ok && ok.text == "hi\n"
+        }
+    }
+}
+
+test "bash: output budget spills full output under cwd/.kinoko/spill" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ktools-bash-spill")?;
+        defer { std.r#test.TempDir.close_quiet(move td) };
+        let dir: str = std.r#test.TempDir.path(td);
+        scope {
+            let ctx: core.ToolContext = core.ToolContext { cwd: dir.clone(), cancel: std.tasks.scope_token(), background: false };
+            let out: core.ToolResult = run_tool("bash", core.jsonx.parse(r#"{"cmd":"seq 1 4000"}"#)?, ctx);
+            assert out.ok && out.text.contains("spill");
+            assert out.text.len < 16_300u64;
+            let spill_dir: str = std.r#test.TempDir.join(td, ".kinoko/spill")?;
+            let files: Vec<std.sys.DirEntry> = std.sys.Fs.list(spill_dir)?;
+            assert files.len() == 1u64;
+            let full: str = std.sys.Fs.read_text(std.r#test.TempDir.join(td, ".kinoko/spill/${files[0].name}")?)?;
+            assert full.contains("1\n2")
+        }
+    }
+}
+
+test "bash: timeout kills the process group and reports it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ktools-bash-to")?;
+        defer { std.r#test.TempDir.close_quiet(move td) };
+        let dir: str = std.r#test.TempDir.path(td);
+        scope {
+            let ctx: core.ToolContext = core.ToolContext { cwd: dir.clone(), cancel: std.tasks.scope_token(), background: false };
+            let t0: u64 = std.perf.now_ns();
+            let out: core.ToolResult = run_tool("bash", core.jsonx.parse(r#"{"cmd":"echo $$ > pid.txt && sleep 5","timeout":150}"#)?, ctx);
+            let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64;
+            assert !out.ok && out.text.contains("timed out after 150ms");
+            assert ms < 1000u64;
+            let pid: u64 = digits_after(std.sys.Fs.read_text(std.r#test.TempDir.join(td, "pid.txt")?)?, ""); 
+            assert pid > 0u64;
+            let alive: str = bash_run("kill -0 ${pid}", dir, 1000u64, |_s: str| -> () {}, Option.None);
+            assert alive.len > 0u64
+        }
+    }
+}
+
+test "bash: abort returns at once and kills the group" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ktools-bash-abort")?;
+        defer { std.r#test.TempDir.close_quiet(move td) };
+        let dir: str = std.r#test.TempDir.path(td);
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new();
+        let tok: std.tasks.CancelToken = std.tasks.CancelSource.token(src);
+        std.tasks.CancelSource.cancel(src);
+        let t0: u64 = std.perf.now_ns();
+        let out: str = bash_run("sleep 30", dir, 5000u64, |_s: str| -> () {}, Option.Some(tok));
+        let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64;
+        std.tasks.CancelSource.close(move src);
+        assert out == "Aborted by user";
+        assert ms < 200u64
+    }
+}
+
+test "bash: left-behind processes are reported and can be stopped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ktools-bash-left")?;
+        defer { std.r#test.TempDir.close_quiet(move td) };
+        let dir: str = std.r#test.TempDir.path(td);
+        scope {
+            let ctx: core.ToolContext = core.ToolContext { cwd: dir.clone(), cancel: std.tasks.scope_token(), background: false };
+            let out: core.ToolResult = run_tool("bash", core.jsonx.parse(r#"{"command":"nohup sleep 30 > /dev/null 2>&1 & echo pid=$!"}"#)?, ctx);
+            assert out.text.contains("It left processes running on their own (& or nohup)");
+            assert out.text.contains("To stop them: kill -- -");
+            let pid: u64 = digits_after(out.text, "pid=");
+            assert pid > 0u64;
+            let _ = bash_run("kill -9 -${pid}", dir, 1000u64, |_s: str| -> () {}, Option.None);
+            let plain: core.ToolResult = run_tool("bash", core.jsonx.parse(r#"{"command":"echo hi"}"#)?, ctx);
+            assert plain.text == "hi\n"
+        }
+    }
+}
+
+test "bash: a list put aside with & does not hold the answer until timeout" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ktools-bash-list")?;
+        defer { std.r#test.TempDir.close_quiet(move td) };
+        let dir: str = std.r#test.TempDir.path(td);
+        scope {
+            let ctx: core.ToolContext = core.ToolContext { cwd: dir.clone(), cancel: std.tasks.scope_token(), background: false };
+            let started: u64 = std.perf.now_ns();
+            let out: core.ToolResult = run_tool("bash", core.jsonx.parse(r#"{"command":"cd . && sleep 30 > /dev/null 2>&1 &\necho started","timeout":10000}"#)?, ctx);
+            let ms: u64 = (std.perf.now_ns() - started) / 1_000_000u64;
+            assert ms < 2000u64;
+            assert out.text.starts_with("started\n");
+            assert out.text.contains("It left processes running on their own (& or nohup)");
+            let pid: u64 = digits_after(out.text, "kill -- -");
+            if pid > 0u64 { let _ = bash_run("kill -9 -${pid}", dir, 1000u64, |_s: str| -> () {}, Option.None) }
+        }
+    }
+}
+
+test "bash background: need ctx flag, detach/log, and report not-to-wait" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ktools-bash-bg")?;
+        defer { std.r#test.TempDir.close_quiet(move td) };
+        let dir: str = std.r#test.TempDir.path(td);
+        scope {
+            let no_bg: core.ToolContext = core.ToolContext { cwd: dir.clone(), cancel: std.tasks.scope_token(), background: false };
+            let refused: core.ToolResult = run_tool("bash", core.jsonx.parse(r#"{"command":"make","background":true}"#)?, no_bg);
+            assert !refused.ok && refused.text.starts_with("ERROR: bash: background jobs only run");
+            let yes_bg: core.ToolContext = core.ToolContext { cwd: dir.clone(), cancel: std.tasks.scope_token(), background: true };
+            let started: core.ToolResult = run_tool("bash", core.jsonx.parse(r#"{"command":"printf 'bg-ok\\n'","background":true}"#)?, yes_bg);
+            assert started.ok && started.text.starts_with("started background job #");
+            assert started.text.contains("Do not wait for it");
+            assert started.text.contains("To stop it: kill -- -");
+            let log_opt: Option<u64> = try {
+                Option.Some { value: started.text.find(".kinoko/jobs/")? }
+            } catch { std.NotFound { .. } => Option.None };
+            assert log_opt is .Some(_);
+        };
+        let job: core.BackgroundJob = bash_background("printf 'bg2-ok\\n'", dir);
+        assert job.pid > 0u32 && job.log.contains(".kinoko/jobs/");
+        let seen: bool = false;
+        for turn in 0..10u64 {
+            if std.sys.Fs.exists(job.log) ?? false {
+                let body: str = std.sys.Fs.read_text(job.log) ?? "";
+                if body.contains("bg2-ok") { seen = true; break }
+            };
+            wait_a_bit(dir, 50u64)
+        };
+        assert seen
+    }
+}

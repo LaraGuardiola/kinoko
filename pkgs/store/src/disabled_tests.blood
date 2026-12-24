@@ -1,0 +1,26 @@
+namespace store.disabled_tests;
+
+test "disabled toggles read defaults, sort and persist per kind" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs } {
+        let empty: store.disabled.Disabled = store.disabled.read_disabled("/home")
+        assert empty.extensions.len() == 0u64 && empty.skills.len() == 0u64
+        let _ = store.disabled.set_disabled("/home", store.Toggleable.Extensions, "web", true)?
+        let _ = store.disabled.set_disabled("/home", store.Toggleable.Extensions, "cliamp", true)?
+        let _ = store.disabled.set_disabled("/home", store.Toggleable.Skills, "ffmpeg", true)?
+        let d: store.disabled.Disabled = store.disabled.read_disabled("/home")
+        assert d.extensions.len() == 2u64 && d.extensions[0] == "cliamp" && d.extensions[1] == "web"
+        assert d.skills.len() == 1u64 && d.skills[0] == "ffmpeg"
+        assert store.disabled.is_disabled("/home", store.Toggleable.Extensions, "web")
+        assert !store.disabled.is_disabled("/home", store.Toggleable.Skills, "web")
+        let _ = store.disabled.set_disabled("/home", store.Toggleable.Extensions, "cliamp", false)?
+        let after: store.disabled.Disabled = store.disabled.read_disabled("/home")
+        assert after.extensions.len() == 1u64 && after.extensions[0] == "web"
+        let _ = store.disabled.set_disabled("/home", store.Toggleable.Extensions, "web", true)?
+        let after2: store.disabled.Disabled = store.disabled.read_disabled("/home")
+        assert after2.extensions.len() == 1u64 && after2.extensions[0] == "web"
+        std.sys.Fs.write_atomic("/home/.kinoko/disabled.json", "broken")?
+        let malformed: store.disabled.Disabled = store.disabled.read_disabled("/home")
+        assert malformed.extensions.len() == 0u64 && malformed.skills.len() == 0u64
+    }
+}

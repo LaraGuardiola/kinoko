@@ -1,0 +1,835 @@
+/// The live region: a few lines at the bottom repainted in place, ported 1-1 from render.ts.
+/// No alternate screen; only relative cursor moves for the region, absolute rows for the side
+/// column/rewrites. Methods return the bytes to write (no stored write callback); `now_ms` drives
+/// the ~30fps throttle.
+namespace kterm;
+
+const CLEAR_BELOW: str = "\u{1b}[J";
+const HIDE_CURSOR: str = "\u{1b}[?25l";
+const SHOW_CURSOR: str = "\u{1b}[?25h";
+const ERASE_LINE: str = "\u{1b}[K";
+const HISTORY: u64 = 2000u64;
+const SYNC_START: str = "\u{1b}[?2026h";
+const SYNC_END: str = "\u{1b}[?2026l";
+
+pub struct SideSpec {
+    /// 1-based screen column where the column starts (ends one before the last).
+    pub col: u64
+    /// Region rows above the input's rule the column runs beside.
+    pub upper: u64
+    /// Column rows for a height (at least `upper` entries; height is clamped to the length).
+    pub rows: Vec<str>
+    /// Changes whenever what the column shows does.
+    pub key: str
+    /// Columns printed text may take beside it.
+    pub text: u64
+}
+
+pub struct RenderState {
+    /// Rows of the live region, top to bottom, already styled.
+    pub lines: Vec<str> = []
+    /// Cursor position inside those rows, zero-based (screen column is col + 2).
+    pub row: u64 = 0
+    pub col: u64 = 0
+    pub side: Option<SideSpec> = .None
+}
+
+pub enum SourceKind {
+    None,
+    /// Redraw at a new width as `glyph` repeated `width` times (a solid band).
+    Fill { glyph: str },
+}
+
+@derive(Copy)
+struct SideDrawn { col: u64, height: u64 }
+
+@derive(Copy)
+struct Asked { row: u64, top: Option<u64> }
+
+struct PrintedImage { escape: str, rows: u64, gap: bool }
+
+struct Printed {
+    id: u64
+    lines: Vec<str>
+    source: SourceKind
+    row: u64
+    rows: u64
+    image: Option<PrintedImage>
+    key: Option<str>
+}
+
+struct RenderedPiece {
+    is_image: bool
+    lines: Vec<str>
+    escape: str
+    rows: u64
+    gap: bool
+    count: u64
+}
+
+pub struct Renderer {
+    pub columns: u64 = 80u64
+    pub rows: u64 = 24u64
+    pub min_interval_ms: u64 = 33u64
+    pub now_ms: u64 = 0u64
+    drawn: Vec<str> = []
+    cursor_row: u64 = 0u64
+    cursor_col: u64 = 0u64
+    painted_cols: Option<u64> = .None
+    last_at: u64 = 0u64
+    dirty: bool = false
+    state: RenderState = RenderState {}
+    top: Option<u64> = .None
+    side_drawn: Option<SideDrawn> = .None
+    painted_rows: Option<u64> = .None
+    asked: Option<Asked> = .None
+    history: Vec<Printed> = []
+    printed: Vec<str> = []
+    last_side_erased: bool = false
+    rows_out: u64 = 0u64
+    foreign_until: u64 = 0u64
+    whole: bool = true
+    blocks: std.Map<str, u64> = std.Map.new<str, u64>()
+    painted_text: Option<u64> = .None
+    next_id: u64 = 1u64
+}
+
+pub fn Renderer.new() -> Renderer { Renderer {} }
+
+pub fn Renderer.with_size(cols: u64, rows: u64) -> Renderer {
+    Renderer { columns: cols, rows }
+}
+
+pub fn Renderer.top(r: Renderer) -> Option<u64> { r.top }
+
+/// Asks the terminal where the cursor is (it answers CSI row;col R, see `position`).
+pub fn Renderer.request_position(mut r: Renderer) -> str {
+    r.asked = Option.Some(Asked { row: r.cursor_row, top: r.top })
+    "\u{1b}[6n"
+}
+
+/// The terminal's answer: the cursor was on the editor row, so the region starts that much above.
+pub fn Renderer.position(mut r: Renderer, screen_row: u64) {
+    let asked: Asked = match r.asked {
+        .Some(a) => a,
+        .None => Asked { row: r.cursor_row, top: r.top },
+    }
+    r.asked = Option.None
+    let moved: i64 = match (asked.top, r.top) {
+        (.Some(a), .Some(b)) => b.to_i64() - a.to_i64(),
+        _ => 0i64,
+    }
+    let raw: i64 = screen_row.to_i64() - asked.row.to_i64() + moved
+    let top: u64 = if raw < 1i64 { 1u64 } else { raw.to_u64() }
+    r.top = Option.Some(top)
+    r.dirty = true
+}
+
+/// What should be on screen now. Cheap: nothing is drawn until frame()/flush().
+pub fn Renderer.update(mut r: Renderer, state: RenderState) {
+    if same_state(r.state, state) { return }
+    r.state = clone_state(state)
+    r.dirty = true
+}
+
+priv fn clone_state(st: RenderState) -> RenderState {
+    let side: Option<SideSpec> = match st.side {
+        .Some(s) => Option.Some(SideSpec { col: s.col, upper: s.upper, rows: s.rows.clone(), key: s.key.clone(), text: s.text }),
+        .None => Option.None,
+    }
+    RenderState { lines: st.lines.clone(), row: st.row, col: st.col, side }
+}
+
+/// Repaints when changed and the throttle allows it. Returns Some(bytes) or None.
+pub fn Renderer.frame(mut r: Renderer, now_ms: u64) -> Option<str> {
+    r.now_ms = now_ms
+    if !r.dirty { return Option.None }
+    if now_ms >= r.last_at && now_ms - r.last_at < r.min_interval_ms { return Option.None }
+    Option.Some(r.flush())
+}
+
+/// Repaints now, ignoring the throttle.
+pub fn Renderer.flush(mut r: Renderer) -> str {
+    let width_changed: bool = r.painted_cols is .Some(pc) && (r.columns != pc)
+    let text_changed: bool = match r.painted_text {
+        .Some(pt) => r.text_width() != pt,
+        .None => false,
+    }
+    let rows_changed: bool = r.side_drawn is .Some(_) && r.painted_rows is .Some(pr) && r.rows != pr
+    if width_changed || text_changed || rows_changed {
+        return r.redraw()
+    }
+    let out: str = std.text.with_capacity(256u64 + r.state.lines.len() * 32u64)
+    out.push(SYNC_START)
+    out.push(r.erase_side())
+    out.push(r.move_to_top())
+    out.push(CLEAR_BELOW)
+    out.push(r.paint())
+    out.push(SYNC_END)
+    out
+}
+
+/// Draws printed history and the region again from their sources (a folding click / resize).
+pub fn Renderer.redraw_public(mut r: Renderer) -> str {
+    r.redraw()
+}
+
+/// Prints finished content above the live region, wrapping to the text width.
+pub fn Renderer.print_above(mut r: Renderer, text: str, key: Option<str>, source: SourceKind) -> str {
+    if text == "" { return "" }
+    let lines: Vec<str> = text.split("\n")
+    let tw: u64 = r.text_width()
+    let rows: Vec<str> = []
+    for i in 0..lines.len() {
+        let wrapped: Vec<str> = wrap_ansi(lines[i], tw)
+        for j in 0..wrapped.len() { rows.push(wrapped[j].clone()) }
+    }
+    let id: u64 = r.next_id
+    r.next_id += 1u64
+    let entry: Printed = Printed { id, lines: lines.clone(), source: clone_source(source), row: r.rows_out, rows: rows.len(), image: Option.None, key: key.clone() }
+    r.remember(move entry, key)
+    let body: str = std.text.with_capacity(text.len() + rows.len() * 4u64)
+    for i in 0..rows.len() {
+        if i > 0u64 { body.push("\r\n") }
+        body.push(" ")
+        body.push(rows[i])
+    }
+    r.keep_printed(rows)
+    let out: str = std.text.with_capacity(body.len() + 128u64)
+    out.push(SYNC_START)
+    out.push(r.erase_side())
+    out.push(r.move_to_top())
+    out.push(CLEAR_BELOW)
+    out.push(body)
+    out.push("\r\n")
+    if r.top is .Some(t) { r.top = Option.Some(t + r.history_rows_of_last()) }
+    r.drawn = []
+    r.cursor_row = 0u64
+    out.push(r.paint())
+    out.push(SYNC_END)
+    out
+}
+
+priv fn Renderer.history_rows_of_last(r: Renderer) -> u64 {
+    if r.history.len() == 0u64 { return 0u64 }
+    r.history[r.history.len() - 1u64].rows
+}
+
+/// Prints a finished picture above the live region; appends a position query when top is known.
+pub fn Renderer.print_image(mut r: Renderer, escape: str, rows: u64, gap: bool) -> str {
+    let taken: u64 = rows + if gap { 1u64 } else { 0u64 }
+    let id: u64 = r.next_id
+    r.next_id += 1u64
+    let entry: Printed = Printed {
+        id,
+        lines: [],
+        source: .None,
+        row: r.rows_out,
+        rows: taken,
+        image: Option.Some(PrintedImage { escape: escape.clone(), rows, gap }),
+        key: Option.None,
+    }
+    r.remember(move entry, Option.None)
+    let blanks: Vec<str> = []
+    for _i in 0..taken { blanks.push("") }
+    r.keep_printed(blanks)
+    let out: str = std.text.with_capacity(escape.len() + 128u64)
+    out.push(SYNC_START)
+    out.push(r.erase_side())
+    out.push(r.move_to_top())
+    out.push(CLEAR_BELOW)
+    if gap { out.push("\r\n") }
+    out.push(" ")
+    out.push(escape)
+    out.push("\r")
+    let had_top: bool = r.top is .Some(_)
+    if r.top is .Some(t) { r.top = Option.Some(t + taken) }
+    r.drawn = []
+    r.cursor_row = 0u64
+    out.push(r.paint())
+    out.push(SYNC_END)
+    if had_top { out.push("\u{1b}[6n") }
+    out
+}
+
+/// Wipes the screen and scrollback (/clear): region starts again at the top row.
+pub fn Renderer.clear(mut r: Renderer) -> str {
+    r.blocks.clear()
+    r.painted_text = Option.None
+    r.history = []
+    r.whole = true
+    r.printed = []
+    r.side_drawn = Option.None
+    r.last_side_erased = false
+    r.rows_out = 0u64
+    r.top = Option.Some(1u64)
+    r.drawn = []
+    r.cursor_row = 0u64
+    let out: str = std.text.with_capacity(128u64)
+    out.push(SYNC_START)
+    out.push(RESET)
+    out.push("\u{1b}[H\u{1b}[2J\u{1b}[3J")
+    out.push(r.paint())
+    out.push(SYNC_END)
+    out
+}
+
+/// Hands the screen to the shell: wipes region/side, leaves cursor visible where region started.
+pub fn Renderer.suspend(mut r: Renderer) -> str {
+    let out: str = std.text.with_capacity(128u64)
+    out.push(SYNC_START)
+    out.push(r.erase_side())
+    out.push(r.move_to_top())
+    out.push(CLEAR_BELOW)
+    out.push(SHOW_CURSOR)
+    out.push(SYNC_END)
+    r.drawn = []
+    r.cursor_row = 0u64
+    r.top = Option.None
+    out
+}
+
+/// The screen is back: paint the region at the cursor and ask where it is.
+pub fn Renderer.resume(mut r: Renderer) -> str {
+    r.foreign_until = r.rows_out + r.rows
+    r.whole = false
+    r.dirty = true
+    let out: str = r.flush()
+    let q: str = r.request_position()
+    let both: str = std.text.with_capacity(out.len() + q.len())
+    both.push(out)
+    both.push(q)
+    both
+}
+
+/// Leaves the cursor on a fresh row under the region before exit.
+pub fn Renderer.release(mut r: Renderer) -> str {
+    let erase: str = r.erase_side()
+    let down_i: i64 = r.drawn.len().to_i64() - 1i64 - r.cursor_row.to_i64()
+    let back: str = std.text.with_capacity(16u64)
+    if erase.len() == 0u64 {
+        if down_i > 0i64 {
+            back.push("\u{1b}[")
+            std.text.push_u64(mut back, down_i.to_u64())
+            back.push("B")
+        }
+    } else {
+        back.push("\u{1b}[")
+        std.text.push_u64(mut back, (r.top ?? 1u64) + r.drawn.len() - 1u64)
+        back.push(";1H")
+    }
+    let out: str = std.text.with_capacity(erase.len() + back.len() + 16u64)
+    out.push(erase)
+    out.push(back)
+    out.push("\r\n")
+    out.push(SHOW_CURSOR)
+    r.drawn = []
+    r.cursor_row = 0u64
+    out
+}
+
+/// What screen row `y` (1-based) shows, margin included; None until top is known or unwritten.
+pub fn Renderer.row_at(r: Renderer, y: u64) -> Option<str> {
+    let top: u64 = match r.top { .Some(t) => t, .None => return Option.None }
+    if y >= top {
+        let idx: u64 = y - top
+        if idx < r.drawn.len() {
+            let out: str = std.text.with_capacity(r.drawn[idx].len() + 1u64)
+            out.push(" ")
+            out.push(r.drawn[idx])
+            return Option.Some(out)
+        }
+        return Option.None
+    }
+    let back: u64 = top - y
+    if back == 0u64 || back > r.printed.len() { return Option.None }
+    Option.Some(r.printed[r.printed.len() - back].clone())
+}
+
+/// Key of the printed block under screen row y, or None for the region/unknown.
+pub fn Renderer.key_at(r: Renderer, y: u64) -> Option<str> {
+    let top: u64 = match r.top { .Some(t) => t, .None => return Option.None }
+    if y < 1u64 || y >= top { return Option.None }
+    let at_i: i64 = r.rows_out.to_i64() - top.to_i64() + y.to_i64()
+    if at_i < 0i64 { return Option.None }
+    let at: u64 = at_i.to_u64()
+    for i in 0..r.history.len() {
+        if at >= r.history[i].row && at < r.history[i].row + r.history[i].rows {
+            return r.history[i].key.clone()
+        }
+    }
+    Option.None
+}
+
+/// Rewrites a printed block in place, keeping its row count; returns bytes or None when off-screen.
+pub fn Renderer.rewrite(mut r: Renderer, key: str, text: str, source: SourceKind) -> Option<str> {
+    let idx_opt: Option<u64> = find_block(r, key)
+    let idx: u64 = match idx_opt { .Some(i) => i, .None => return Option.None }
+    let lines: Vec<str> = text.split("\n")
+    let width: u64 = r.text_width()
+    let mut_rows: Vec<str> = []
+    for i in 0..lines.len() {
+        let wrapped: Vec<str> = wrap_ansi(lines[i], width)
+        for j in 0..wrapped.len() { mut_rows.push(wrapped[j].clone()) }
+    }
+    let old_rows: u64 = r.history[idx].rows
+    if mut_rows.len() > old_rows {
+        mut_rows = []
+        for i in 0..lines.len() { mut_rows.push(cut(lines[i], width)) }
+    }
+    while mut_rows.len() < old_rows { mut_rows.push("") }
+    if mut_rows.len() > old_rows { truncate_rows(mut mut_rows, old_rows) }
+    // Update the history entry (lines/source) and the printed snapshot.
+    let old_row: u64 = r.history[idx].row
+    r.history[idx].lines = lines
+    r.history[idx].source = clone_source(source)
+    let at_i: i64 = r.printed.len().to_i64() - (r.rows_out.to_i64() - old_row.to_i64())
+    for i in 0..mut_rows.len() {
+        let p: i64 = at_i + i.to_i64()
+        if p >= 0i64 && p.to_u64() < r.printed.len() {
+            let cell: str = std.text.with_capacity(mut_rows[i].len() + 1u64)
+            cell.push(" ")
+            cell.push(mut_rows[i])
+            r.printed[p.to_u64()] = cell
+        }
+    }
+    let top: u64 = match r.top { .Some(t) => t, .None => return Option.None }
+    let delta_i: i64 = r.rows_out.to_i64() - old_row.to_i64()
+    let screen_i: i64 = top.to_i64() - delta_i
+    if screen_i < 1i64 { return Option.None }
+    let screen: u64 = screen_i.to_u64()
+    let out: str = std.text.with_capacity(128u64 + mut_rows.len() * (width + 16u64))
+    out.push("\u{1b}7")
+    for i in 0..mut_rows.len() {
+        let pad: u64 = if width > visible_length(mut_rows[i]) { width - visible_length(mut_rows[i]) } else { 0u64 }
+        out.push("\u{1b}[")
+        std.text.push_u64(mut out, screen + i)
+        out.push(";1H")
+        out.push(RESET)
+        out.push(" ")
+        out.push(mut_rows[i])
+        out.push(RESET)
+        for _p in 0..pad { out.push(" ") }
+    }
+    out.push("\u{1b}8")
+    let wrapped: str = std.text.with_capacity(out.len() + 32u64)
+    wrapped.push(SYNC_START)
+    wrapped.push(out)
+    wrapped.push(SYNC_END)
+    Option.Some(wrapped)
+}
+
+priv fn truncate_rows(mut rows: Vec<str>, n: u64) {
+    while rows.len() > n {
+        let _ = try { rows.pop()? } catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn find_block(r: Renderer, key: str) -> Option<u64> {
+    let id: u64 = match r.blocks.lookup(key) { .Some(v) => v, .None => return Option.None }
+    for i in 0..r.history.len() {
+        if r.history[i].id == id { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn Renderer.remember(mut r: Renderer, move entry: Printed, key: Option<str>) {
+    match key {
+        .Some(k) => r.blocks.insert(k.clone(), entry.id),
+        .None => (),
+    }
+    r.history.push(move entry)
+    let lines: u64 = 0u64
+    for i in 0..r.history.len() {
+        lines += r.history[i].lines.len()
+        if r.history[i].image is .Some(img) { lines += img.rows + if img.gap { 1u64 } else { 0u64 } }
+    }
+    let total: u64 = lines
+    if total > HISTORY && r.history.len() > 1u64 {
+        // Drop oldest entries until under HISTORY.
+        let kept: Vec<Printed> = []
+        let running: u64 = total
+        let drop_count: u64 = 0u64
+        for i in 0..r.history.len() - 1u64 {
+            let erows: u64 = r.history[i].lines.len() + match r.history[i].image {
+                .Some(img) => img.rows + if img.gap { 1u64 } else { 0u64 },
+                .None => 0u64,
+            }
+            if running - erows >= HISTORY && drop_count == i {
+                drop_count += 1u64
+            }
+        }
+        let _ = drop_count
+        for i in 0..r.history.len() {
+            if i < drop_count {
+                match r.history[i].key {
+                    .Some(k) => {
+                        let id_here: u64 = r.history[i].id
+                        if r.blocks.lookup(k) is .Some(id) && id == id_here { let _ = r.blocks.remove(k) }
+                    },
+                    .None => (),
+                }
+            } else {
+                kept.push(clone_printed(r.history[i]))
+            }
+        }
+        r.history = move kept
+        r.whole = false
+    }
+}
+
+priv fn Renderer.keep_printed(mut r: Renderer, rows: Vec<str>) {
+    r.rows_out += rows.len()
+    for i in 0..rows.len() {
+        let line: str = std.text.with_capacity(rows[i].len() + 1u64)
+        line.push(" ")
+        line.push(rows[i])
+        r.printed.push(line)
+    }
+    if r.printed.len() > 500u64 {
+        let extra: u64 = r.printed.len() - 500u64
+        let next: Vec<str> = []
+        for i in extra..r.printed.len() { next.push(r.printed[i].clone()) }
+        r.printed = move next
+    }
+}
+
+priv fn Renderer.text_width(r: Renderer) -> u64 {
+    match r.state.side {
+        .Some(s) => if s.text > 1u64 { s.text } else { 1u64 },
+        .None => if r.columns > 2u64 { r.columns - 2u64 } else { 1u64 },
+    }
+}
+
+priv fn Renderer.erase_side(mut r: Renderer) -> str {
+    let drawn: Option<SideDrawn> = r.side_drawn
+    r.side_drawn = Option.None
+    match drawn {
+        .None => "",
+        .Some(d) => {
+            let out: str = std.text.with_capacity(64u64 + d.height * 16u64)
+            out.push(RESET)
+            for row in 1u64..(d.height + 1u64) {
+                out.push("\u{1b}[")
+                std.text.push_u64(mut out, row)
+                out.push(";")
+                std.text.push_u64(mut out, d.col)
+                out.push("H")
+                out.push(ERASE_LINE)
+            }
+            r.last_side_erased = true
+            out.push("\u{1b}[")
+            std.text.push_u64(mut out, r.top ?? 1u64)
+            out.push(";1H")
+            out
+        },
+    }
+}
+
+priv fn Renderer.redraw(mut r: Renderer) -> str {
+    r.side_drawn = Option.None
+    r.foreign_until = 0u64
+    let state_lines: u64 = r.state.lines.len()
+    let room: u64 = if r.rows > state_lines { r.rows - state_lines } else { 0u64 }
+    let width: u64 = r.text_width()
+    let pieces: Vec<RenderedPiece> = []
+    for i in 0..r.history.len() {
+        let img_opt: Option<PrintedImage> = match r.history[i].image {
+            .Some(img) => Option.Some(PrintedImage { escape: img.escape.clone(), rows: img.rows, gap: img.gap }),
+            .None => Option.None,
+        }
+        match img_opt {
+            .Some(img) => {
+                let count: u64 = img.rows + if img.gap { 1u64 } else { 0u64 }
+                r.history[i].rows = count
+                pieces.push(RenderedPiece { is_image: true, lines: [], escape: img.escape, rows: img.rows, gap: img.gap, count })
+            },
+            .None => {
+                let src: SourceKind = clone_source(r.history[i].source)
+                let lines: Vec<str> = match src {
+                    .Fill { glyph } => {
+                        let filled: str = repeat_glyph(glyph, width)
+                        let ls: Vec<str> = filled.split("\n")
+                        r.history[i].lines = ls.clone()
+                        ls
+                    },
+                    .None => r.history[i].lines.clone(),
+                }
+                let wrapped: Vec<str> = []
+                for j in 0..lines.len() {
+                    let ws: Vec<str> = wrap_ansi(lines[j], width)
+                    for k in 0..ws.len() { wrapped.push(ws[k].clone()) }
+                }
+                r.history[i].rows = wrapped.len()
+                pieces.push(RenderedPiece { is_image: false, lines: wrapped.clone(), escape: "", rows: 0u64, gap: false, count: wrapped.len() })
+            },
+        }
+    }
+    let total_rows: u64 = 0u64
+    for i in 0..pieces.len() { total_rows += pieces[i].count }
+    let whole: bool = r.whole
+    let mut_visible: Vec<RenderedPiece> = clone_pieces(pieces)
+    if !whole {
+        let kept_rev: Vec<RenderedPiece> = []
+        let used: u64 = 0u64
+        let i: i64 = pieces.len().to_i64() - 1i64
+        let stop: bool = false
+        while i >= 0i64 && !stop {
+            let piece: RenderedPiece = clone_piece(pieces[i.to_u64()])
+            let left: u64 = if room > used { room - used } else { 0u64 }
+            if piece.count <= left {
+                used += piece.count
+                kept_rev.push(piece)
+            } else if !piece.is_image && left > 0u64 {
+                let start: u64 = if piece.lines.len() > left { piece.lines.len() - left } else { 0u64 }
+                let lines: Vec<str> = []
+                for j in start..piece.lines.len() { lines.push(piece.lines[j].clone()) }
+                let count: u64 = lines.len()
+                used += count
+                kept_rev.push(RenderedPiece { is_image: false, lines, escape: "", rows: 0u64, gap: false, count })
+                stop = true
+            } else {
+                stop = true
+            }
+            i -= 1i64
+        }
+        let kept: Vec<RenderedPiece> = []
+        let k: u64 = kept_rev.len()
+        while k > 0u64 {
+            kept.push(clone_piece(kept_rev[k - 1u64]))
+            k -= 1u64
+        }
+        mut_visible = move kept
+    }
+    let visible: Vec<RenderedPiece> = move mut_visible
+    let visible_rows: u64 = 0u64
+    for i in 0..visible.len() { visible_rows += visible[i].count }
+    let mut_before: i64 = r.rows_out.to_i64() - (total_rows.to_i64() - visible_rows.to_i64())
+    for i in 0..r.history.len() {
+        r.history[i].row = if mut_before < 0i64 { 0u64 } else { mut_before.to_u64() }
+        mut_before += r.history[i].rows.to_i64()
+    }
+    let body: str = std.text.with_capacity(256u64)
+    r.printed = []
+    for i in 0..visible.len() {
+        let p: RenderedPiece = visible[i]
+        if !p.is_image {
+            for j in 0..p.lines.len() {
+                body.push(" ")
+                body.push(p.lines[j])
+                body.push("\r\n")
+                let line: str = std.text.with_capacity(p.lines[j].len() + 1u64)
+                line.push(" ")
+                line.push(p.lines[j])
+                r.printed.push(line)
+            }
+        } else {
+            if p.gap {
+                body.push("\r\n")
+                r.printed.push("")
+            }
+            body.push(" ")
+            body.push(p.escape)
+            body.push("\r")
+            for _k in 0..p.rows { r.printed.push("") }
+        }
+    }
+    if r.printed.len() > 500u64 {
+        let extra: u64 = r.printed.len() - 500u64
+        let next: Vec<str> = []
+        for i in extra..r.printed.len() { next.push(r.printed[i].clone()) }
+        r.printed = move next
+    }
+    r.rows_out += visible_rows
+    r.top = Option.Some(visible_rows + 1u64)
+    r.drawn = []
+    r.cursor_row = 0u64
+    let out: str = std.text.with_capacity(body.len() + 128u64)
+    out.push(SYNC_START)
+    out.push(RESET)
+    out.push("\u{1b}[H\u{1b}[2J")
+    if whole { out.push("\u{1b}[3J") }
+    out.push(body)
+    out.push(r.paint())
+    out.push(SYNC_END)
+    out
+}
+
+priv fn clone_printed(p: Printed) -> Printed {
+    Printed {
+        id: p.id,
+        lines: p.lines.clone(),
+        source: clone_source(p.source),
+        row: p.row,
+        rows: p.rows,
+        image: match p.image {
+            .Some(img) => Option.Some(PrintedImage { escape: img.escape.clone(), rows: img.rows, gap: img.gap }),
+            .None => Option.None,
+        },
+        key: p.key.clone(),
+    }
+}
+
+priv fn clone_pieces(ps: Vec<RenderedPiece>) -> Vec<RenderedPiece> {
+    let out: Vec<RenderedPiece> = []
+    for i in 0..ps.len() { out.push(clone_piece(ps[i])) }
+    out
+}
+
+priv fn clone_piece(p: RenderedPiece) -> RenderedPiece {
+    RenderedPiece { is_image: p.is_image, lines: p.lines.clone(), escape: p.escape.clone(), rows: p.rows, gap: p.gap, count: p.count }
+}
+
+priv fn clone_source(s: SourceKind) -> SourceKind {
+    match s {
+        .None => .None,
+        .Fill { glyph } => .Fill { glyph: glyph.clone() },
+    }
+}
+
+priv fn repeat_glyph(glyph: str, n: u64) -> str {
+    let out: str = std.text.with_capacity(glyph.len() * n)
+    for _i in 0..n { out.push(glyph) }
+    out
+}
+
+priv fn Renderer.move_to_top(mut r: Renderer) -> str {
+    if r.last_side_erased {
+        r.last_side_erased = false
+        return "\r"
+    }
+    let shrunk: bool = match r.painted_cols {
+        .Some(pc) => r.columns < pc,
+        .None => false,
+    }
+    let up: u64 = if shrunk {
+        reflowed_up(r.drawn.clone(), r.cursor_row, r.cursor_col, r.columns)
+    } else {
+        r.cursor_row
+    }
+    let out: str = std.text.with_capacity(16u64)
+    if up > 0u64 {
+        out.push("\u{1b}[")
+        std.text.push_u64(mut out, up)
+        out.push("A")
+    }
+    out.push("\r")
+    out
+}
+
+priv fn Renderer.paint(mut r: Renderer) -> str {
+    let lines: Vec<str> = r.state.lines.clone()
+    let row: u64 = r.state.row
+    let col: u64 = r.state.col
+    r.dirty = false
+    r.last_side_erased = false
+    r.last_at = r.now_ms
+    r.drawn = lines.clone()
+    r.cursor_row = 0u64
+    r.cursor_col = 0u64
+    r.painted_cols = Option.Some(r.columns)
+    r.painted_text = Option.Some(r.text_width())
+    r.painted_rows = Option.Some(r.rows)
+    if lines.len() == 0u64 { return "" }
+    let out: str = std.text.with_capacity(128u64 + lines.len() * 32u64)
+    for i in 0..lines.len() {
+        if i > 0u64 { out.push("\r\n") }
+        out.push(" ")
+        out.push(lines[i])
+    }
+    match r.top {
+        .Some(t) => {
+            let max_top: u64 = if r.rows > lines.len() { r.rows - lines.len() + 1u64 } else { 1u64 }
+            let clamped: u64 = std.num.min<u64>(t, max_top)
+            r.top = Option.Some(if clamped < 1u64 { 1u64 } else { clamped })
+        },
+        .None => (),
+    }
+    let side_opt: Option<SideSpec> = match r.state.side {
+        .Some(s) => Option.Some(SideSpec { col: s.col, upper: s.upper, rows: s.rows.clone(), key: s.key.clone(), text: s.text }),
+        .None => Option.None,
+    }
+    match (side_opt, r.top) {
+        (.Some(side), .Some(top)) if r.rows_out >= r.foreign_until => {
+            let height: u64 = top - 1u64 + side.upper
+            if height > 0u64 {
+                for i in 0..height {
+                    let rline: str = if i < side.rows.len() { side.rows[i].clone() } else { "" }
+                    out.push("\u{1b}[")
+                    std.text.push_u64(mut out, i + 1u64)
+                    out.push(";")
+                    std.text.push_u64(mut out, side.col)
+                    out.push("H")
+                    out.push(rline)
+                }
+                r.side_drawn = Option.Some(SideDrawn { col: side.col, height })
+            }
+            out.push("\u{1b}[")
+            std.text.push_u64(mut out, top + row)
+            out.push(";")
+            std.text.push_u64(mut out, col + 2u64)
+            out.push("H")
+            r.cursor_row = row
+            r.cursor_col = col
+            out
+        },
+        _ => {
+            let up: u64 = if lines.len() > 1u64 + row { lines.len() - 1u64 - row } else { 0u64 }
+            if up > 0u64 {
+                out.push("\u{1b}[")
+                std.text.push_u64(mut out, up)
+                out.push("A")
+            }
+            out.push("\u{1b}[")
+            std.text.push_u64(mut out, col + 2u64)
+            out.push("G")
+            r.cursor_row = row
+            r.cursor_col = col
+            out
+        },
+    }
+}
+
+pub fn reflowed_up(drawn: Vec<str>, row: u64, col: u64, cols: u64) -> u64 {
+    let width: u64 = if cols < 1u64 { 1u64 } else { cols }
+    let above: u64 = 0u64
+    for i in 0..std.num.min<u64>(row, drawn.len()) {
+        let total: u64 = visible_length(drawn[i]) + 1u64
+        let wrapped: u64 = (total + width - 1u64) / width
+        above += if wrapped < 1u64 { 1u64 } else { wrapped }
+    }
+    above + (col + 1u64) / width
+}
+
+priv fn same_state(a: RenderState, b: RenderState) -> bool {
+    let side_same: bool = match (a.side, b.side) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x.key == y.key && x.col == y.col,
+        _ => false,
+    }
+    if !side_same || a.row != b.row || a.col != b.col || a.lines.len() != b.lines.len() { return false }
+    for i in 0..a.lines.len() {
+        if a.lines[i] != b.lines[i] { return false }
+    }
+    true
+}
+
+priv fn cut(line: str, width: u64) -> str {
+    if visible_length(line) <= width { return line.clone() }
+    let pieces: Vec<str> = wrap_ansi(line, if width > 1u64 { width - 1u64 } else { 1u64 })
+    let first: str = if pieces.len() > 0u64 { pieces[0].clone() } else { "" }
+    first.push("…")
+    first
+}
+
+/// Cursor helpers, used by the demo.
+pub fn ansi_hide() -> str { HIDE_CURSOR }
+pub fn ansi_show() -> str { SHOW_CURSOR }
+pub fn ansi_clear_screen() -> str { "\u{1b}[2J\u{1b}[H" }
+
+/// SGR mouse reporting: motion (1003) for hover and clicks (1006) for coordinates.
+pub fn mouse_enable() -> str { "\u{1b}[?1000h\u{1b}[?1002h\u{1b}[?1003h\u{1b}[?1006h" }
+pub fn mouse_disable() -> str { "\u{1b}[?1003l\u{1b}[?1006l" }
+/// Kitty keyboard protocol push/pop (level 1 disambiguates Esc/modified keys).
+pub fn kitty_enable() -> str { "\u{1b}[>1u" }
+pub fn kitty_disable() -> str { "\u{1b}[<u" }

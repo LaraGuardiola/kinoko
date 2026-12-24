@@ -1,0 +1,98 @@
+/// System prompt: fixed persona first, then the discovered context (prompt.ts).
+namespace agent
+
+pub const PERSONA_1: str = "You are Kinoko, a coding agent working in the user's terminal."
+pub const PERSONA_2: str = "You act, you do not advise: make the change, then report what you did in one short paragraph."
+pub const PERSONA_3: str = "Guidelines:"
+pub const PERSONA_4: str = "- Explore before you edit: read the files you are about to change and the code around them."
+pub const PERSONA_5: str = "- Independent calls go in one reply (several files to write or read): one at a time only when the next needs this one's result."
+pub const PERSONA_6: str = "- Smallest change that does the job. No drive-by refactors, no unrequested files."
+pub const PERSONA_7: str = "- Say what you found when something contradicts the task, then continue with the best assumption."
+pub const PERSONA_8: str = "- Files change only through your tools or the user. If a file is not what you remember, your memory is wrong: trust the tool result."
+pub const PERSONA_9: str = "- Stop when the task is done. Do not invent follow-up work."
+
+pub const PERSONA_LINES: u64 = 10
+
+pub struct PromptInput {
+    pub cwd: str,
+    pub model: str,
+    pub date: str,
+    pub tools: Vec<core.ToolSpec> = [],
+    pub context: Vec<ContextFile> = [],
+    pub skills: Vec<SkillEntry> = [],
+    pub system: Option<str> = .None,
+}
+
+pub fn persona_text() -> str {
+    "${PERSONA_1}\n${PERSONA_2}\n\n${PERSONA_3}\n${PERSONA_4}\n${PERSONA_5}\n${PERSONA_6}\n${PERSONA_7}\n${PERSONA_8}\n${PERSONA_9}"
+}
+
+pub fn persona_lines() -> u64 {
+    PERSONA_LINES
+}
+
+/// A model id as people read it: last path component, file type and shard suffix removed.
+pub fn model_name(id: str) -> str {
+    let n: u64 = id.len()
+    let start: u64 = 0u64
+    for i in 0..n {
+        let b: u8 = id.byte(i)
+        if b == '/' || b == '\\' { start = i + 1u64 }
+    }
+    let file: str = if start < n { id[start..n].clone() } else { id.clone() }
+    let lower: str = std.text.lower(file)
+    let out: str = file.clone()
+    let exts: Vec<str> = [".gguf", ".safetensors", ".bin", ".pt", ".onnx"]
+    for ext in exts {
+        if lower.ends_with(ext) && out.len() >= ext.len() {
+            out = out[0u64..out.len() - ext.len()].clone()
+            break
+        }
+    }
+    // Shard suffix: -\d{5}-of-\d{5}$ (15 chars)
+    let suffix_len: u64 = 15u64
+    if out.len() > suffix_len {
+        let cand: str = out[out.len() - suffix_len..out.len()].clone()
+        let all_digits: bool = cand.byte(0u64) == '-'
+            && cand.byte(6u64) == '-' && cand.byte(7u64) == 'o' && cand.byte(8u64) == 'f' && cand.byte(9u64) == '-'
+        for idx in 1u64..6u64 {
+            let b: u8 = cand.byte(idx)
+            if b < 48u8 || b > 57u8 { all_digits = false }
+        }
+        for idx in 10u64..15u64 {
+            let b: u8 = cand.byte(idx)
+            if b < 48u8 || b > 57u8 { all_digits = false }
+        }
+        if all_digits {
+            out = out[0u64..out.len() - suffix_len].clone()
+        }
+    }
+    out
+}
+
+pub fn build_system_prompt(input: PromptInput) -> str {
+    let blocks: Vec<str> = Vec.new<str>()
+    blocks.push(persona_text())
+    let tools_text: str = if input.tools.len() == 0u64 {
+        "none"
+    } else {
+        let names: Vec<str> = Vec.with_capacity(input.tools.len())
+        for i in 0..input.tools.len() {
+            if input.tools.get_view(i) is .Some(t) { names.push(t.name.clone()) }
+        }
+        std.text.join(names, ", ")
+    }
+    blocks.push("Tools: ${tools_text}.")
+    let sys_part: str = match input.system {
+        .Some(s) => if s.len() > 0u64 { "\nSystem: ${s}" } else { "" },
+        .None => "",
+    }
+    blocks.push("Date: ${input.date}\nModel: ${model_name(input.model)} (Kinoko is the harness, this is the model)\nWorking directory: ${input.cwd}${sys_part}")
+    let ctx: str = render_context(input.context)
+    if ctx.len() > 0u64 { blocks.push(ctx) }
+    let skills: str = render_skills(input.skills)
+    if skills.len() > 0u64 {
+        blocks.push("${skills}\nLoad a skill body with read only when its description matches the task.")
+    }
+    std.text.join(blocks, "\n\n")
+}

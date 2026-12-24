@@ -1,0 +1,358 @@
+/// Kinoko's interactive TUI entry API for root main.
+///
+/// `run_tui(opts)` starts raw mode (no alternate screen), draws the startup panel, runs the
+/// 33 ms live-region loop, dispatches AgentEvents from `TuiHost` into `App` and sends the App's
+/// commands back to `TuiHost`, and returns 0 when the user quits (or 1 on a terminal I/O error).
+/// The host layer owns the concrete Agent/store/shell; the TUI never owns loop internals.
+namespace tui
+
+const TUI_TICK_NS: u64 = 33_000_000u64
+const TUI_POLL_TOKEN: u64 = 1u64
+
+priv fn write_all(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Stdio.write_out(text)?
+}
+
+priv fn write_best(text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(text)?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn release_fd(move fd: std.os.Fd) {
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn stop_term(mut term: kterm.Term, fd: std.os.Fd) needs { std.sys.Tty, std.sys.Stdio } {
+    try {
+        kterm.Term.stop(mut term, fd)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("kinoko: failed to restore terminal"),
+    }
+}
+
+priv fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll, std.sys.Stdio } {
+    try {
+        std.sys.Poll.close(mut p)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("kinoko: failed to close poller"),
+    }
+}
+
+priv fn drain_writes(mut app: App) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let writes: Vec<str> = app.take_writes()
+    for i in 0..writes.len() {
+        write_all(writes[i].clone())?
+    }
+}
+
+/// Headless initialization variant: build the App state without touching the terminal.
+pub fn run_tui_state(move opts: TuiOptions) -> App {
+    App.new(opts)
+}
+
+priv fn refresh_caps(mut app: App) needs { TuiHost } {
+    let fresh: str = TuiHost.capabilities()
+    if fresh != "" { app.capabilities_refresh(fresh) }
+}
+
+priv fn dispatch_command(mut app: App, cmd: TuiCommand, now_ms: u64, mut term: kterm.Term, fd: std.os.Fd) needs { TuiHost, std.sys.Stdio, std.sys.Tty, render.FenceHooks } fails { std.sys.IoError } {
+    match cmd {
+        .Prompt { text, images } => TuiHost.prompt(text, images),
+        .Steer { text, images } => TuiHost.steer(text, images),
+        .FollowUp { text, images } => TuiHost.follow_up(text, images),
+        .Abort => TuiHost.abort(),
+        .UnqueueLast => {
+            let texts: Vec<str> = TuiHost.unqueue(true)
+            let _ = texts
+        },
+        .UnqueueAll => {
+            let texts: Vec<str> = TuiHost.unqueue(false)
+            let _ = texts
+        },
+        .SendNow => TuiHost.send_now(),
+        .Approve { id, allow, remember } => TuiHost.approve(id, allow, remember),
+        .CompactNow => {
+            let ok: bool = TuiHost.compact_now()
+            app.on_compact_result(ok)
+        },
+        .SetThinking { effort, budget } => TuiHost.set_thinking(effort, budget),
+        .Fork => {
+            let note: str = TuiHost.fork()
+            app.on_fork_note(note)
+        },
+        .NewSession { } => {
+            let info: HostSession = TuiHost.new_session()
+            app.on_session_started(info)
+        },
+        .LoadSession { path } => {
+            let info: HostSession = TuiHost.load_session(path)
+            app.on_session_resumed(info)
+        },
+        .HandOver { command } => {
+            drain_writes(mut app)?
+            // Leave raw mode for the user's shell, then take the terminal back and repaint.
+            kterm.Term.stop(mut term, fd)?
+            let code: i32 = TuiHost.hand_over(command)
+            kterm.Term.start(mut term, fd)?
+            if kterm.Term.resize(mut term, fd) {
+                app.resize(term.cols, term.rows)
+            }
+            app.finish_shell(code)
+        },
+        .Copy { text } => TuiHost.copy(text),
+        .RefreshPlace => {
+            let place: str = TuiHost.update_place()
+            if place != "" { app.set_place(place) }
+        },
+        .RefreshSide => {
+            match TuiHost.side_changes() {
+                .Some(tree) => app.set_side_changes(.Some(tree.files), tree.head),
+                .None => app.set_side_changes(.None, .None),
+            }
+        },
+        .UseModel { entry } => TuiHost.use_model(entry),
+        .SaveModel { entry } => {
+            let saved: Vec<core.SavedModel> = TuiHost.save_model(entry)
+            app.set_saved_models(saved)
+        },
+        .RemoveModel { entry } => {
+            let saved: Vec<core.SavedModel> = TuiHost.remove_model(entry)
+            app.set_saved_models(saved)
+        },
+        .DefaultModel { entry } => {
+            let saved: Vec<core.SavedModel> = TuiHost.default_model(entry)
+            app.set_saved_models(saved)
+        },
+        .DiscoverModels { base_url, api_key } => {
+            let outcome: DiscoverOutcome = TuiHost.discover(base_url.clone(), api_key)
+            app.set_discovered_models(base_url, outcome.served, outcome.reachable)
+        },
+        .CatalogChange { kind, name, action } => {
+            let note: str = TuiHost.catalog_change(kind, name, action)
+            if note != "" {
+                app.marker.inform(note, .None, now_ms)
+                app.render()
+            }
+            refresh_caps(mut app)
+            app.set_extension_commands(TuiHost.extension_commands())
+            TuiHost.catalog_load(kind)
+        },
+        .CatalogLoad { kind } => TuiHost.catalog_load(kind),
+        .LoadIntegrations => {
+            let state: IntegrationsState = TuiHost.integrations_state()
+            app.apply_integrations_state(state)
+        },
+        .ApplyProfile { name } => {
+            let note: str = TuiHost.apply_profile(name.clone())
+            app.on_profile_note(name, note)
+            refresh_caps(mut app)
+            app.set_extension_commands(TuiHost.extension_commands())
+        },
+        .ExtensionKey { key } => TuiHost.extension_key(key),
+        .ExtensionInterrupt => TuiHost.extension_interrupt(),
+        .RunExtensionCommand { name, args } => {
+            let answer: str = TuiHost.run_extension(name.clone(), args)
+            app.set_extension_answer(name, answer)
+        },
+        .SaveHistory { text } => TuiHost.save_history(text),
+        .PasteImage => {
+            let res: kterm.ImageResult = TuiHost.paste_image()
+            app.on_clipboard_image(res)
+        },
+        .StopJob { id } => TuiHost.stop_job(id),
+        .TelegramToken { token } => {
+            let note: str = TuiHost.telegram_token(token)
+            app.telegram_paired = true
+            app.telegram_on = true
+            if note != "" {
+                app.marker.inform(note, .None, now_ms)
+                app.render()
+            }
+        },
+        .TelegramToggle { key, on } => { TuiHost.telegram_toggle(key, on); refresh_caps(mut app) },
+        .TelegramDisconnect => {
+            TuiHost.telegram_disconnect()
+            app.telegram_paired = false
+            app.telegram_on = false
+            refresh_caps(mut app)
+        },
+        .RequestFiles { dir } => {
+            let entries: Vec<FileEntry> = TuiHost.list_files(dir)
+            app.files.set_entries(entries)
+            app.render()
+        },
+        .Quit => (),
+    }
+}
+
+priv fn run_loop(fd: std.os.Fd, mut term: kterm.Term, mut poller: std.sys.Poller, mut app: App)
+    needs { TuiHost, std.sys.Tty, std.sys.Stdio, std.sys.Poll, render.FenceHooks }
+    fails { std.sys.IoError }
+{
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.sys.READ_SPARE)
+    let mut_next_tick: u64 = std.perf.now_ns() + TUI_TICK_NS
+    let mut_next_stats: u64 = std.perf.now_ns() + 1_000_000_000u64
+    while !app.quit {
+        let min_wait_ns: u64 = std.perf.now_ns()
+        let deadline: u64 = if mut_next_tick < mut_next_stats { mut_next_tick } else { mut_next_stats }
+        let wait_ns: Option<u64> = .Some(if deadline > min_wait_ns { deadline - min_wait_ns } else { 0u64 })
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, wait_ns)?
+        if ready > 0u64 {
+            chunk.clear()
+            let got: u64 = std.sys.Stdio.read_in(mut chunk)?
+            if got == 0u64 {
+                app.quit = true
+                break
+            }
+            let bytes: [u8] = chunk.view_of()
+            app.feed_bytes(bytes[0u64..got])
+        }
+        let now_ns: u64 = std.perf.now_ns()
+        if now_ns >= mut_next_tick {
+            mut_next_tick = now_ns + TUI_TICK_NS
+            if kterm.Term.resize(mut term, fd) {
+                app.resize(term.cols, term.rows)
+            }
+            app.poll_keys()
+            let events_now: Vec<core.AgentEvent> = TuiHost.poll_events()
+            for i in 0..events_now.len() {
+                app.on_event(events_now[i].clone())
+            }
+            let now_ms: u64 = TuiHost.now_ms()
+            app.extension_status(TuiHost.extension_status())
+            match TuiHost.catalog_take() {
+                .Some(listing) => app.set_catalog(listing.kind, listing.repo, listing.entries, listing.error, listing.loading),
+                .None => (),
+            }
+            app.tick(now_ms)
+            let cmds: Vec<TuiCommand> = app.take_commands()
+            for i in 0..cmds.len() {
+                let cmd: TuiCommand = cmds[i].clone()
+                dispatch_command(mut app, cmd, now_ms, mut term, fd)?
+                if app.quit { break }
+            }
+            if now_ns >= mut_next_stats {
+                mut_next_stats = now_ns + 1_000_000_000u64
+                let stats: Option<BackendStats> = TuiHost.backend_stats()
+                app.set_backend_stats(stats)
+            }
+            app.render()
+            drain_writes(mut app)?
+        } else {
+            // events may still have arrived from a prompt running in the host
+            let events_now: Vec<core.AgentEvent> = TuiHost.poll_events()
+            if events_now.len() > 0u64 {
+                for i in 0..events_now.len() {
+                    app.on_event(events_now[i].clone())
+                }
+                app.extension_status(TuiHost.extension_status())
+                match TuiHost.catalog_take() {
+                    .Some(listing) => app.set_catalog(listing.kind, listing.repo, listing.entries, listing.error, listing.loading),
+                    .None => (),
+                }
+                let cmds: Vec<TuiCommand> = app.take_commands()
+                for i in 0..cmds.len() {
+                    let cmd: TuiCommand = cmds[i].clone()
+                    dispatch_command(mut app, cmd, TuiHost.now_ms(), mut term, fd)?
+                    if app.quit { break }
+                }
+                app.render()
+                drain_writes(mut app)?
+            }
+        }
+    }
+    drain_writes(mut app)?
+}
+
+/// Interactive entry point for root main. Starts raw mode (no alternate screen), renders the
+/// startup panel + optional resumed transcript, loops at 33 ms while polling stdin and the host's
+/// AgentEvents, and restores the terminal on quit. Returns 0 on a clean quit, 1 on terminal error.
+pub fn run_tui(move opts: TuiOptions) -> u8 needs { TuiHost, TuiHub, std.sys.Tty, std.sys.Stdio, std.sys.Poll, render.FenceHooks } {
+    let startup_text: str = startup_panel(StartupParts {
+        version: opts.version.clone(),
+        profile: opts.profile.clone(),
+        tagline: opts.tagline.clone(),
+        face: opts.face.clone(),
+        context: opts.context.clone(),
+        skills: opts.skills.clone(),
+        extensions: opts.extensions.clone(),
+        integrations: opts.integrations.clone(),
+    })
+    let resumed: bool = opts.resumed
+    let link_hub: bool = opts.link_hub
+    let session_id: str = opts.session_id.clone()
+    let socket_hint: str = if opts.home != "" {
+        std.path.join(opts.home.clone(), "serve.sock")
+    } else { "" }
+    let cwd: str = opts.cwd.clone()
+    let model: str = opts.model.clone()
+    let app: App = App.new(move opts)
+    app.startup_panel_text = startup_text
+    let rc: u8 = try {
+        run_interactive(mut app, RunContext { resumed, link_hub, session_id, socket_hint, cwd, model })?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+    rc
+}
+
+pub struct RunContext {
+    pub resumed: bool
+    pub link_hub: bool
+    pub session_id: str
+    pub socket_hint: str
+    pub cwd: str
+    pub model: str
+}
+
+priv fn run_interactive(mut app: App, ctx: RunContext)
+    needs { TuiHost, TuiHub, std.sys.Tty, std.sys.Stdio, std.sys.Poll, render.FenceHooks }
+    fails { std.sys.IoError }
+{
+    let stdin: std.os.Fd = std.os.from_raw(0)
+    defer release_fd(move stdin)
+    let term: kterm.Term = kterm.Term.new()
+    kterm.Term.start(mut term, stdin)?
+    defer stop_term(mut term, stdin)
+    let (cols, rows) = kterm.term_size(stdin)
+    app.resize(cols, rows)
+    write_best(kterm.mouse_enable())
+    write_best(kterm.ansi_clear_screen())
+    write_best(kterm.ansi_hide())
+    write_best("\n")
+    let panel: str = app.startup_panel_text.clone()
+    app.intro(panel, false)
+    app.no_model_hint()
+    let served: Vec<str> = TuiHost.models()
+    app.check_model(served)
+    if ctx.resumed && app.session_id != "" {
+        let messages: Vec<core.Message> = TuiHost.messages()
+        app.replay(messages, "resumed session ${app.session_id}")
+    }
+    app.set_extension_commands(TuiHost.extension_commands())
+    app.locate()
+    if ctx.link_hub {
+        let linked: bool = TuiHub.link(HubLinkInfo { socket: ctx.socket_hint.clone(), cwd: ctx.cwd.clone(), model: ctx.model.clone(), session_id: ctx.session_id.clone() })
+        let _ = linked
+    }
+    drain_writes(mut app)?
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    defer close_poller(mut poller)
+    std.sys.Poll.register(mut poller, 0i32, std.sys.Token { raw: TUI_POLL_TOKEN }, std.sys.Interest.of(.Readable))?
+    run_loop(stdin, mut term, mut poller, mut app)?
+    // farewell after the screen is restored by defer; write now before stopping raw? stop is deferred.
+    let bye: str = TuiHost.farewell()
+    if bye != "" { write_best(bye) }
+    let _ = std.sys.Stdio.write_out(kterm.STOP_SEQUENCE)?
+}
+
+pub fn main() -> u8 needs { TuiHost, TuiHub, std.sys.Tty, std.sys.Stdio, std.sys.Poll, std.sys.Env, render.FenceHooks } {
+    if std.sys.Env.var("KINOKO_TUI_SURFACE") is .Some(_) { let _ = wire_surface() }
+    run_tui(TuiOptions {})
+}

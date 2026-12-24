@@ -1,0 +1,31 @@
+/// Helpers mirroring src/main.ts prompt/date/system and skill-note construction.
+namespace agent
+
+/// YYYY-MM-DD of a session's creation time in UTC (main.ts' session date).
+pub fn session_date(created_ms: i64) -> str {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: created_ms * 1_000_000i64 }
+    let dt: std.time.DateTime = std.time.utc(ts)
+    std.time.format_civil(dt, "%F")
+}
+
+/// `Linux; runtime: ...; the bash tool runs sh (POSIX shell)`.
+pub fn system_line(runtime: str, shell_name: str) -> str {
+    let os_name: str = match std.os.target() {
+        .Linux => "Linux",
+        .MacOs => "macOS",
+        .Windows => "Windows",
+        .Wasm => "Wasm",
+    }
+    "${os_name}; runtime: ${runtime}; the bash tool runs ${shell_name}"
+}
+
+/// The note main.ts queues when a skill is installed or updated.
+pub fn skill_available_note(path: str, name: str, description: str) -> str {
+    "A skill is now available (installed or updated), read its file when a task matches:\n<skill path=\"${path}\" name=\"${name}\">${description}</skill>"
+}
+
+/// The note main.ts queues when a skill is removed or switched off.
+pub fn skill_gone_note(name: str, removed: bool) -> str {
+    let how: str = if removed { "removed" } else { "switched off" }
+    "The skill ${name} was ${how}: do not use it."
+}

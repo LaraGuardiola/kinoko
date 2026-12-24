@@ -1,0 +1,58 @@
+namespace kterm;
+
+test "palette constants match kinoko ANSI styles" {
+    assert RESET == "\u{1b}[0m"
+    assert CREAM == "\u{1b}[38;2;238;222;186m"
+    assert AMANITA == "\u{1b}[38;2;232;36;36m"
+    assert USER == "\u{1b}[38;5;159m"
+    assert TOOL == "\u{1b}[1;38;5;221m"
+}
+
+test "char widths cover ASCII, combining, wide CJK and emoji" {
+    assert char_width('a') == 1u64
+    assert char_width(0x301u32) == 0u64
+    assert char_width(0x4e00u32) == 2u64
+    assert char_width(0x1f600u32) == 2u64
+    assert char_width(0x200du32) == 0u64
+    assert char_width(10u32) == 0u64
+}
+
+test "cells split SGR sequences from visible scalars and visible_length counts columns" {
+    let line: str = "a\u{1b}[2m中😀\u{1b}[0mb"
+    let cs: Vec<Cell> = cells(line)
+    assert cs.len() == 6u64
+    assert cs[0].seq == false && cs[0].width == 1u64
+    assert cs[1].seq == true && cs[1].width == 0u64
+    assert cs[2].width == 2u64 && cs[3].width == 2u64
+    assert cs[4].seq == true && cs[4].width == 0u64 && cs[4].text == RESET
+    assert cs[5].seq == false && cs[5].width == 1u64
+    assert visible_length("a中😀b") == 6u64
+    assert strip_ansi(line) == "a中😀b"
+}
+
+test "wrap_ansi wraps at columns and re-applies active SGR" {
+    let rows: Vec<str> = wrap_ansi("\u{1b}[2mabcdefgh\u{1b}[0m", 4u64)
+    assert rows.len() == 2u64
+    assert rows[0] == "\u{1b}[2mabcd\u{1b}[0m"
+    assert rows[1] == "\u{1b}[2mefgh\u{1b}[0m"
+    let wide: Vec<str> = wrap_ansi("a中b", 2u64)
+    assert wide.len() == 3u64
+    assert wide[0] == "a" && wide[1] == "中" && wide[2] == "b"
+}
+
+test "wrap_words respects words and hanging indent" {
+    let rows: Vec<str> = wrap_words("ListItem long words here", 14u64, "  ")
+    assert rows.len() >= 2u64
+    assert rows[0] == "ListItem long"
+    assert rows[1].starts_with("  ")
+    let long: Vec<str> = wrap_words("abcdefghij", 4u64, "")
+    assert long.len() >= 3u64
+}
+
+test "clip_ansi cuts overlong styled rows with ellipsis and reset; fitting rows unchanged" {
+    assert clip_ansi("short", 10u64) == "short"
+    let clipped: str = clip_ansi("abcdefghij", 5u64)
+    assert clipped == "abcd…\u{1b}[0m"
+    let styled: str = clip_ansi("\u{1b}[1mabcdef\u{1b}[0m", 4u64)
+    assert styled.starts_with("\u{1b}[1mabc") && styled.ends_with("…\u{1b}[0m")
+}

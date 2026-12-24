@@ -1,0 +1,309 @@
+/// Context discovery: project instructions (AGENTS.md) and the skills index (context.ts).
+namespace agent
+
+pub struct ContextFile {
+    pub path: str,
+    pub body: str,
+}
+
+pub struct SkillEntry {
+    pub path: str,
+    pub name: str,
+    pub description: str,
+}
+
+pub struct Frontmatter {
+    pub name: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub platforms: Option<str> = .None,
+}
+
+pub const INSTRUCTION_FILE: str = "AGENTS.md"
+pub const SKILLS_REL: str = ".agents/skills"
+
+priv fn find_opt(hay: str, needle: str, from: u64) -> Option<u64> {
+    try {
+        Option.Some(std.text.find_from(hay, needle, from)?)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn basename(path: str) -> str {
+    let n: u64 = path.len()
+    let mut_end: u64 = n
+    while mut_end > 0u64 {
+        let b: u8 = path.byte(mut_end - 1u64)
+        if b == '/' || b == '\\' { break }
+        mut_end -= 1u64
+    }
+    if mut_end == 0u64 { return path.clone() }
+    path[mut_end..n].clone()
+}
+
+priv fn dirname(path: str) -> str {
+    let n: u64 = path.len()
+    let mut_end: u64 = n
+    while mut_end > 0u64 {
+        let b: u8 = path.byte(mut_end - 1u64)
+        if b == '/' || b == '\\' {
+            if mut_end <= 1u64 { return path[0..mut_end].clone() }
+            return path[0..mut_end - 1u64].clone()
+        }
+        mut_end -= 1u64
+    }
+    ""
+}
+
+/// cwd, then every parent up to the root.
+pub fn levels_of(cwd: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let dir: str = if cwd.len() == 0u64 { "." } else { cwd.clone() }
+    loop {
+        out.push(dir.clone())
+        let parent: Option<str> = try {
+            Option.Some(std.path.parent(dir)?)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        match parent {
+            .Some(p) => {
+                if p == dir { break }
+                dir = p
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Walks from cwd up to the root collecting AGENTS.md of every level, root first.
+pub fn discover_context(cwd: str) -> Vec<ContextFile> needs { std.sys.Fs } {
+    let levels: Vec<str> = levels_of(cwd)
+    let found: Vec<ContextFile> = Vec.new<ContextFile>()
+    // levels_of is cwd-first; walk it backwards so the root file (most general) comes first.
+    for i in 0..levels.len() {
+        let level: str = levels[levels.len() - 1u64 - i]
+        let path: str = std.path.join(level, INSTRUCTION_FILE)
+        let exists: bool = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists { continue }
+        let body: str = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        found.push(ContextFile { path, body: std.text.trim_end(body) })
+    }
+    found
+}
+
+/// Directories deduped by real path, first wins.
+pub fn unique_dirs(dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let seen: Vec<str> = Vec.new<str>()
+    let out: Vec<str> = Vec.new<str>()
+    for d in dirs {
+        let real: str = try {
+            std.path.resolve(d)?
+        } catch {
+            std.sys.IoError { .. } => std.path.normalize(d),
+        }
+        if seen.contains(real.clone()) { continue }
+        seen.push(real)
+        out.push(d.clone())
+    }
+    out
+}
+
+priv fn skill_paths_of(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(root)?
+    } catch {
+        std.sys.IoError { .. } => return Vec.new<str>(),
+    }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    let out: Vec<str> = Vec.with_capacity(names.len())
+    for name in names {
+        out.push(std.path.join(std.path.join(root, name), "SKILL.md"))
+    }
+    out
+}
+
+priv fn skill_of(path: str) -> Option<SkillEntry> needs { std.sys.Fs } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { return .None }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let meta: Frontmatter = frontmatter(text)
+    let plats: Option<Vec<str>> = match meta.platforms {
+        .Some(raw) => store.platforms.platforms_of_text(raw),
+        .None => .None,
+    }
+    if !store.platforms.runs_here(plats, store.platforms.current_platform()) { return .None }
+    let name: str = match meta.name {
+        .Some(n) => n,
+        .None => basename(dirname(path)),
+    }
+    let description: str = meta.description ?? ""
+    .Some(SkillEntry { path: path.clone(), name, description })
+}
+
+/// Skills from the project first, then the user's, then ~/.kinoko/skills; first name wins.
+pub fn discover_skills(cwd: str, home: Option<str>) -> Vec<SkillEntry> needs { std.sys.Fs, std.sys.Env } {
+    let base: Option<str> = match home {
+        .Some(h) => .Some(h.clone()),
+        .None => store.home.user_home(),
+    }
+    let roots: Vec<str> = Vec.new<str>()
+    roots.push(std.path.join(cwd, SKILLS_REL))
+    if base is .Some(h) {
+        roots.push(std.path.join(h, SKILLS_REL))
+        roots.push(std.path.join(std.path.join(h, ".kinoko"), "skills"))
+    }
+    let dirs: Vec<str> = unique_dirs(roots)
+    let paths: Vec<str> = Vec.new<str>()
+    for dir in dirs {
+        for p in skill_paths_of(dir) { paths.push(p.clone()) }
+    }
+    let off: Vec<str> = match base {
+        .Some(h) => store.disabled.read_disabled(h).skills,
+        .None => Vec.new<str>(),
+    }
+    let seen: Vec<str> = Vec.new<str>()
+    let out: Vec<SkillEntry> = Vec.new<SkillEntry>()
+    for p in paths {
+        let .Some(skill) = skill_of(p) else { continue }
+        if off.contains(skill.name.clone()) { continue }
+        if seen.contains(skill.name.clone()) { continue }
+        seen.push(skill.name.clone())
+        out.push(skill)
+    }
+    out
+}
+
+/// Project instructions wrapped one block per file.
+pub fn render_context(files: Vec<ContextFile>) -> str {
+    let out: str = ""
+    for i in 0..files.len() {
+        if files.get_view(i) is .Some(f) {
+            if i > 0u64 { out.push("\n\n") }
+            out.push("<ctx path=\"${f.path}\">\n${f.body}\n</ctx>")
+        }
+    }
+    out
+}
+
+/// The skills index: path, name and description only, never the body.
+pub fn render_skills(skills: Vec<SkillEntry>) -> str {
+    if skills.len() == 0u64 { return "" }
+    let body: str = ""
+    for i in 0..skills.len() {
+        if skills.get_view(i) is .Some(s) {
+            if i > 0u64 { body.push("\n") }
+            body.push("<skill path=\"${s.path}\" name=\"${s.name}\">${s.description}</skill>")
+        }
+    }
+    "<skills>\n${body}\n</skills>"
+}
+
+fn is_block_heading(head: str) -> bool {
+    if head.len() == 0u64 { return false }
+    let b: u8 = head.byte(0u64)
+    if !(b == '>' || b == '|') { return false }
+    let i: u64 = 1u64
+    while i < head.len() {
+        let c: u8 = head.byte(i)
+        if c != '+' && c != '-' { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn unquote(value: str) -> str {
+    if value.len() >= 2u64 {
+        let a: u8 = value.byte(0u64)
+        let b: u8 = value.byte(value.len() - 1u64)
+        if (a == '"' && b == '"') || (a == '\'' && b == '\'') {
+            return value[1u64..value.len() - 1u64].clone()
+        }
+    }
+    value.clone()
+}
+
+/// Reads name/description/platforms from YAML-ish frontmatter, joining indented continuation lines.
+pub fn frontmatter(text: str) -> Frontmatter {
+    let lines: Vec<str> = text.split("\n")
+    if lines.len() == 0u64 { return Frontmatter {} }
+    let first: str = lines[0].trim()
+    if first != "---" { return Frontmatter {} }
+    let end: Option<u64> = loop (i: u64 = 1u64) {
+        if i >= lines.len() { break Option.None }
+        if lines[i].trim() == "---" { break Option.Some(i) }
+        continue(i + 1u64)
+    }
+    let .Some(end_idx) = end else { return Frontmatter {} }
+    let out: Frontmatter = Frontmatter {}
+    let i: u64 = 1u64
+    while i < end_idx {
+        let line: str = lines[i]
+        if line.len() == 0u64 {
+            i += 1u64
+            continue
+        }
+        let b0: u8 = line.byte(0u64)
+        if b0 == ' ' || b0 == '\t' {
+            i += 1u64
+            continue
+        }
+        let colon: Option<u64> = try {
+            Option.Some(std.text.find(line.clone(), ":")?)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        let .Some(at) = colon else {
+            i += 1u64
+            continue
+        }
+        let key: str = line[0u64..at].trim()
+        if key != "name" && key != "description" && key != "platforms" {
+            i += 1u64
+            continue
+        }
+        let head_raw: str = line[at + 1u64..line.len()].trim()
+        let head_is_block: bool = is_block_heading(head_raw)
+        let value: str = if head_is_block { "" } else { unquote(head_raw) }
+        let j: u64 = i + 1u64
+        while j < end_idx {
+            let next_line: str = lines[j]
+            let trimmed: str = next_line.trim()
+            if trimmed.len() == 0u64 {
+                j += 1u64
+                continue
+            }
+            let nb: u8 = next_line.byte(0u64)
+            if !(nb == ' ' || nb == '\t') { break }
+            if value.len() > 0u64 { value.push(" ") }
+            value.push(trimmed)
+            j += 1u64
+        }
+        if key == "name" { out.name = .Some(value.clone()) }
+        else if key == "description" { out.description = .Some(value.clone()) }
+        else { out.platforms = .Some(value.clone()) }
+        i = j
+    }
+    out
+}

@@ -1,0 +1,813 @@
+/// DB-backed session operations (KinokoDB) matching src/session.ts and src/db/store.ts.
+namespace store.session;
+
+pub struct SyncSessionResult {
+    pub session_id: str
+    pub messages_synced: u64
+    pub created: bool
+}
+
+priv fn opt_i64_from_u64(v: Option<u64>) -> Option<i64> {
+    match v {
+        .Some(n) => if n <= 9223372036854775807u64 { .Some(n.to_i64()) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn opt_u64_from_i64(v: Option<i64>) -> Option<u64> {
+    match v {
+        .Some(n) => if n >= 0i64 { .Some(n.to_u64()) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn tool_calls_json(m: core.Message) -> Option<str> {
+    if m.tool_calls.len() == 0u64 { return .None }
+    let arr: std.json.Value = core.jsonx.array()
+    for c in m.tool_calls {
+        let _ = core.jsonx.push_item(mut arr, core.tool_call_to_json(c))
+    }
+    .Some(core.jsonx.stringify(arr))
+}
+
+priv fn images_json(m: core.Message) -> Option<str> {
+    if m.images.len() == 0u64 { return .None }
+    let arr: std.json.Value = core.jsonx.array()
+    for img in m.images {
+        let _ = core.jsonx.push_item(mut arr, core.image_to_json(img))
+    }
+    .Some(core.jsonx.stringify(arr))
+}
+
+priv fn message_to_input(m: core.Message) -> kinoko_db.MessageInput {
+    let input: kinoko_db.MessageInput = kinoko_db.MessageInput {
+        id: m.id.clone(),
+        parent_id: m.parent_id.clone(),
+        role: core.role_name(m.role),
+        content: m.content.clone(),
+        thinking: m.thinking.clone(),
+        tool_calls_json: tool_calls_json(m),
+        tool_call_id: m.tool_call_id.clone(),
+        images_json: images_json(m),
+        diff: m.diff.clone(),
+        code: m.code.clone(),
+        stop_reason: match m.stop { .Some(s) => .Some(core.stop_name(s)), .None => .None },
+        usage_json: match m.usage { .Some(u) => .Some(core.jsonx.stringify(core.usage_to_json(u))), .None => .None },
+        replay_json: match m.replay { .Some(r) => .Some(core.jsonx.stringify(r)), .None => .None },
+    }
+    input
+}
+
+priv fn parse_tool_calls(text: str) -> Vec<core.ToolCall> {
+    let out: Vec<core.ToolCall> = Vec.new<core.ToolCall>()
+    if core.jsonx.parse_opt(text) is .Some(v) {
+        if core.jsonx.array_elems(v) is .Some(elems) {
+            for el in elems {
+                if core.tool_call_from_json(el) is .Some(c) { out.push(c) }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_images(text: str) -> Vec<core.Image> {
+    let out: Vec<core.Image> = Vec.new<core.Image>()
+    if core.jsonx.parse_opt(text) is .Some(v) {
+        if core.jsonx.array_elems(v) is .Some(elems) {
+            for el in elems {
+                if core.image_from_json(el) is .Some(img) { out.push(img) }
+            }
+        }
+    }
+    out
+}
+
+priv fn record_to_message(r: kinoko_db.MessageRecord) -> Option<core.Message> {
+    let .Some(role) = core.role_from_name(r.role) else { return .None }
+    let m: core.Message = core.Message {
+        id: r.id.clone(),
+        parent_id: r.parent_id.clone(),
+        role,
+        content: r.content.clone(),
+        thinking: r.thinking.clone(),
+        tool_call_id: r.tool_call_id.clone(),
+        diff: r.diff.clone(),
+        code: r.code.clone(),
+        stop: match r.stop_reason {
+            .Some(s) => core.stop_from_name(s),
+            .None => .None,
+        },
+    }
+    if r.tool_calls_json is .Some(t) { m.tool_calls = parse_tool_calls(t) }
+    if r.images_json is .Some(t) { m.images = parse_images(t) }
+    if r.usage_json is .Some(t) {
+        if core.jsonx.parse_opt(t) is .Some(v) { m.usage = .Some(core.usage_from_json(v)) }
+    }
+    if r.replay_json is .Some(t) { m.replay = core.jsonx.parse_opt(t) }
+    .Some(m)
+}
+
+priv fn strip_kdb_ref(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    let no_prefix: str = if trimmed.starts_with("kdb://") { trimmed[6u64..trimmed.len()].clone() } else { trimmed.clone() }
+    if no_prefix.ends_with(".jsonl") { no_prefix[0u64..no_prefix.len() - 6u64].clone() } else { no_prefix }
+}
+
+/// Resolve a `kdb://<id>`, session id, or unique prefix to the DB session id.
+pub fn resolve_db_session_id(raw_id: str, cwd: Option<str>) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let want: str = strip_kdb_ref(raw_id).trim()
+    if want.len == 0u64 { return .None }
+    match kinoko_db.get_session(want)? {
+        .Some(detail) => {
+            match cwd {
+                .Some(c) => if detail.session.cwd != c { return .None },
+                .None => {},
+            }
+            return .Some(detail.session.id)
+        },
+        .None => {},
+    }
+    let rows = kinoko_db.list_sessions(kinoko_db.ListSessionsOptions {
+        cwd: match cwd { .Some(c) => .Some(c.clone()), .None => .None },
+        project_id: .None,
+        include_empty: true,
+        limit: 500i64,
+        offset: 0i64,
+    })?
+    let matched: Vec<str> = Vec.new<str>()
+    for row in move rows {
+        if row.id.starts_with(want) { matched.push(row.id) }
+    }
+    if matched.len() == 1u64 { matched.get_cloned(0u64) } else { .None }
+}
+
+/// `kdb://<id>` for a DB session by id or unique prefix in cwd.
+pub fn find_db_session(cwd: str, id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let found: Option<str> = resolve_db_session_id(id, .Some(cwd.clone()))?
+    match found {
+        .Some(sid) => .Some("kdb://${sid}"),
+        .None => .None,
+    }
+}
+
+/// Newest DB-backed session in cwd as `kdb://<id>`.
+pub fn latest_db_session(cwd: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let rows = kinoko_db.list_sessions(kinoko_db.ListSessionsOptions {
+        cwd: .Some(cwd.clone()),
+        project_id: .None,
+        include_empty: false,
+        limit: 1i64,
+        offset: 0i64,
+    })?
+    let first: Option<str> = if rows.len() > 0u64 {
+        match rows.get_cloned(0u64) { .Some(row) => .Some(row.id), .None => .None }
+    } else {
+        let any = kinoko_db.list_sessions(kinoko_db.ListSessionsOptions {
+            cwd: .Some(cwd.clone()),
+            project_id: .None,
+            include_empty: true,
+            limit: 1i64,
+            offset: 0i64,
+        })?
+        if any.len() > 0u64 {
+            match any.get_cloned(0u64) { .Some(row) => .Some(row.id), .None => .None }
+        } else {
+            .None
+        }
+    }
+    match first {
+        .Some(id) => .Some("kdb://${id}"),
+        .None => .None,
+    }
+}
+
+pub fn Session.create_db(loc: SessionScope, id: str, created: i64) -> Session
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, SessionError }
+{
+    if !valid_id(id) { fail SessionError.BadId { id: id.clone() } }
+    let rec = kinoko_db.create_session(kinoko_db.CreateSessionInput {
+        id: id.clone(),
+        cwd: loc.cwd.clone(),
+        model: loc.model.clone(),
+        title: .None,
+        created_at: created,
+        active_model: .None,
+        active_base_url: .None,
+        active_context_window: .None,
+        branch_name: "main",
+    })?
+    let meta: core.SessionMeta = core.SessionMeta {
+        id: rec.id.clone(),
+        created: rec.created_at,
+        cwd: rec.cwd.clone(),
+        model: rec.initial_model.clone(),
+    }
+    empty_session("kdb://${rec.id}", meta, .Db)
+}
+
+pub fn Session.load_db(session_id: str) -> Session
+    needs { sql.Db } fails { sql.Error, SessionError }
+{
+    let detail_opt = kinoko_db.get_session(session_id)?
+    let .Some(detail) = detail_opt else {
+        fail SessionError.SessionNotFound { id: session_id.clone() }
+    }
+    let meta: core.SessionMeta = core.SessionMeta {
+        id: detail.session.id.clone(),
+        created: detail.session.created_at,
+        cwd: detail.session.cwd.clone(),
+        model: detail.session.initial_model.clone(),
+    }
+    let s: Session = empty_session("kdb://${detail.session.id}", meta, .Db)
+    for rec in detail.messages {
+        let at: Option<i64> = .Some(rec.created_at)
+        if record_to_message(rec) is .Some(message) {
+            let msg: StoredMessage = StoredMessage {
+                id: message.id.clone(),
+                parent_id: non_empty(message.parent_id),
+                message,
+                at,
+            }
+            absorb_message(mut s, move msg)
+        }
+    }
+    match detail.session.head_message_id {
+        .Some(h) => { s.head = .Some(h) },
+        .None => {},
+    }
+    match detail.session.active_model {
+        .Some(m) => match detail.session.active_base_url {
+            .Some(base) => {
+                s.model_state = .Some(core.SessionModel {
+                    model: m,
+                    base_url: base,
+                    context_window: opt_u64_from_i64(detail.session.active_context_window),
+                })
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    for c in detail.compactions {
+        s.compactions.push(CompactionRecord {
+            summary: c.summary_message_id.clone(),
+            keep_from: c.keep_from_message_id.clone(),
+        })
+        s.compaction_count += 1u64
+    }
+    s
+}
+
+/// Load a DB session by id/prefix/kdb:// ref, or fail SessionNotFound.
+pub fn Session.load_db_ref(id_or_path: str, cwd: Option<str>) -> Session
+    needs { sql.Db } fails { sql.Error, SessionError }
+{
+    let found: Option<str> = resolve_db_session_id(id_or_path, cwd)?
+    match found {
+        .Some(id) => Session.load_db(id)?,
+        .None => fail SessionError.SessionNotFound { id: id_or_path.clone() },
+    }
+}
+
+/// Open an existing DB session by exact id (after stripping kdb://), or create it.
+pub fn Session.open_db(loc: SessionScope, id: str, created: i64) -> Session
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, SessionError }
+{
+    let bare: str = strip_kdb_ref(id)
+    if kinoko_db.get_session(bare)? is .Some(detail) {
+        Session.load_db(detail.session.id)?
+    } else {
+        Session.create_db(loc, bare, created)?
+    }
+}
+
+pub fn Session.append_db(mut s: Session, message: core.Message, at: Option<i64>) -> core.Message
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, SessionError }
+{
+    if message.id.len == 0u64 {
+        fail SessionError.BadMessage { reason: "message id must not be empty" }
+    }
+    let stored: core.Message = with_tail_parent(s, message)
+    let _ = kinoko_db.append_message(s.meta.id, message_to_input(stored), .None, at ?? 0i64)?
+    let msg: StoredMessage = StoredMessage {
+        id: stored.id.clone(),
+        parent_id: non_empty(stored.parent_id),
+        message: stored.clone(),
+        at,
+    }
+    absorb_message(mut s, move msg)
+    stored
+}
+
+pub fn Session.mark_compaction_db(mut s: Session, summary: core.Message, keep_from: str) -> core.Message
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, SessionError }
+{
+    if summary.id.len == 0u64 {
+        fail SessionError.BadMessage { reason: "summary id must not be empty" }
+    }
+    let stored: core.Message = with_tail_parent(s, summary)
+    let id: str = stored.id.clone()
+    let _ = kinoko_db.append_message(s.meta.id, message_to_input(stored), .None, 0i64)?
+    let _ = kinoko_db.add_compaction(s.meta.id, id, keep_from, .None, .None, 0i64)?
+    let msg: StoredMessage = StoredMessage {
+        id: id.clone(),
+        parent_id: non_empty(stored.parent_id),
+        message: stored.clone(),
+        at: .None,
+    }
+    absorb_message(mut s, move msg)
+    s.compactions.push(CompactionRecord { summary: id, keep_from: keep_from.clone() })
+    s.compaction_count += 1u64
+    stored
+}
+
+pub fn Session.set_head_db(mut s: Session, id: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    s.head = .Some(id.clone())
+    kinoko_db.set_session_head(s.meta.id, id, .None, 0i64)?
+}
+
+pub fn Session.set_model_db(mut s: Session, model: core.SessionModel) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    kinoko_db.set_session_model(s.meta.id, model.model, model.base_url, opt_i64_from_u64(model.context_window), 0i64)?
+    s.model_state = .Some(core.SessionModel {
+        model: model.model.clone(),
+        base_url: model.base_url.clone(),
+        context_window: model.context_window,
+    })
+}
+
+pub fn Session.delete_if_empty_db(mut s: Session) -> bool needs { sql.Db } fails { sql.Error } {
+    if !Session.is_empty(s) { return false }
+    kinoko_db.delete_session(s.meta.id)?
+}
+
+pub fn list_db_sessions(opts: kinoko_db.ListSessionsOptions) -> Vec<kinoko_db.SessionRecord>
+    needs { sql.Db } fails { sql.Error }
+{
+    kinoko_db.list_sessions(opts)?
+}
+
+pub fn search_db_sessions(query: str, cwd: Option<str>, limit: i64) -> Vec<kinoko_db.SessionSearchHit>
+    needs { sql.Db } fails { sql.Error }
+{
+    if query.trim().is_empty() { return Vec.new<kinoko_db.SessionSearchHit>() }
+    let lim: i64 = if limit < 1i64 { 20i64 } else { limit }
+    let raw_limit: i64 = match cwd {
+        .Some(_) => std.num.max<i64>(lim * 4i64, 40i64),
+        .None => lim,
+    }
+    let hits = kinoko_db.search_sessions(query, raw_limit)?
+    let out: Vec<kinoko_db.SessionSearchHit> = Vec.new<kinoko_db.SessionSearchHit>()
+    for hit in move hits {
+        if out.len() >= lim.to_u64() { break }
+        match cwd {
+            .Some(c) => if hit.cwd == c { out.push(hit) },
+            .None => out.push(hit),
+        }
+    }
+    out
+}
+
+/// Idempotently sync a JSONL Session into KinokoDB (mirrors syncSessionToDb).
+pub fn Session.sync_to_db(s: Session) -> SyncSessionResult
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno }
+{
+    let existing = kinoko_db.get_session(s.meta.id)?
+    let created: bool = existing is .None
+    if created {
+        let _ = kinoko_db.create_session(kinoko_db.CreateSessionInput {
+            id: s.meta.id.clone(),
+            cwd: s.meta.cwd.clone(),
+            model: s.meta.model.clone(),
+            title: .None,
+            created_at: s.meta.created,
+            active_model: .None,
+            active_base_url: .None,
+            active_context_window: .None,
+            branch_name: "main",
+        })?
+    }
+    let existing_msgs: Vec<str> = Vec.new<str>()
+    let existing_comps: Vec<str> = Vec.new<str>()
+    match existing {
+        .Some(detail) => {
+            for i in 0..detail.messages.len() {
+                if detail.messages.get_cloned(i) is .Some(m) { existing_msgs.push(m.id) }
+            }
+            for i in 0..detail.compactions.len() {
+                if detail.compactions.get_cloned(i) is .Some(c) { existing_comps.push(c.summary_message_id) }
+            }
+        },
+        .None => {},
+    }
+    let session_id: str = s.meta.id.clone()
+    let created_at: i64 = s.meta.created
+    let messages_synced: u64 = 0u64
+    for stored in s.log {
+        if existing_msgs.contains(stored.id) { continue }
+        let _ = kinoko_db.append_message(session_id, message_to_input(stored.message), .None, stored.at ?? 0i64)?
+        existing_msgs.push(stored.id.clone())
+        messages_synced += 1u64
+    }
+    for c in s.compactions {
+        if existing_comps.contains(c.summary) || !existing_msgs.contains(c.summary) { continue }
+        let _ = kinoko_db.add_compaction(session_id, c.summary, c.keep_from, .None, .None, created_at)?
+    }
+    if s.model_state is .Some(m) {
+        kinoko_db.set_session_model(session_id, m.model, m.base_url, opt_i64_from_u64(m.context_window), created_at)?
+    }
+    if s.head is .Some(h) {
+        kinoko_db.set_session_head(session_id, h, .None, created_at)?
+    }
+    SyncSessionResult { session_id: s.meta.id.clone(), messages_synced, created }
+}
+
+/// Import legacy ~/.kinoko/sessions JSONL files into the current sql.Db.
+pub fn migrate_legacy_sessions(home: str, wipe_plaintext: bool) -> kinoko_db.MigrationResult
+    needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { sql.Error, std.sys.IoError, std.os.Errno, std.Malformed }
+{
+    kinoko_db.migrate_jsonl(home, wipe_plaintext)?
+}
+
+// ---- Route-aware DB session support (uses kinoko_db.Open without std.sys.Env) ----
+
+priv struct SessionDbRouteConfig {
+    pub path: str
+    pub home: str
+    pub mode: str
+    pub passphrase: Option<str>
+}
+
+priv fn db_privacy_mode(mode: str) -> kinoko_db.DbPrivacyMode {
+    if mode == "ephemeral" { .Ephemeral }
+    else if mode == "plain" { .Plain }
+    else if mode == "passphrase" { .Passphrase }
+    else { .PrivatePq }
+}
+
+priv fn db_open_options_for(mode: str, passphrase: Option<str>, home: str) -> kinoko_db.DbOpenOptions {
+    kinoko_db.DbOpenOptions {
+        mode: db_privacy_mode(mode),
+        passphrase: match passphrase { .Some(p) => p.clone(), .None => "" },
+        iterations: 100_000u32,
+        cipher: .Aes256Gcm,
+        home: home.clone(),
+        identity: .None,
+    }
+}
+
+priv fn db_route_config(loc_home: str, route: SessionRouteOptions) -> SessionDbRouteConfig {
+    let home: str = if loc_home.len > 0u64 { loc_home.clone() } else { "." }
+    let default_path: str = std.path.join(std.path.join(home.clone(), ".kinoko"), "kinoko.kdb")
+    let path: str = match route.db.db_path {
+        .Some(p) => if p.len() > 0u64 { p.clone() } else { default_path },
+        .None => default_path,
+    }
+    let passphrase: Option<str> = route.db.db_passphrase.clone()
+    let mode: str = if route.ephemeral {
+        "ephemeral"
+    } else {
+        match route.db.db_mode {
+            .Some(m) => if m == "plain" || m == "ephemeral" || m == "passphrase" || m == "private-pq" { m.clone() }
+                else if passphrase is .Some(p) && p.len() > 0u64 { "passphrase" }
+                else { "private-pq" },
+            .None => if passphrase is .Some(p) && p.len() > 0u64 { "passphrase" } else { "private-pq" },
+        }
+    }
+    SessionDbRouteConfig { path, home, mode, passphrase }
+}
+
+priv fn session_db_config_path(s: Session) -> str {
+    match s.db_path {
+        .Some(p) => p.clone(),
+        .None => {
+            let home: str = if s.db_home.len > 0u64 { s.db_home.clone() } else { "." }
+            std.path.join(std.path.join(home, ".kinoko"), "kinoko.kdb")
+        },
+    }
+}
+
+priv fn session_db_open_options(s: Session) -> kinoko_db.DbOpenOptions {
+    db_open_options_for(s.db_mode.clone(), s.db_passphrase.clone(), s.db_home.clone())
+}
+
+priv fn session_db_ready(s: Session) -> bool {
+    s.db_path is .Some(_) && s.db_home.len > 0u64
+}
+
+priv fn session_db_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Create a DB-backed session for a root/store route using kinoko_db.Open.
+pub fn Session.create_db_route(
+    loc: SessionScope,
+    id: str,
+    created: i64,
+    route: SessionRouteOptions,
+) -> Session needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SessionError } {
+    if !valid_id(id) { fail SessionError.BadId { id: id.clone() } }
+    let cfg: SessionDbRouteConfig = db_route_config(loc.home.clone(), route)
+    let res: Result<Session, SessionError> = try {
+        provide { kinoko_db.Open(cfg.path.clone(), db_open_options_for(cfg.mode.clone(), cfg.passphrase.clone(), cfg.home.clone())) } {
+            let _ = kinoko_db.apply_schema(kinoko_db.now_ms())?
+            let made: Session = Session.create_db(loc.clone(), id.clone(), created)?
+            made.db_path = .Some(cfg.path.clone())
+            made.db_home = cfg.home.clone()
+            made.db_mode = cfg.mode.clone()
+            made.db_passphrase = cfg.passphrase.clone()
+            Result.Ok(made)
+        }
+    } catch {
+        _ => Result.Err(SessionError.DbUnavailable { detail: "could not open or create the session database" }),
+    }
+    match res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+/// Load a DB-backed session by id/prefix/kdb:// ref for a route.
+pub fn Session.load_db_route(
+    id_or_ref: str,
+    loc: SessionScope,
+    route: SessionRouteOptions,
+) -> Session needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SessionError } {
+    let cfg: SessionDbRouteConfig = db_route_config(loc.home.clone(), route)
+    if cfg.mode == "ephemeral" {
+        fail SessionError.SessionNotFound { id: id_or_ref.clone() }
+    }
+    if !session_db_exists(cfg.path.clone()) {
+        fail SessionError.SessionNotFound { id: id_or_ref.clone() }
+    }
+    let cwd_opt: Option<str> = if loc.cwd.len > 0u64 { .Some(loc.cwd.clone()) } else { .None }
+    let res: Result<Session, SessionError> = try {
+        provide { kinoko_db.Open(cfg.path.clone(), db_open_options_for(cfg.mode.clone(), cfg.passphrase.clone(), cfg.home.clone())) } {
+            let _ = kinoko_db.apply_schema(kinoko_db.now_ms())?
+            let found: Option<str> = resolve_db_session_id(id_or_ref.clone(), cwd_opt)?
+            match found {
+                .Some(sid) => {
+                    let made: Session = Session.load_db(sid)?
+                    made.db_path = .Some(cfg.path.clone())
+                    made.db_home = cfg.home.clone()
+                    made.db_mode = cfg.mode.clone()
+                    made.db_passphrase = cfg.passphrase.clone()
+                    Result.Ok(made)
+                },
+                .None => Result.Err(SessionError.SessionNotFound { id: id_or_ref.clone() }),
+            }
+        }
+    } catch {
+        _ => Result.Err(SessionError.DbUnavailable { detail: "could not load the session database" }),
+    }
+    match res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+/// Find an existing DB session by id/prefix for a route (`kdb://<id>`), or None.
+pub fn find_db_session_route(
+    cwd: str,
+    id: str,
+    home: str,
+    route: SessionRouteOptions,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let cfg: SessionDbRouteConfig = db_route_config(home.clone(), route)
+    if cfg.mode == "ephemeral" || !session_db_exists(cfg.path.clone()) { return .None }
+    let cwd_opt: Option<str> = if cwd.len > 0u64 { .Some(cwd.clone()) } else { .None }
+    let res: Result<Option<str>, SessionError> = try {
+        provide { kinoko_db.Open(cfg.path.clone(), db_open_options_for(cfg.mode.clone(), cfg.passphrase.clone(), cfg.home.clone())) } {
+            let _ = kinoko_db.apply_schema(kinoko_db.now_ms())?
+            match resolve_db_session_id(id.clone(), cwd_opt)? {
+                .Some(sid) => Result.Ok(.Some("kdb://${sid}")),
+                .None => Result.Ok(.None),
+            }
+        }
+    } catch {
+        _ => Result.Err(SessionError.DbUnavailable { detail: "could not read the session database" }),
+    }
+    match res {
+        .Ok(found) => found,
+        .Err(_) => .None,
+    }
+}
+
+/// Newest DB session in cwd for a route (`kdb://<id>`), or None.
+pub fn latest_db_session_route(
+    cwd: str,
+    home: str,
+    route: SessionRouteOptions,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let cfg: SessionDbRouteConfig = db_route_config(home.clone(), route)
+    if cfg.mode == "ephemeral" || !session_db_exists(cfg.path.clone()) { return .None }
+    let res: Result<Option<str>, SessionError> = try {
+        provide { kinoko_db.Open(cfg.path.clone(), db_open_options_for(cfg.mode.clone(), cfg.passphrase.clone(), cfg.home.clone())) } {
+            let _ = kinoko_db.apply_schema(kinoko_db.now_ms())?
+            Result.Ok(latest_db_session(cwd.clone())?)
+        }
+    } catch {
+        _ => Result.Err(SessionError.DbUnavailable { detail: "could not read the session database" }),
+    }
+    match res {
+        .Ok(found) => found,
+        .Err(_) => .None,
+    }
+}
+
+/// Open an existing DB session by exact id/prefix, or create it (route aware).
+pub fn Session.open_db_route(
+    loc: SessionScope,
+    id: str,
+    created: i64,
+    route: SessionRouteOptions,
+) -> Session needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SessionError } {
+    let loaded: Option<Session> = try {
+        .Some(Session.load_db_route(id.clone(), loc.clone(), route.clone())?)
+    } catch {
+        SessionError.SessionNotFound { .. } => .None,
+        _ => fail SessionError.DbUnavailable { detail: "could not load the session database" },
+    }
+    match loaded {
+        .Some(s) => s,
+        .None => Session.create_db_route(loc, id, created, route)?,
+    }
+}
+
+priv fn db_open_append(
+    mut s: Session,
+    message: core.Message,
+    at: Option<i64>,
+) -> Result<core.Message, SessionError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !session_db_ready(s) {
+        return Result.Err(SessionError.DbUnavailable { detail: "session has no database configuration" })
+    }
+    try {
+        provide { kinoko_db.Open(session_db_config_path(s), session_db_open_options(s)) } {
+            let _ = kinoko_db.apply_schema(kinoko_db.now_ms())?
+            Result.Ok(Session.append_db(mut s, message, at)?)
+        }
+    } catch {
+        _ => Result.Err(SessionError.DbUnavailable { detail: "could not write to the session database" }),
+    }
+}
+
+priv fn db_open_mark_compaction(
+    mut s: Session,
+    summary: core.Message,
+    keep_from: str,
+) -> Result<core.Message, SessionError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !session_db_ready(s) {
+        return Result.Err(SessionError.DbUnavailable { detail: "session has no database configuration" })
+    }
+    try {
+        provide { kinoko_db.Open(session_db_config_path(s), session_db_open_options(s)) } {
+            let _ = kinoko_db.apply_schema(kinoko_db.now_ms())?
+            Result.Ok(Session.mark_compaction_db(mut s, summary, keep_from)?)
+        }
+    } catch {
+        _ => Result.Err(SessionError.DbUnavailable { detail: "could not compact the session database" }),
+    }
+}
+
+priv fn db_open_set_head(mut s: Session, id: str) -> Result<(), SessionError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !session_db_ready(s) {
+        return Result.Err(SessionError.DbUnavailable { detail: "session has no database configuration" })
+    }
+    try {
+        provide { kinoko_db.Open(session_db_config_path(s), session_db_open_options(s)) } {
+            let _ = kinoko_db.apply_schema(kinoko_db.now_ms())?
+            Session.set_head_db(mut s, id)?
+            Result.Ok(())
+        }
+    } catch {
+        _ => Result.Err(SessionError.DbUnavailable { detail: "could not move the session head" }),
+    }
+}
+
+priv fn db_open_set_model(mut s: Session, model: core.SessionModel) -> Result<(), SessionError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !session_db_ready(s) {
+        return Result.Err(SessionError.DbUnavailable { detail: "session has no database configuration" })
+    }
+    try {
+        provide { kinoko_db.Open(session_db_config_path(s), session_db_open_options(s)) } {
+            let _ = kinoko_db.apply_schema(kinoko_db.now_ms())?
+            Session.set_model_db(mut s, model)?
+            Result.Ok(())
+        }
+    } catch {
+        _ => Result.Err(SessionError.DbUnavailable { detail: "could not record the session model" }),
+    }
+}
+
+priv fn db_open_delete_empty(mut s: Session) -> Result<bool, SessionError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !session_db_ready(s) {
+        return Result.Err(SessionError.DbUnavailable { detail: "session has no database configuration" })
+    }
+    try {
+        provide { kinoko_db.Open(session_db_config_path(s), session_db_open_options(s)) } {
+            let _ = kinoko_db.apply_schema(kinoko_db.now_ms())?
+            Result.Ok(Session.delete_if_empty_db(mut s)?)
+        }
+    } catch {
+        _ => Result.Err(SessionError.DbUnavailable { detail: "could not delete the session" }),
+    }
+}
+
+priv fn migrate_load_legacy(path: str) -> Option<Session> needs { std.sys.Fs } {
+    try {
+        .Some(Session.load(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        SessionError.BadId { .. }
+            | SessionError.BadMessage { .. }
+            | SessionError.NotASession { .. }
+            | SessionError.SessionNotFound { .. }
+            | SessionError.MissingMessage { .. }
+            | SessionError.AlreadyExists { .. }
+            | SessionError.DbUnavailable { .. } => .None,
+    }
+}
+
+/// Lazily imports this project's legacy JSONL session files into the route DB.
+/// Skips sessions already present, corrupt files and non-DB/ephemeral routes; never fails.
+pub fn migrate_project_jsonl_route(
+    home: str,
+    cwd: str,
+    route: SessionRouteOptions,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let backend: SessionBackend = route_backend(route.clone())
+    let cfg: SessionDbRouteConfig = db_route_config(home.clone(), route)
+    if !(backend is .Db) || route.ephemeral || cfg.mode == "ephemeral" {
+        return Vec.new<str>()
+    }
+    let dir: str = session_dir(cwd, home)
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir.clone())?
+    } catch {
+        std.sys.IoError { .. } => return Vec.new<str>(),
+    }
+    let names: Vec<str> = Vec.new<str>()
+    for e in entries {
+        if e.name.ends_with(".jsonl") && e.name.len > 6u64 { names.push(e.name.clone()) }
+    }
+    names.sort()
+    if names.len() == 0u64 { return Vec.new<str>() }
+
+    let imported: Vec<str> = Vec.new<str>()
+    let _ok: bool = try {
+        provide { kinoko_db.Open(cfg.path.clone(), db_open_options_for(cfg.mode.clone(), cfg.passphrase.clone(), cfg.home.clone())) } {
+            let _ = kinoko_db.apply_schema(kinoko_db.now_ms())?
+            for name in names {
+                let id: str = name[0u64..name.len() - 6u64].clone()
+                if kinoko_db.get_session(id.clone())? is .None {
+                    let path: str = std.path.join(dir, name)
+                    if migrate_load_legacy(path) is .Some(legacy) {
+                        let synced: bool = try {
+                            let _ = Session.sync_to_db(legacy)?;
+                            true
+                        } catch {
+                            sql.Error.Connection
+                            | sql.Error.Busy
+                            | sql.Error.Timeout
+                            | sql.Error.UniqueViolation
+                            | sql.Error.ForeignKeyViolation
+                            | sql.Error.Constraint
+                            | sql.Error.Syntax { .. }
+                            | sql.Error.NotFound
+                            | sql.Error.Decode
+                            | sql.Error.Transaction
+                            | sql.Error.MigrationMismatch { .. }
+                            | sql.Error.Usage
+                            | sql.Error.Internal => false,
+                            std.os.Errno { .. } => false,
+                        }
+                        if synced { imported.push(id) }
+                    }
+                }
+            }
+            true
+        }
+    } catch {
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => false,
+    }
+    imported
+}

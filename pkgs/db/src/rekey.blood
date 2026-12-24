@@ -1,0 +1,71 @@
+/// Post-Quantum identity rotation and full container re-encryption.
+namespace kinoko_db
+
+priv fn write_rekeyed_pq(path: str, image: [u8], public_key: [u8], cipher: DbCipher) -> () needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    let state_res: Result<ContainerState, PqError> = try {
+        .Ok(container_new_pq(cipher_id(cipher), public_key)?)
+    } catch { e => .Err(e) }
+    let state: ContainerState = match state_res {
+        .Ok(s) => s,
+        .Err(e) => fail map_pq(e),
+    }
+    let seal_res: Result<Vec<u8>, PqError> = try {
+        .Ok(container_seal(state, image)?)
+    } catch { e => .Err(e) }
+    let sealed: Vec<u8> = match seal_res {
+        .Ok(b) => b,
+        .Err(e) => fail map_pq(e),
+    }
+    write_atomic_file(path, sealed)?
+}
+
+/// Rotate the user's PQ identity and fully re-encrypt the database with a fresh DEK.
+/// On failure the previous identity is restored.
+pub fn rekey_pq(path: str, home: str, new_cipher: Option<DbCipher>) -> core.PqIdentity needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let lock_fd: Option<std.os.Fd> = lock_opt(path, DbOpenOptions { mode: .PrivatePq })?
+    defer release_lock_opt(move lock_fd)
+    let raw_opt = read_existing_file(path)?
+    let raw: Vec<u8> = match raw_opt {
+        .Some(b) => b,
+        .None => fail sql.Error.NotFound,
+    }
+    let info: ContainerInfo = match (try { container_inspect(raw.view_of())? }) {
+        .Ok(i) => i,
+        .Err(e) => fail map_pq(e),
+    }
+    if info.key_mode != KDB_KEY_MODE_PQ { fail sql.Error.Usage }
+    let old_ident: core.PqIdentity = match (try { load_or_create_pq_identity(home)? }) {
+        .Ok(i) => i,
+        .Err(e) => fail map_identity(e),
+    }
+    let old_cipher: DbCipher = match cipher_from_id(info.cipher) {
+        .Some(c) => c,
+        .None => fail sql.Error.Internal,
+    }
+    let open_res: Result<(ContainerState, Vec<u8>), PqError> = try {
+        .Ok(container_open_pq(raw.view_of(), info.cipher, old_ident.secret_key.view_of())?)
+    } catch { e => .Err(e) }
+    let (_, image) = match open_res {
+        .Ok(pair) => pair,
+        .Err(e) => fail map_pq(e),
+    }
+    let final_cipher: DbCipher = match new_cipher { .Some(c) => c, .None => old_cipher }
+    let rotated: RotatedPqIdentity = match (try { rotate_pq_identity(home)? }) {
+        .Ok(r) => r,
+        .Err(e) => fail map_identity(e),
+    }
+    let new_ident: core.PqIdentity = rotated.current
+    let write_res: Result<(), sql.Error> = try {
+        write_rekeyed_pq(path, image.view_of(), new_ident.public_key.view_of(), final_cipher)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match write_res {
+        .Ok(_) => new_ident,
+        .Err(e) => {
+            // Restore the previous identity so the existing database remains readable.
+            let restore: Result<(), IdentityError> = try { save_pq_identity(old_ident, home)?; .Ok(()) } catch { re => .Err(re) }
+            let _ = restore is .Err(IdentityError.Crypto)
+            fail e
+        },
+    }
+}

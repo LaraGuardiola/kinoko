@@ -1,0 +1,222 @@
+/// Kinoko in the terminal: 20x18 pixel-art mushroom with profile faces.
+namespace tui
+
+const BASE_ROWS: [str; 18] = [
+    "....................",
+    "....................",
+    ".......RRRRRR.......",
+    ".....RRRRWWRRRR.....",
+    "....RRWWRRRRRRRR....",
+    "...RRRWWRRRRRWWRR...",
+    "...RRRRRRRRWRRWWR...",
+    "..RRWRRRRRRRRRRRRR..",
+    "..RRRRRRRRRRRRRRRR..",
+    "...RRRRRRRRRRRRRR...",
+    "......WWWWWWWW......",
+    "......WKWWWWKW......",
+    "......PWWWWWWP......",
+    "......WWKWWKWW......",
+    "......WWWKKWWW......",
+    ".....WWWWWWWWWW.....",
+    "....................",
+    "....................",
+]
+
+fn rgb_of(c: u8) -> str {
+    match c {
+        82u8 => "232;36;36",      // R
+        87u8 => "238;222;186",    // W
+        75u8 => "21;22;30",       // K
+        80u8 => "242;139;139",    // P
+        119u8 => "255;255;255",   // w
+        89u8 => "255;241;118",    // Y
+        79u8 => "255;196;0",      // O
+        68u8 => "106;0;0",        // D
+        77u8 => "255;122;217",    // M
+        67u8 => "110;231;249",    // C
+        86u8 => "183;148;246",    // V
+        76u8 => "134;239;172",    // L
+        85u8 => "253;224;71",     // U
+        103u8 => "107;113;148",   // g
+        65u8 => "229;185;74",     // A
+        83u8 => "138;130;112",    // S
+        _ => "255;255;255",
+    }
+}
+
+fn grid_new() -> Vec<str> {
+    let grid: Vec<str> = []
+    for row in BASE_ROWS { grid.push(row.clone()) }
+    grid
+}
+
+fn put(mut grid: Vec<str>, x: u64, y: u64, c: str) {
+    if y >= grid.len() { return }
+    let row: str = grid[y].clone()
+    if x >= row.len() { return }
+    let next: str = std.text.with_capacity(row.len())
+    next.push(row[0..x])
+    next.push(c)
+    next.push(row[x + 1u64..row.len()])
+    grid[y] = next
+}
+
+fn put_pixels(mut grid: Vec<str>, pixels: Vec<(u64, u64, str)>) {
+    for p in pixels { put(mut grid, p.0, p.1, p.2.clone()) }
+}
+
+fn solid(grid: [str], x: i64, y: i64) -> bool {
+    if y < 0i64 || y >= grid.len().to_i64() { return false }
+    if x < 0i64 || x >= 20i64 { return false }
+    let c: u8 = grid[y.to_u64()].byte(x.to_u64())
+    !(c == 46u8 || c == 89u8 || c == 79u8)
+}
+
+fn near(grid: [str], x: i64, y: i64, d: i64) -> bool {
+    let dy: i64 = -d
+    while dy <= d {
+        let dx: i64 = -d
+        while dx <= d {
+            if solid(grid, x + dx, y + dy) { return true }
+            dx += 1i64
+        }
+        dy += 1i64
+    }
+    false
+}
+
+fn apply_aura(mut grid: Vec<str>) {
+    let rim: Vec<(u64, u64, str)> = []
+    for y in 0..16u64 {
+        for x in 0..20u64 {
+            if grid[y].byte(x) != 46u8 { continue }
+            let xi: i64 = x.to_i64()
+            let yi: i64 = y.to_i64()
+            if near(grid.view_of(), xi, yi, 1i64) {
+                rim.push((x, y, if y < 3u64 { "Y" } else { "O" }))
+            } else if near(grid.view_of(), xi, yi, 2i64) && y >= 4u64 && y < 13u64 {
+                rim.push((x, y, "Y"))
+            }
+        }
+    }
+    put_pixels(mut grid, rim)
+    put_pixels(mut grid, [
+        (5u64, 0u64, "Y"), (8u64, 0u64, "Y"), (9u64, 0u64, "O"), (10u64, 0u64, "O"),
+        (11u64, 0u64, "Y"), (14u64, 0u64, "Y"), (6u64, 1u64, "O"), (9u64, 1u64, "O"),
+        (10u64, 1u64, "O"), (13u64, 1u64, "O"), (3u64, 2u64, "Y"), (16u64, 2u64, "Y"),
+        (2u64, 3u64, "Y"), (17u64, 3u64, "Y"), (1u64, 5u64, "Y"), (18u64, 5u64, "Y"),
+    ])
+}
+
+pub fn mushroom_grid(profile: str) -> Vec<str> {
+    let grid: Vec<str> = grid_new()
+    if profile == "amanita" {
+        apply_aura(mut grid)
+        put_pixels(mut grid, [
+            (7u64, 10u64, "K"), (8u64, 10u64, "K"), (11u64, 10u64, "K"), (12u64, 10u64, "K"),
+            (6u64, 12u64, "W"), (13u64, 12u64, "W"), (8u64, 13u64, "w"), (9u64, 13u64, "w"),
+            (10u64, 13u64, "w"), (11u64, 13u64, "w"), (8u64, 14u64, "K"), (9u64, 14u64, "K"),
+            (10u64, 14u64, "K"), (11u64, 14u64, "K"), (14u64, 4u64, "D"), (15u64, 5u64, "D"),
+            (13u64, 5u64, "D"),
+        ])
+    } else if profile == "psilocybe" {
+        put_pixels(mut grid, [
+            (9u64, 3u64, "C"), (10u64, 3u64, "C"), (6u64, 4u64, "M"), (7u64, 4u64, "M"),
+            (6u64, 5u64, "M"), (7u64, 5u64, "M"), (13u64, 5u64, "U"), (14u64, 5u64, "U"),
+            (11u64, 6u64, "V"), (14u64, 6u64, "U"), (15u64, 6u64, "U"), (4u64, 7u64, "L"),
+            (1u64, 2u64, "M"), (17u64, 1u64, "C"), (18u64, 11u64, "V"), (1u64, 13u64, "U"),
+            (14u64, 0u64, "L"), (4u64, 0u64, "C"), (6u64, 11u64, "K"), (7u64, 11u64, "K"),
+            (12u64, 11u64, "K"), (13u64, 11u64, "K"), (8u64, 13u64, "K"), (9u64, 13u64, "K"),
+            (10u64, 13u64, "K"), (11u64, 13u64, "K"), (8u64, 14u64, "K"), (9u64, 14u64, "P"),
+            (10u64, 14u64, "P"), (11u64, 14u64, "K"),
+        ])
+    } else if profile == "shiitake" {
+        put_pixels(mut grid, [
+            (6u64, 11u64, "g"), (8u64, 11u64, "g"), (11u64, 11u64, "g"),
+            (13u64, 11u64, "g"), (9u64, 10u64, "g"), (10u64, 10u64, "g"),
+        ])
+    } else if profile == "morchella" {
+        put_pixels(mut grid, [
+            (7u64, 10u64, "A"), (6u64, 11u64, "A"), (8u64, 11u64, "A"), (7u64, 12u64, "A"),
+            (12u64, 10u64, "A"), (11u64, 11u64, "A"), (13u64, 11u64, "A"), (12u64, 12u64, "A"),
+            (9u64, 10u64, "A"), (10u64, 10u64, "A"), (6u64, 12u64, "P"), (13u64, 12u64, "P"),
+            (8u64, 13u64, "K"), (9u64, 13u64, "K"), (10u64, 13u64, "K"), (11u64, 13u64, "K"),
+            (9u64, 14u64, "W"), (10u64, 14u64, "W"),
+        ])
+    } else if profile == "cordyceps" {
+        put_pixels(mut grid, [
+            (15u64, 14u64, "g"), (16u64, 13u64, "w"), (17u64, 12u64, "w"), (18u64, 11u64, "w"),
+            (17u64, 0u64, "C"), (18u64, 0u64, "C"), (17u64, 1u64, "C"), (17u64, 2u64, "C"),
+            (16u64, 3u64, "C"), (17u64, 3u64, "C"), (2u64, 1u64, "V"), (3u64, 1u64, "V"),
+            (2u64, 2u64, "V"), (1u64, 3u64, "V"), (2u64, 3u64, "V"),
+        ])
+    } else if profile == "mycena" {
+        put_pixels(mut grid, [
+            (7u64, 11u64, "W"), (12u64, 11u64, "W"), (6u64, 11u64, "K"), (7u64, 10u64, "K"),
+            (8u64, 11u64, "K"), (11u64, 11u64, "K"), (12u64, 10u64, "K"), (13u64, 11u64, "K"),
+            (0u64, 5u64, "S"), (1u64, 5u64, "S"), (0u64, 8u64, "S"), (1u64, 8u64, "S"),
+            (2u64, 12u64, "S"), (3u64, 12u64, "S"), (4u64, 12u64, "S"), (3u64, 15u64, "S"),
+            (4u64, 15u64, "S"),
+        ])
+    }
+    grid
+}
+
+fn fg(c: u8) -> str {
+    let out: str = "\u{1b}[38;2;"
+    out.push(rgb_of(c))
+    out.push("m")
+    out
+}
+
+fn bg(c: u8) -> str {
+    let out: str = "\u{1b}[48;2;"
+    out.push(rgb_of(c))
+    out.push("m")
+    out
+}
+
+fn row_visible_nonempty(row: str) -> bool {
+    let plain: str = render.strip_ansi(row)
+    std.text.trim(plain) != ""
+}
+
+pub fn mushroom_art(profile: str) -> Vec<str> {
+    let grid: Vec<str> = mushroom_grid(profile)
+    let rows: Vec<str> = []
+    let y: u64 = 0u64
+    while y < grid.len() {
+        let top: str = grid[y].clone()
+        let bottom: str = if y + 1u64 < grid.len() { grid[y + 1u64].clone() } else { "...................." }
+        let line: str = std.text.with_capacity(400u64)
+        for x in 0..20u64 {
+            let t: u8 = top.byte(x)
+            let b: u8 = bottom.byte(x)
+            if t == 46u8 && b == 46u8 { line.push(" ") }
+            else if b == 46u8 {
+                line.push(fg(t))
+                line.push("▀")
+                line.push(render.ANSI_RESET)
+            } else if t == 46u8 {
+                line.push(fg(b))
+                line.push("▄")
+                line.push(render.ANSI_RESET)
+            } else {
+                line.push(fg(t))
+                line.push(bg(b))
+                line.push("▀")
+                line.push(render.ANSI_RESET)
+            }
+        }
+        rows.push(line)
+        y += 2u64
+    }
+    // trim empty leading/trailing rows
+    let start: u64 = 0u64
+    while start < rows.len() && !row_visible_nonempty(rows[start]) { start += 1u64 }
+    let end: u64 = rows.len()
+    while end > start && !row_visible_nonempty(rows[end - 1u64]) { end -= 1u64 }
+    let out: Vec<str> = []
+    for i in start..end { out.push(rows[i].clone()) }
+    out
+}

@@ -1,0 +1,82 @@
+namespace kinoko_db
+
+test "X25519-ML-KEM-768 hybrid KEM roundtrips and rejects low-order/tamper" {
+    provide { std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let kp = hybrid_generate_key_pair()?
+        assert kp.algorithm == "X25519-ML-KEM-768"
+        assert kp.public_key.len() == 1216u64
+        assert kp.secret_key.len() == 2464u64
+        let (ct, ss_enc) = hybrid_encapsulate(kp.public_key.view_of())?
+        assert ct.len() == 1120u64
+        let ss_dec = hybrid_decapsulate(ct.view_of(), kp.secret_key.view_of())?
+        assert ss_enc == ss_dec
+        let bad = ct.clone()
+        bad[50u64] = bad[50u64] ^ 0x80u8
+        let ss_bad = hybrid_decapsulate(bad.view_of(), kp.secret_key.view_of())?
+        assert ss_bad != ss_enc
+        // Wrong secret key (fresh keypair) yields a different shared secret.
+        let kp2 = hybrid_generate_key_pair()?
+        let ss_wrong = hybrid_decapsulate(ct.view_of(), kp2.secret_key.view_of())?
+        assert ss_wrong != ss_enc
+        // Low-order X25519 public key must be rejected.
+        let bad_pk = kp.public_key.clone()
+        for i in 0..32u64 { bad_pk[i] = 0u8 }
+        let low: Result<(Vec<u8>, [u8; 32]), PqError> = try { hybrid_encapsulate(bad_pk.view_of())? }
+        assert low.is_err()
+    }
+}
+
+test "KPQ1 seal/open works for both AEAD ciphers and fails closed on tamper" {
+    provide { std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let kp = hybrid_generate_key_pair()?
+        let plain: Vec<u8> = b"post-quantum sqlite page payload"
+        let aad: Vec<u8> = b"kinoko-page-0"
+        for cipher in [CIPHER_AES_256_GCM, CIPHER_CHACHA20_POLY1305] {
+            let sealed = seal(plain.view_of(), kp.public_key.view_of(), aad.view_of(), cipher)?
+            assert sealed.len() == 4u64 + 1u64 + 1120u64 + 12u64 + plain.len() + 16u64
+            assert sealed[0..4] == b"KPQ1"
+            assert sealed[4u64] == cipher
+            let opened = open(sealed.view_of(), kp.secret_key.view_of(), aad.view_of())?
+            assert opened.view_of() == plain.view_of()
+            let bad_aad: Result<Vec<u8>, PqError> = try { open(sealed.view_of(), kp.secret_key.view_of(), b"wrong")? }
+            assert bad_aad.is_err()
+            let tampered = sealed.clone()
+            tampered[sealed.len() - 1u64] = tampered[sealed.len() - 1u64] ^ 1u8
+            let bad_tag: Result<Vec<u8>, PqError> = try { open(tampered.view_of(), kp.secret_key.view_of(), aad.view_of())? }
+            assert bad_tag.is_err()
+        }
+    }
+}
+
+test "PBKDF2-HMAC-SHA512 passphrase KDF matches Python hashlib and HKDF subkey" {
+    let salt: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { salt[i] = i.to_u8() }
+    let k = derive_key_passphrase("password", salt, 1000u32)?
+    assert std.enc.hex_str(k) == "de1f233bd64631eab85c064963bee16c945f880371d245221b5324c308876784"
+    assert std.enc.hex_str(k) != std.enc.hex_str(derive_key_passphrase("password", salt, 999u32)?)
+    let sub = hkdf_subkey(k, b"page-encryption")
+    assert sub != k
+    assert sub == hmac_sha256_bytes(k, b"page-encryption")
+}
+
+test "X25519-ML-KEM-768 deterministic vector matches Python/OpenSSL combiner" {
+    let seed: Vec<u8> = std.enc.hex_decode_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")?
+    let d: [u8; 32] = [0u8; 32]
+    let z: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { d[i] = seed[i]; z[i] = seed[32u64 + i] }
+    let (ek, dk) = mlkem768_keygen_internal(d, z)
+    let x_sk: [u8; 32] = [1u8; 32]
+    let x_pk: [u8; 32] = std.crypto.x25519_public(x_sk)
+    let pk: Vec<u8> = Vec.with_capacity(1216u64)
+    pk.push_bytes(x_pk)
+    pk.push_bytes(ek.view_of())
+    let sk: Vec<u8> = Vec.with_capacity(2464u64)
+    sk.push_bytes(x_sk)
+    sk.push_bytes(x_pk)
+    sk.push_bytes(dk.view_of())
+    let ephem_sk: [u8; 32] = [2u8; 32]
+    let m: [u8; 32] = [0x42u8; 32]
+    let (ct, ss) = hybrid_encapsulate_internal(pk.view_of(), ephem_sk, m)?
+    assert std.enc.hex_str(ss) == "0e888e9d150d16843bc6dae404a73260bf51f6aab816713215b5351277957e6e"
+    assert hybrid_decapsulate(ct.view_of(), sk.view_of())? == ss
+}

@@ -1,0 +1,371 @@
+namespace sse
+
+priv fn cb_get(v: std.json.Value, key: str) -> std.json.Value {
+    core.jsonx.object_get(v, key) ?? std.json.Value.Null
+}
+
+priv fn cb_at(v: std.json.Value, i: u64) -> std.json.Value {
+    core.jsonx.array_get(v, i) ?? std.json.Value.Null
+}
+
+priv fn cb_str(v: std.json.Value, key: str) -> str {
+    core.jsonx.object_get_str(v, key) ?? ""
+}
+
+priv fn cb_u64(v: std.json.Value, key: str) -> u64 {
+    core.jsonx.object_get_u64(v, key) ?? 0u64
+}
+
+priv fn cb_i64(v: std.json.Value, key: str) -> i64 {
+    core.jsonx.object_get_i64(v, key) ?? 0i64
+}
+
+priv fn cb_bool(v: std.json.Value, key: str) -> bool {
+    core.jsonx.object_get_bool(v, key) ?? false
+}
+
+priv fn cb_len(v: std.json.Value) -> u64 {
+    core.jsonx.array_len(v) ?? 0u64
+}
+
+test "config sanitizes dynamic JSON and converts to provider options" {
+    let text: str = r#"{"baseUrl":"http://127.0.0.1:8080/v1","apiKey":"secret","model":"qwen3","provider":"openai-compat","maxTurns":7,"maxCost":1.5,"contextWindow":64000,"maxOutputTokens":2048,"reasoningEffort":"high","thinkingBudget":512,"label":"local","thinkingReplay":"none","retries":4,"approvalTimeoutMs":1000,"extensionsRepo":"ext","skillsRepo":"skills","projectExtensions":true,"extra":{"nested":[1,2,3]},"unknown":true}"#
+    let cfg: core.Config = parse_config(text)?
+    assert cfg.base_url == "http://127.0.0.1:8080/v1"
+    assert cfg.api_key == "secret"
+    assert cfg.model == "qwen3"
+    assert cfg.provider == "openai-compat"
+    assert cfg.max_turns == 7u64
+    assert cfg.max_cost == 1.5
+    assert cfg.context_window == 64000u64
+    assert cfg.max_output_tokens == 2048u64
+    assert (cfg.reasoning_effort ?? "") == "high"
+    assert (cfg.thinking_budget ?? 0i64) == 512i64
+    assert (cfg.label ?? "") == "local"
+    assert (cfg.thinking_replay ?? "") == "none"
+    assert (cfg.retries ?? 0u64) == 4u64
+    assert (cfg.approval_timeout_ms ?? 0u64) == 1000u64
+    assert (cfg.extensions_repo ?? "") == "ext"
+    assert (cfg.skills_repo ?? "") == "skills"
+    assert cfg.project_extensions
+
+    let defaults: core.Config = parse_config("{}")?
+    assert defaults.base_url == "https://api.openai.com/v1"
+    assert defaults.api_key == ""
+    assert defaults.model == "gpt-4o-mini"
+    assert defaults.max_output_tokens == 8192u64
+    assert defaults.context_window == 128_000u64
+    assert defaults.provider == "openai-compat"
+    assert defaults.reasoning_effort is .None
+    assert defaults.thinking_replay is .None
+    assert !defaults.project_extensions
+
+    let ignored: core.Config = parse_config(r#"{"baseUrl":5,"maxOutputTokens":"lots","reasoningEffort":"extreme","thinkingReplay":"weird","projectExtensions":"yes","provider":"other"}"#)?
+    assert ignored.base_url == defaults.base_url
+    assert ignored.max_output_tokens == defaults.max_output_tokens
+    assert ignored.reasoning_effort is .None
+    assert ignored.thinking_replay is .None
+    assert !ignored.project_extensions
+    assert ignored.provider == "openai-compat"
+
+    let non_object: core.Config = parse_config("[]")?
+    assert non_object.base_url == defaults.base_url
+
+    let bad_json: bool = match parse_config("{") {
+        .Err(err) => err is ConfigError.BadJson,
+        .Ok(_) => false,
+    }
+    assert bad_json
+
+    let opts: core.ProviderOptions = provider_options(cfg)
+    assert opts.base_url == "http://127.0.0.1:8080/v1"
+    assert opts.api_key == "secret"
+    assert (opts.reasoning_effort ?? "") == "high"
+    assert (opts.max_output_tokens ?? 0u64) == 2048u64
+    assert (opts.thinking_budget ?? 0i64) == 512i64
+    assert opts.thinking_replay is core.ThinkingReplay.None
+    let turn_opts: core.ProviderOptions = provider_options(defaults)
+    assert turn_opts.thinking_replay is core.ThinkingReplay.Turn
+}
+
+test "body builder emits messages tools images thinking and options" {
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move src)
+    let args: std.json.Value = core.jsonx.parse(r#"{"path":"a.txt"}"#)?
+    let schema: std.json.Value = core.jsonx.parse(r#"{"type":"object","properties":{"path":{"type":"string"}}}"#)?
+    let req = core.ProviderRequest {
+        model: "qwen3",
+        system: "be brief",
+        messages: [
+            core.Message {
+                id: "u1",
+                role: core.Role.User,
+                content: "read it",
+                images: [core.Image { mime: "image/jpeg", data: "QUJD" }],
+            },
+            core.Message {
+                id: "a1",
+                role: core.Role.Assistant,
+                content: "calling",
+                thinking: Option.Some("plan"),
+                tool_calls: [core.ToolCall { id: "call_1", name: "read", args }],
+            },
+            core.Message {
+                id: "t1",
+                role: core.Role.Tool,
+                content: "file body",
+                tool_call_id: Option.Some("call_1"),
+                images: [core.Image { mime: "image/png", data: "QQ" }],
+            },
+        ],
+        tools: [core.ToolSpec { name: "read", description: "read a file", schema }],
+        cancel: src.token(),
+    }
+    let opts = core.ProviderOptions {
+        base_url: "http://127.0.0.1:9000/v1",
+        api_key: "k",
+        reasoning_effort: Option.Some("high"),
+        max_output_tokens: Option.Some(512u64),
+        thinking_budget: Option.Some(256i64),
+        thinking_replay: core.ThinkingReplay.Turn,
+    }
+    let encoded: str = encode_body(req, opts)
+    let body: std.json.Value = core.jsonx.parse(encoded)?
+    assert cb_str(body, "model") == "qwen3"
+    assert cb_bool(body, "stream")
+    assert cb_bool(cb_get(body, "stream_options"), "include_usage")
+    assert cb_bool(body, "return_progress")
+    assert cb_str(body, "reasoning_effort") == "high"
+    assert cb_u64(body, "max_tokens") == 512u64
+    assert cb_u64(body, "reasoning_budget_tokens") == 256u64
+    assert cb_bool(body, "parallel_tool_calls")
+    let tools: std.json.Value = cb_get(body, "tools")
+    assert cb_len(tools) == 1u64
+    assert cb_str(cb_at(tools, 0u64), "type") == "function"
+    assert cb_str(cb_get(cb_at(tools, 0u64), "function"), "name") == "read"
+
+    let msgs: std.json.Value = cb_get(body, "messages")
+    assert cb_len(msgs) == 5u64
+    assert cb_str(cb_at(msgs, 0u64), "role") == "system"
+    let user: std.json.Value = cb_at(msgs, 1u64)
+    assert cb_str(user, "role") == "user"
+    let user_parts: std.json.Value = cb_get(user, "content")
+    assert cb_len(user_parts) == 2u64
+    assert cb_str(cb_at(user_parts, 0u64), "type") == "text"
+    assert cb_str(cb_at(user_parts, 0u64), "text") == "read it"
+    assert cb_str(cb_get(cb_at(user_parts, 1u64), "image_url"), "url") == "data:image/jpeg;base64,QUJD"
+
+    let assistant: std.json.Value = cb_at(msgs, 2u64)
+    assert cb_str(assistant, "role") == "assistant"
+    assert cb_str(assistant, "reasoning_content") == "plan"
+    let call: std.json.Value = cb_at(cb_get(assistant, "tool_calls"), 0u64)
+    assert cb_str(call, "id") == "call_1"
+    assert cb_str(cb_get(call, "function"), "arguments") == r#"{"path":"a.txt"}"#
+
+    let tool_msg: std.json.Value = cb_at(msgs, 3u64)
+    assert cb_str(tool_msg, "role") == "tool"
+    assert cb_str(tool_msg, "content") == "file body"
+    assert cb_str(tool_msg, "tool_call_id") == "call_1"
+
+    let extra: std.json.Value = cb_at(msgs, 4u64)
+    assert cb_str(extra, "role") == "user"
+    let extra_parts: std.json.Value = cb_get(extra, "content")
+    assert cb_len(extra_parts) == 2u64
+    assert cb_str(cb_at(extra_parts, 0u64), "text") == "[the image from the tool result above]"
+    assert cb_str(cb_get(cb_at(extra_parts, 1u64), "image_url"), "url") == "data:image/png;base64,QQ"
+}
+
+test "several tool results carry their images in one following user message" {
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move src)
+    let req = core.ProviderRequest {
+        model: "m",
+        system: "",
+        messages: [
+            core.Message { id: "1", role: core.Role.User, content: "compare" },
+            core.Message {
+                id: "2",
+                role: core.Role.Assistant,
+                content: "",
+                tool_calls: [
+                    core.ToolCall { id: "a", name: "view", args: std.json.Value.Null },
+                    core.ToolCall { id: "b", name: "view", args: std.json.Value.Null },
+                ],
+            },
+            core.Message {
+                id: "3",
+                role: core.Role.Tool,
+                content: "one",
+                tool_call_id: Option.Some("a"),
+                images: [core.Image { mime: "image/png", data: "QQ" }],
+            },
+            core.Message {
+                id: "4",
+                role: core.Role.Tool,
+                content: "two",
+                tool_call_id: Option.Some("b"),
+                images: [core.Image { mime: "image/png", data: "Qg" }],
+            },
+        ],
+        tools: [],
+        cancel: src.token(),
+    }
+    let opts = core.ProviderOptions { base_url: "http://127.0.0.1:9000/v1", api_key: "k" }
+    let body: std.json.Value = core.jsonx.parse(encode_body(req, opts))?
+    let msgs: std.json.Value = cb_get(body, "messages")
+    assert cb_len(msgs) == 5u64
+    assert cb_str(cb_at(msgs, 1u64), "role") == "assistant"
+    let calls: std.json.Value = cb_get(cb_at(msgs, 1u64), "tool_calls")
+    assert cb_len(calls) == 2u64
+    assert cb_str(cb_get(cb_at(calls, 0u64), "function"), "arguments") == "{}"
+    assert cb_str(cb_at(msgs, 2u64), "role") == "tool"
+    assert cb_str(cb_at(msgs, 3u64), "role") == "tool"
+    let extra: std.json.Value = cb_at(msgs, 4u64)
+    assert cb_str(extra, "role") == "user"
+    let parts: std.json.Value = cb_get(extra, "content")
+    assert cb_len(parts) == 3u64
+    assert cb_str(cb_at(parts, 0u64), "text") == "[the images from the tool result above]"
+    assert cb_str(cb_get(cb_at(parts, 1u64), "image_url"), "url") == "data:image/png;base64,QQ"
+    assert cb_str(cb_get(cb_at(parts, 2u64), "image_url"), "url") == "data:image/png;base64,Qg"
+}
+
+test "replay none, effort override, local off switch, and cloud omissions" {
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move src)
+    let opts = core.ProviderOptions {
+        base_url: "http://127.0.0.1:9000/v1",
+        api_key: "k",
+        reasoning_effort: Option.Some("low"),
+        thinking_budget: Option.Some(2048i64),
+        thinking_replay: core.ThinkingReplay.None,
+    }
+    let req = core.ProviderRequest {
+        model: "m",
+        system: "",
+        messages: [
+            core.Message { id: "1", role: core.Role.User, content: "hi" },
+            core.Message { id: "2", role: core.Role.Assistant, content: "draft", thinking: Option.Some("an old draft") },
+            core.Message { id: "3", role: core.Role.User, content: "next" },
+            core.Message {
+                id: "4",
+                role: core.Role.Assistant,
+                content: "",
+                thinking: Option.Some("let me see"),
+                stop: Option.Some(core.StopReason.Length),
+            },
+            core.Message { id: "5", role: core.Role.User, content: "go" },
+        ],
+        tools: [],
+        effort: Option.Some("off"),
+        cancel: src.token(),
+    }
+    let body: std.json.Value = core.jsonx.parse(encode_body(req, opts))?
+    let msgs: std.json.Value = cb_get(body, "messages")
+    assert cb_len(msgs) == 5u64
+    assert !(core.jsonx.object_get(cb_at(msgs, 1u64), "reasoning_content") is .Some(_))
+    assert cb_str(cb_at(msgs, 3u64), "reasoning_content") == "let me see"
+    assert cb_str(body, "reasoning_effort") == "off"
+    assert cb_u64(body, "reasoning_budget_tokens") == 2048u64
+    assert cb_bool(cb_get(body, "chat_template_kwargs"), "enable_thinking") == false
+
+    let done_req = core.ProviderRequest {
+        model: "m",
+        system: "",
+        messages: [
+            core.Message { id: "1", role: core.Role.User, content: "hi" },
+            core.Message { id: "2", role: core.Role.Assistant, content: "draft", thinking: Option.Some("old") },
+            core.Message { id: "3", role: core.Role.User, content: "next" },
+            core.Message { id: "4", role: core.Role.Assistant, content: "ok", thinking: Option.Some("x") },
+        ],
+        tools: [],
+        cancel: src.token(),
+    }
+    let done_body: std.json.Value = core.jsonx.parse(encode_body(done_req, opts))?
+    let done_msgs: std.json.Value = cb_get(done_body, "messages")
+    assert !(core.jsonx.object_get(cb_at(done_msgs, 3u64), "reasoning_content") is .Some(_))
+
+    let cloud_opts = core.ProviderOptions {
+        base_url: "https://api.openai.com/v1",
+        api_key: "k",
+        reasoning_effort: Option.None,
+        thinking_budget: Option.None,
+        thinking_replay: core.ThinkingReplay.Turn,
+    }
+    let cloud_req = core.ProviderRequest {
+        model: "m",
+        system: "",
+        messages: [core.Message { id: "1", role: core.Role.User, content: "hi" }],
+        tools: [],
+        effort: Option.Some("off"),
+        budget: Option.Some(0i64),
+        cancel: src.token(),
+    }
+    let cloud_body: std.json.Value = core.jsonx.parse(encode_body(cloud_req, cloud_opts))?
+    assert cb_str(cloud_body, "reasoning_effort") == "off"
+    assert !(core.jsonx.object_get(cloud_body, "chat_template_kwargs") is .Some(_))
+    assert !(core.jsonx.object_get(cloud_body, "reasoning_budget_tokens") is .Some(_))
+    assert !(core.jsonx.object_get(cloud_body, "return_progress") is .Some(_))
+    assert !(core.jsonx.object_get(cloud_body, "parallel_tool_calls") is .Some(_))
+    assert !(core.jsonx.object_get(cloud_body, "max_tokens") is .Some(_))
+
+    let local_zero = core.ProviderRequest {
+        model: "m",
+        system: "",
+        messages: [core.Message { id: "1", role: core.Role.User, content: "hi" }],
+        tools: [],
+        effort: Option.Some("high"),
+        budget: Option.Some(0i64),
+        cancel: src.token(),
+    }
+    let local_body: std.json.Value = core.jsonx.parse(encode_body(local_zero, opts))?
+    assert cb_i64(local_body, "reasoning_budget_tokens") == -1i64
+    assert !(core.jsonx.object_get(local_body, "chat_template_kwargs") is .Some(_))
+}
+
+test "replay turn keeps thinking since the last user turn and ignores kinoko nudges" {
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move src)
+    let req = core.ProviderRequest {
+        model: "m",
+        system: "",
+        messages: [
+            core.Message { id: "1", role: core.Role.User, content: "build it" },
+            core.Message {
+                id: "2",
+                role: core.Role.Assistant,
+                content: "",
+                thinking: Option.Some("an old plan"),
+                tool_calls: [core.ToolCall { id: "a", name: "read", args: std.json.Value.Null }],
+            },
+            core.Message { id: "3", role: core.Role.Tool, content: "ok", tool_call_id: Option.Some("a") },
+            core.Message { id: "4", role: core.Role.User, content: "what happened?" },
+            core.Message {
+                id: "5",
+                role: core.Role.Assistant,
+                content: "",
+                thinking: Option.Some("I was cut off; next: input/"),
+                tool_calls: [core.ToolCall { id: "b", name: "bash", args: std.json.Value.Null }],
+            },
+            core.Message { id: "6", role: core.Role.Tool, content: "files", tool_call_id: Option.Some("b") },
+            core.Message { id: "7", role: core.Role.User, content: "[kinoko] Your last reply had no answer" },
+            core.Message {
+                id: "8",
+                role: core.Role.Assistant,
+                content: "writing input/",
+                thinking: Option.Some("input/ next, then audio/"),
+            },
+        ],
+        tools: [],
+        cancel: src.token(),
+    }
+    let opts = core.ProviderOptions {
+        base_url: "https://api.openai.com/v1",
+        api_key: "k",
+        thinking_replay: core.ThinkingReplay.Turn,
+    }
+    let body: std.json.Value = core.jsonx.parse(encode_body(req, opts))?
+    let msgs: std.json.Value = cb_get(body, "messages")
+    assert !(core.jsonx.object_get(cb_at(msgs, 1u64), "reasoning_content") is .Some(_))
+    assert cb_str(cb_at(msgs, 4u64), "reasoning_content") == "I was cut off; next: input/"
+    assert cb_str(cb_at(msgs, 7u64), "reasoning_content") == "input/ next, then audio/"
+}

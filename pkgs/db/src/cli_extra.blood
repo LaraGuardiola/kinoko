@@ -1,0 +1,149 @@
+/// CLI subcommands for sessions, kv/audit, and sealed vault files.
+namespace kinoko_db
+
+pub fn cmd_session(sub: str, rest: [str], path: str, opts: DbOpenOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    try {
+        provide { Open(path, opts) } {
+            apply_schema(now_ms())?
+            if sub == "list" {
+                let rows = list_sessions(ListSessionsOptions { limit: 50i64 })?
+                for s in rows {
+                    let title: str = s.title ?? ""
+                    out("${s.id}  ${s.cwd}  (${s.message_count} msgs)  $title\n")
+                }
+                0u8
+            } else if sub == "get" {
+                let pos = positionals(rest, ["--db", "--home", "--passphrase", "--iterations", "--cipher"])
+                if pos.len() < 1u64 {
+                    err_line("session get requires <id>")
+                    2u8
+                } else if get_session(pos[0u64].clone())? is .Some(detail) {
+                    out("session ${detail.session.id} messages=${detail.messages.len()} branches=${detail.branches.len()} compactions=${detail.compactions.len()}\n")
+                    0u8
+                } else {
+                    err_line("session not found: ${pos[0u64]}")
+                    1u8
+                }
+            } else if sub == "search" {
+                let pos = positionals(rest, ["--db", "--home", "--limit", "--passphrase", "--iterations", "--cipher"])
+                let query: str = std.text.join(pos, " ").trim()
+                if query.is_empty() {
+                    err_line("session search requires <query>")
+                    2u8
+                } else {
+                    let limit: i64 = std.num.parse_i64(flag_value(rest, "--limit") ?? "20") ?? 20i64
+                    let hits = search_sessions(query, limit)?
+                    for h in hits {
+                        out("${h.session_id}  ${h.message_id}  [${h.role}] ${h.content}\n")
+                    }
+                    0u8
+                }
+            } else if sub == "fork" {
+                let pos = positionals(rest, ["--db", "--home", "--passphrase", "--iterations", "--cipher"])
+                if pos.len() < 2u64 {
+                    err_line("session fork requires <session-id> <branch-name> [from-message-id]")
+                    2u8
+                } else {
+                    let from: Option<str> = if pos.len() >= 3u64 { .Some(pos[2u64].clone()) } else { .None }
+                    let branch = try { fork_branch(pos[0u64].clone(), pos[1u64].clone(), from, 0i64)? } catch { _ => fail sql.Error.Internal }
+                    out("forked ${branch.id} (${branch.name})\n")
+                    0u8
+                }
+            } else if sub == "delete" {
+                let pos = positionals(rest, ["--db", "--home", "--passphrase", "--iterations", "--cipher"])
+                if pos.len() < 1u64 {
+                    err_line("session delete requires <id>")
+                    2u8
+                } else if delete_session(pos[0u64].clone())? {
+                    out("deleted ${pos[0u64]}\n")
+                    0u8
+                } else {
+                    err_line("session not found: ${pos[0u64]}")
+                    1u8
+                }
+            } else {
+                err_line("unknown session command: $sub")
+                2u8
+            }
+        }
+    } catch { e => { err_line("session: ${e}"); 1u8 } }
+}
+
+pub fn cmd_db_aux(sub: str, rest: [str], path: str, opts: DbOpenOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    try {
+        provide { Open(path, opts) } {
+            apply_schema(now_ms())?
+            let pos = positionals(rest, ["--db", "--home", "--passphrase", "--iterations", "--cipher"])
+            if sub == "kv-get" && pos.len() >= 2u64 {
+                match kv_get(pos[1u64].clone(), pos[0u64].clone())? {
+                    .Some(v) => out("$v\n"),
+                    .None => out("null\n"),
+                }
+                0u8
+            } else if sub == "kv-set" && pos.len() >= 3u64 {
+                kv_set(pos[1u64].clone(), pos[2u64].clone(), pos[0u64].clone(), 0i64)?
+                out("ok\n")
+                0u8
+            } else if sub == "kv-delete" && pos.len() >= 2u64 {
+                let removed = kv_delete(pos[1u64].clone(), pos[0u64].clone())?
+                out(if removed { "deleted\n" } else { "not found\n" })
+                0u8
+            } else if sub == "audit" && pos.len() >= 1u64 {
+                let args_json: str = if pos.len() >= 2u64 { pos[1u64].clone() } else { "{}" }
+                let _ = try { log_tool_audit(ToolAuditInput { tool_name: pos[0u64].clone(), args_json })? } catch { _ => fail sql.Error.Internal }
+                out("audit logged\n")
+                0u8
+            } else if sub == "vacuum" {
+                vacuum()?
+                out("vacuum ok\n")
+                0u8
+            } else if sub == "checkpoint" {
+                checkpoint()?
+                close_checkpoint()?
+                out("checkpoint ok\n")
+                0u8
+            } else {
+                err_line("bad args for $sub")
+                2u8
+            }
+        }
+    } catch { e => { err_line("db $sub: ${e}"); 1u8 } }
+}
+
+pub fn cmd_vault(sub: str, rest: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let pos = positionals(rest, [])
+    if pos.len() < 3u64 {
+        err_line("usage: vault seal|open <src> <dst> <passphrase>")
+        return 2u8
+    }
+    if sub == "seal" {
+        try {
+            let n = seal_file(pos[0u64].clone(), pos[1u64].clone(), pos[2u64].clone(), vault_default_params())?
+            out("sealed $n bytes\n")
+            0u8
+        } catch {
+            VaultError.Random => { err_line("vault seal failed: random"); 1u8 },
+            VaultError.Kdf => { err_line("vault seal failed: kdf"); 1u8 },
+            VaultError.Seal => { err_line("vault seal failed: seal"); 1u8 },
+            VaultError.Malformed => { err_line("vault seal failed: malformed"); 1u8 },
+            VaultError.BadTag => { err_line("vault seal failed: bad tag"); 1u8 },
+            VaultError.Io => { err_line("vault seal failed: io"); 1u8 },
+        }
+    } else if sub == "open" {
+        try {
+            let n = open_file(pos[0u64].clone(), pos[1u64].clone(), pos[2u64].clone())?
+            out("opened $n bytes\n")
+            0u8
+        } catch {
+            VaultError.Random => { err_line("vault open failed: random"); 1u8 },
+            VaultError.Kdf => { err_line("vault open failed: kdf"); 1u8 },
+            VaultError.Seal => { err_line("vault open failed: seal"); 1u8 },
+            VaultError.Malformed => { err_line("vault open failed: malformed"); 1u8 },
+            VaultError.BadTag => { err_line("vault open failed: bad tag"); 1u8 },
+            VaultError.Io => { err_line("vault open failed: io"); 1u8 },
+        }
+    } else {
+        err_line("unknown vault command: $sub")
+        2u8
+    }
+}

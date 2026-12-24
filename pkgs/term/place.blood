@@ -1,0 +1,117 @@
+/// "Where am I": the cwd with ~ for home plus the git branch, read from .git/HEAD directly (no git
+/// process, no blocking). Ported from place.ts.
+namespace kterm;
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res: Option<str> = try { Option.Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    res
+}
+
+priv fn read_head(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let git_path: str = std.path.join_in(flavor, dir, ".git")
+    let git_dir: str = git_path.clone()
+    match read_text_opt(git_path) {
+        .Some(pointer) => {
+            if pointer.starts_with("gitdir:") {
+                let raw: str = std.text.trim(pointer[7u64..pointer.len()])
+                let parent_i: Option<str> = try { Option.Some(std.path.parent_in(flavor, git_path)?) } catch {
+                    std.NotFound {} => Option.None,
+                }
+                match parent_i {
+                    .Some(parent) => {
+                        let joined: str = std.path.join_in(flavor, parent, raw)
+                        git_dir = std.path.normalize_in(flavor, joined)
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    let head_path: str = std.path.join_in(flavor, git_dir, "HEAD")
+    let head_opt: Option<str> = read_text_opt(head_path)
+    match head_opt {
+        .None => Option.None,
+        .Some(head) => {
+            let ref_text: str = std.text.trim(head)
+            if ref_text.starts_with("ref: ") {
+                let mut_ref: str = ref_text[5u64..ref_text.len()].clone()
+                if mut_ref.starts_with("refs/heads/") { mut_ref = mut_ref[11u64..mut_ref.len()].clone() }
+                Option.Some(mut_ref)
+            } else {
+                let n: u64 = std.num.min<u64>(7u64, ref_text.len())
+                Option.Some(ref_text[0..n].clone())
+            }
+        },
+    }
+}
+
+/// The checked-out branch (or a short sha when detached), walking up from cwd; None outside a repo.
+pub fn git_branch(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let dir_start: str = std.sys.Fs.resolve(cwd) ?? std.path.normalize_in(flavor, cwd)
+    let dir: str = dir_start
+    while true {
+        match read_head(dir) {
+            .Some(branch) => return Option.Some(branch),
+            .None => (),
+        }
+        let parent_opt: Option<str> = try { Option.Some(std.path.parent_in(flavor, dir)?) } catch {
+            std.NotFound {} => Option.None,
+        }
+        match parent_opt {
+            .None => return Option.None,
+            .Some(parent) => {
+                if parent == dir { return Option.None }
+                dir = parent
+            },
+        }
+    }
+    Option.None
+}
+
+/// Home folder from env (HOME, then USERPROFILE).
+pub fn user_home() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(v) => if v.len() > 0u64 { v } else { std.sys.Env.var("USERPROFILE") ?? "" },
+        .None => std.sys.Env.var("USERPROFILE") ?? "",
+    }
+}
+
+/// "~/Projects/kinoko (master)", or just the path outside a repository.
+pub fn place_line(cwd: str, home: str) -> str needs { std.sys.Fs } {
+    let in_home: bool = home.len() > 0u64 && (cwd == home || {
+        if cwd.starts_with(home) && cwd.len() > home.len() {
+            cwd.byte(home.len()) == 47u8
+        } else {
+            false
+        }
+    })
+    let path: str = std.text.with_capacity(cwd.len + 1u64)
+    if in_home {
+        path.push("~")
+        path.push(cwd[home.len()..cwd.len()])
+    } else {
+        path.push(cwd)
+    }
+    match git_branch(cwd) {
+        .None => path,
+        .Some(branch) => {
+            let out: str = std.text.with_capacity(path.len + branch.len + 4u64)
+            out.push(path)
+            out.push(" (")
+            out.push(branch)
+            out.push(")")
+            out
+        },
+    }
+}
+
+/// placeLine(cwd, home=userHome()).
+pub fn place_line_default(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    place_line(cwd, user_home())
+}

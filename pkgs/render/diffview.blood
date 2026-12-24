@@ -1,0 +1,331 @@
+/// Diff blocks, read like a code review: added/removed lines on tinted rows, changed words
+/// marked brighter, file/hunk headers set apart, code highlighted in the file's language.
+/// Ported 1-1 from src/tui/diff.ts.
+namespace render
+
+const DV_FG_OFF: str = "\x1b[39m"
+const DV_BOLD_OFF: str = "\x1b[22m"
+
+pub const ADDED_BG: str = "\x1b[48;2;34;62;46m"
+pub const REMOVED_BG: str = "\x1b[48;2;70;36;44m"
+const ADDED_WORD: str = "\x1b[48;2;46;102;64m"
+const REMOVED_WORD: str = "\x1b[48;2;122;46;58m"
+
+@derive(std.Eq)
+pub struct DiffLine {
+    pub text: str,
+    pub bg: Option<str>,
+}
+
+/// A diff fence, or an unlabelled fence whose text is plainly a diff.
+pub fn is_diff(lang: str, lines: [str]) -> bool {
+    let name: str = ascii_lower(lang)
+    if name == "diff" || name == "patch" {
+        return true
+    }
+    if name.len > 0u64 {
+        return false
+    }
+    let first: Option<u64> = {
+        let found: Option<u64> = .None
+        for i in 0..lines.len {
+            if !std.text.trim(lines[i]).is_empty() {
+                found = .Some(i)
+                break
+            }
+        }
+        found
+    }
+    let idx: u64 = match first {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let head: str = lines[idx]
+    if head.starts_with("diff --git ") || head.starts_with("@@ ") {
+        return true
+    }
+    if head.starts_with("--- ") && idx + 1u64 < lines.len {
+        return lines[idx + 1u64].starts_with("+++ ")
+    }
+    false
+}
+
+priv fn dv_paint(color: str, text: str) -> str {
+    if text.len == 0u64 {
+        return ""
+    }
+    let out: str = color.clone()
+    out.push(text)
+    out.push(DV_FG_OFF)
+    out
+}
+
+@derive(Copy)
+struct WordChange {
+    valid: bool,
+    old_lo: u64,
+    old_hi: u64,
+    now_lo: u64,
+    now_hi: u64,
+}
+
+/// What changed between a removed line and the added line that replaced it, as scalar ranges.
+priv fn changed_words(old: str, now: str) -> WordChange {
+    let a: Vec<Cell> = cells(old)
+    let b: Vec<Cell> = cells(now)
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let start: u64 = 0u64
+    while start < n && a[start].text == b[start].text {
+        start += 1u64
+    }
+    let tail: u64 = 0u64
+    while tail < n - start && a[a.len() - 1u64 - tail].text == b[b.len() - 1u64 - tail].text {
+        tail += 1u64
+    }
+    if (start + tail) * 10u64 < n * 3u64 {
+        return WordChange { valid: false, old_lo: 0, old_hi: 0, now_lo: 0, now_hi: 0 }
+    }
+    WordChange {
+        valid: true,
+        old_lo: start,
+        old_hi: a.len() - tail,
+        now_lo: start,
+        now_hi: b.len() - tail,
+    }
+}
+
+/// `text` (with colours) with visible cells in `[from, to)` on `on`, then back to `base`.
+priv fn mark_cells(text: str, from: u64, to: u64, on: str, base: str) -> str {
+    if from >= to {
+        return text.clone()
+    }
+    let out: str = ""
+    let at: u64 = 0u64
+    for cell in cells(text) {
+        if cell.seq {
+            out.push(cell.text)
+            continue
+        }
+        if at == from {
+            out.push(on)
+        }
+        out.push(cell.text)
+        at += 1u64
+        if at == to {
+            out.push(base)
+        }
+    }
+    out
+}
+
+/// The file's language from a `+++ b/src/x.ts` or `--- a/...` header.
+priv fn diff_language(path: str) -> str {
+    let t: str = std.text.trim(path)
+    let tab: u64 = t.find("\t") ?? t.len
+    let core: str = t[0..tab].clone()
+    let dot: u64 = core.rfind(".") ?? core.len
+    if dot >= core.len || dot + 1u64 >= core.len {
+        return ""
+    }
+    let ext: str = core[dot + 1u64..core.len].clone()
+    let ok: bool = ext.len > 0u64 && for i in 0..ext.len {
+        let c: u8 = ext.byte(i)
+        let good: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '_' || c == '+' || c == '-'
+        if !good { break false }
+    } else { true }
+    if ok { ascii_lower(ext) } else { "" }
+}
+
+/// A git/diff metadata line (not code).
+priv fn diff_meta_line(text: str) -> bool {
+    text.starts_with("diff --git") || text.starts_with("index ") || text.starts_with("new file")
+        || text.starts_with("deleted file") || text.starts_with("similarity")
+        || text.starts_with("rename ") || text.starts_with("old mode")
+        || text.starts_with("new mode") || text.starts_with("\\ ")
+}
+
+priv fn diff_code(body: str, lang: str, state: HighlightState, fallback: str) -> (str, HighlightState) {
+    if lang.len == 0u64 {
+        let next: HighlightState = HighlightState {
+            in_block: state.in_block,
+            in_string: state.in_string.clone(),
+        }
+        return (dv_paint(fallback, body), next)
+    }
+    highlight_line(body, lang, state)
+}
+
+priv fn diff_push(mut out: Vec<DiffLine>, text: str, bg: Option<str>) {
+    out.push(DiffLine { text: text.clone(), bg: bg.clone() })
+}
+
+/// Colours unified-diff lines like src/tui/diff.ts diffLines.
+pub fn diff_lines(lines: [str]) -> Vec<DiffLine> {
+    let out: Vec<DiffLine> = Vec.new<DiffLine>()
+    let lang: str = ""
+    let state: HighlightState = HighlightState {}
+    let i: u64 = 0u64
+    while i < lines.len {
+        let line: str = lines[i]
+        if line.starts_with("--- ") && i + 1u64 < lines.len && lines[i + 1u64].starts_with("+++ ") {
+            let next: str = lines[i + 1u64]
+            let raw_path: str = if next[4u64..next.len].contains("/dev/null") {
+                line[4u64..line.len].clone()
+            } else {
+                next[4u64..next.len].clone()
+            }
+            let found: str = diff_language(raw_path)
+            if found.len > 0u64 {
+                lang = found
+            }
+            let first: str = BOLD.clone()
+            first.push(diff_paint_keep(SYNTAX_TYPE, line))
+            first.push(DV_BOLD_OFF)
+            let second: str = BOLD.clone()
+            second.push(diff_paint_keep(SYNTAX_TYPE, next))
+            second.push(DV_BOLD_OFF)
+            diff_push(mut out, first, .None)
+            diff_push(mut out, second, .None)
+            i += 2u64
+            continue
+        }
+        if diff_meta_line(line) {
+            diff_push(mut out, dv_paint(SYNTAX_COMMENT, line), .None)
+            i += 1u64
+            continue
+        }
+        if line.starts_with("@@") {
+            let rel: u64 = line[2u64..line.len].find("@@") ?? (line.len - 2u64)
+            let close: u64 = rel + 2u64
+            if close + 2u64 <= line.len {
+                let end: u64 = close + 2u64
+                let head: str = dv_paint(SYNTAX_FN, line[0..end].clone())
+                let rest: str = dv_paint(SYNTAX_COMMENT, line[end..line.len].clone())
+                head.push(rest)
+                diff_push(mut out, head, .None)
+                i += 1u64
+                continue
+            }
+        }
+        if !line.starts_with("-") && !line.starts_with("+") {
+            let run = diff_code(line, lang, state, SYNTAX_PLAIN)
+            state = run.1
+            diff_push(mut out, run.0, .None)
+            i += 1u64
+            continue
+        }
+        let end: u64 = {
+            let j: u64 = i
+            while j < lines.len && lines[j].starts_with("-") && !lines[j].starts_with("--- ") {
+                j += 1u64
+            }
+            j
+        }
+        let plus: u64 = {
+            let j: u64 = end
+            while j < lines.len && lines[j].starts_with("+") && !lines[j].starts_with("+++ ") {
+                j += 1u64
+            }
+            j
+        }
+        let removed: Vec<str> = Vec.new<str>()
+        for k in i..end {
+            removed.push(lines[k][1u64..lines[k].len].clone())
+        }
+        let added: Vec<str> = Vec.new<str>()
+        for k in end..plus {
+            added.push(lines[k][1u64..lines[k].len].clone())
+        }
+        if removed.len() + added.len() == 0u64 {
+            let run = diff_code(line, lang, state, SYNTAX_PLAIN)
+            state = run.1
+            diff_push(mut out, run.0, .None)
+            i += 1u64
+            continue
+        }
+        let pairs: Vec<WordChange> = Vec.new<WordChange>()
+        for n in 0..removed.len() {
+            if removed.len() == added.len() && n < added.len() {
+                pairs.push(changed_words(removed[n], added[n]))
+            } else {
+                pairs.push(WordChange { valid: false, old_lo: 0, old_hi: 0, now_lo: 0, now_hi: 0 })
+            }
+        }
+        for n in 0..removed.len() {
+            let body_run = diff_code(removed[n], lang, state, SYNTAX_REMOVED)
+            state = body_run.1
+            let body: str = if pairs[n].valid {
+                mark_cells(body_run.0, pairs[n].old_lo, pairs[n].old_hi, REMOVED_WORD, REMOVED_BG)
+            } else {
+                body_run.0
+            }
+            let row: str = dv_paint(SYNTAX_REMOVED, "-")
+            row.push(body)
+            diff_push(mut out, row, .Some(REMOVED_BG.clone()))
+        }
+        for n in 0..added.len() {
+            let body_run = diff_code(added[n], lang, state, SYNTAX_ADDED)
+            state = body_run.1
+            let body: str = if n < pairs.len() && pairs[n].valid {
+                mark_cells(body_run.0, pairs[n].now_lo, pairs[n].now_hi, ADDED_WORD, ADDED_BG)
+            } else {
+                body_run.0
+            }
+            let row: str = dv_paint(SYNTAX_ADDED, "+")
+            row.push(body)
+            diff_push(mut out, row, .Some(ADDED_BG.clone()))
+        }
+        i = plus
+    }
+    out
+}
+
+/// Paint preserving a foreground reset instead of appending it twice for compound headers.
+priv fn diff_paint_keep(color: str, text: str) -> str {
+    if text.len == 0u64 {
+        return ""
+    }
+    let out: str = color.clone()
+    out.push(text)
+    out.push(DV_FG_OFF)
+    out
+}
+
+pub fn render_diff(patch: str, color: bool) -> Vec<str> {
+    let lines: Vec<str> = std.text.split(patch, "\n")
+    let n: u64 = if patch.ends_with("\n") && lines.len() > 0u64 { lines.len() - 1u64 } else { lines.len() }
+    let source: Vec<str> = Vec.new<str>()
+    for i in 0..n {
+        source.push(lines[i].clone())
+    }
+    let rows: Vec<DiffLine> = diff_lines(source)
+    let out: Vec<str> = Vec.new<str>()
+    for row in rows {
+        if color {
+            match row.bg {
+                .Some(bg) => {
+                    let line: str = bg.clone()
+                    line.push(row.text)
+                    line.push(RESET)
+                    out.push(line)
+                },
+                .None => out.push(row.text.clone()),
+            }
+        } else {
+            out.push(strip_ansi(row.text))
+        }
+    }
+    out
+}
+
+/// Joins rendered diff rows with newlines (compatibility helper for the preview).
+pub fn diff_text(patch: str, color: bool) -> str {
+    let rows: Vec<str> = render_diff(patch, color)
+    let out: str = ""
+    for row in rows {
+        out.push(row)
+        out.push("\n")
+    }
+    out
+}

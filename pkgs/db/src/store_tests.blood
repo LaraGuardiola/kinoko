@@ -1,0 +1,60 @@
+namespace kinoko_db
+
+test "session CRUD, branches, compactions and FTS5 search on memory SQLite" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        provide { sql.sqlite.Memory } {
+            apply_schema(1_700_000_000_000)?
+            let created = create_session(CreateSessionInput { id: "s1", cwd: "/work/demo", model: "local/llama", title: .None, created_at: 100i64 })?
+            assert created.id == "s1"
+            assert created.active_branch_id == .Some("s1:main")
+            assert created.message_count == 0
+
+            let m1 = append_message("s1", MessageInput { id: "m1", role: "user", content: "Use helix editor for Rust projects", thinking: .Some("pick an editor") }, .None, 110i64)?
+            assert m1.seq == 1
+            assert m1.tokens_est > 0
+            let m2 = append_message("s1", MessageInput { id: "m2", parent_id: .Some("m1"), role: "assistant", content: "Helix is configured in languages.toml", tool_calls_json: .Some("[]") }, .None, 120i64)?
+            assert m2.parent_id == .Some("m1")
+
+            let detail = get_session("s1")?
+            let .Some(detail) = detail else { fail sql.Error.NotFound }
+            assert detail.messages.len() == 2
+            assert detail.branches.len() == 1
+            assert detail.session.title == .Some("Use helix editor for Rust projects")
+            assert detail.session.message_count == 2
+
+            let hits = search_sessions("helix", 10i64)?
+            assert hits.len() == 2
+            let hits2 = search_sessions("languages.toml", 10i64)?
+            assert hits2.len() == 1 && hits2[0].message_id == "m2"
+
+            set_session_model("s1", "other/model", "http://localhost:8000/v1", .Some(32768i64), 130i64)?
+            let detail2 = get_session("s1")?
+            let .Some(detail2) = detail2 else { fail sql.Error.NotFound }
+            assert detail2.session.active_model == .Some("other/model")
+            assert detail2.session.active_context_window == .Some(32768i64)
+
+            let branch = fork_branch("s1", "alt", .Some("m1"), 140i64)?
+            assert branch.name == "alt"
+            assert branch.fork_from_message_id == .Some("m1")
+            let m3 = append_message("s1", MessageInput { id: "m3", role: "assistant", content: "On the alt branch" }, .Some("alt"), 150i64)?
+            assert m3.branch_id == branch.id
+            assert m3.parent_id == .Some("m1")
+
+            let comp = add_compaction("s1", "m3", "m2", .Some(900i64), .Some(300i64), 160i64)?
+            assert comp.summary_message_id == "m3"
+            let detail3 = get_session("s1")?
+            let .Some(detail3) = detail3 else { fail sql.Error.NotFound }
+            assert detail3.compactions.len() == 1
+            assert detail3.session.compaction_count == 1
+
+            let listed = list_sessions(ListSessionsOptions { cwd: .Some("/work/demo"), include_empty: false, limit: 10i64 })?;
+            assert listed.len() == 1 && listed[0].id == "s1"
+
+            assert search_sessions("helix", 10i64)?.len() == 2
+            assert delete_session("s1")?
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM messages", [])? == 0
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM memories", [])? == 0
+            assert search_sessions("helix", 10i64)?.len() == 0
+        }
+    }
+}

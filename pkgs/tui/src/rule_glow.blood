@@ -1,0 +1,165 @@
+/// Psychedelic input rules while the model reads the initial prompt of a run.
+namespace tui
+
+const GLOW_AMANITA_R: i64 = 232i64
+const GLOW_AMANITA_G: i64 = 36i64
+const GLOW_AMANITA_B: i64 = 36i64
+pub const FADE_IN_MS: u64 = 320u64
+pub const FADE_OUT_MS: u64 = 600u64
+const GLOW_SPEED: f64 = 1.7
+
+@derive(Copy)
+pub struct RuleGlow {
+    pub mix: f64
+    pub phase: f64
+}
+
+@derive(Copy)
+pub struct RuleGlowState {
+    active: bool = false
+    since: u64 = 0u64
+    origin: u64 = 0u64
+    from_mix: f64 = 0.0
+}
+
+pub fn RuleGlowState.new() -> RuleGlowState { RuleGlowState {} }
+
+fn smoothstep(t: f64) -> f64 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn clamp01(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+fn mix_at(s: RuleGlowState, now: u64) -> f64 {
+    if s.active {
+        if s.from_mix >= 1.0 { return 1.0 }
+        let dur: u64 = (FADE_IN_MS.to_f64() * (1.0 - s.from_mix)).to_u64()
+        let t: f64 = if dur == 0u64 { 1.0 } else { clamp01((now - s.since).to_f64() / dur.to_f64()) }
+        return s.from_mix + (1.0 - s.from_mix) * smoothstep(t)
+    }
+    if s.from_mix <= 0.0 { return 0.0 }
+    let dur: u64 = (FADE_OUT_MS.to_f64() * s.from_mix).to_u64()
+    let t: f64 = if dur == 0u64 { 1.0 } else { clamp01((now - s.since).to_f64() / dur.to_f64()) }
+    s.from_mix * (1.0 - smoothstep(t))
+}
+
+pub fn RuleGlowState.start(mut s: RuleGlowState, now: u64) {
+    if s.active { return }
+    let mix: f64 = mix_at(s, now)
+    if mix <= 0.0 { s.origin = now }
+    s.from_mix = mix
+    s.since = now
+    s.active = true
+}
+
+pub fn RuleGlowState.stop(mut s: RuleGlowState, now: u64) {
+    if !s.active { return }
+    s.from_mix = mix_at(s, now)
+    s.since = now
+    s.active = false
+}
+
+pub fn RuleGlowState.reset(mut s: RuleGlowState) {
+    s.active = false
+    s.from_mix = 0.0
+    s.since = 0u64
+}
+
+pub fn RuleGlowState.frame(s: RuleGlowState, now: u64) -> Option<RuleGlow> {
+    let mix: f64 = mix_at(s, now)
+    if mix <= 0.001 { return .None }
+    let phase: f64 = (now.to_f64() / 1000.0) * GLOW_SPEED
+    .Some(RuleGlow { mix, phase })
+}
+
+@derive(Copy, Eq)
+struct HslRgb { r: u64, g: u64, b: u64 }
+
+fn round_i64(x: f64) -> i64 {
+    if x >= 0.0 { (x + 0.5).to_i64() } else { (x - 0.5).to_i64() }
+}
+
+fn hue_to_rgb(h: f64, s: f64, l: f64) -> HslRgb {
+    let c: f64 = (1.0 - abs_f64(2.0 * l - 1.0)) * s
+    let hp: f64 = h * 6.0
+    let x: f64 = c * (1.0 - abs_f64(frame_mod(hp, 2.0) - 1.0))
+    let r: f64 = if hp < 1.0 { c } else if hp < 2.0 { x } else if hp < 3.0 { 0.0 } else if hp < 4.0 { 0.0 } else if hp < 5.0 { x } else { c }
+    let g: f64 = if hp < 1.0 { x } else if hp < 2.0 { c } else if hp < 3.0 { c } else if hp < 4.0 { x } else if hp < 5.0 { 0.0 } else { 0.0 }
+    let b: f64 = if hp < 1.0 { 0.0 } else if hp < 2.0 { 0.0 } else if hp < 3.0 { x } else if hp < 4.0 { c } else if hp < 5.0 { c } else { x }
+    let m: f64 = l - c / 2.0
+    HslRgb {
+        r: round_i64((r + m) * 255.0).to_u64(),
+        g: round_i64((g + m) * 255.0).to_u64(),
+        b: round_i64((b + m) * 255.0).to_u64(),
+    }
+}
+
+fn abs_f64(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+fn frame_mod(x: f64, m: f64) -> f64 {
+    // Closed-form reduction: phase carries epoch seconds, so a subtraction loop can spin forever.
+    let r: f64 = x - std.f64.floor(x / m) * m
+    if r < 0.0 { r + m } else if r >= m { r - m } else { r }
+}
+
+fn sin_approx(x: f64) -> f64 {
+    std.f64.sin(x)
+}
+
+pub fn rule_color_at(col: u64, glow: RuleGlow, bottom: bool) -> (u64, u64, u64) {
+    let dir: f64 = if bottom { -1.0 } else { 1.0 }
+    let shift: f64 = if bottom { 1.5 } else { 0.0 }
+    let colf: f64 = col.to_f64()
+    let wave1: f64 = colf * 0.105 * dir - glow.phase * 1.45 + shift
+    let wave2: f64 = colf * 0.05 * -dir + glow.phase * 0.75 + sin_approx(glow.phase * 0.5 + colf * 0.035) * 1.1
+    let raw_hue: f64 = (wave1 + sin_approx(wave2) * 0.85) / (2.0 * 3.141592653589793)
+    let hue: f64 = frame_mod(raw_hue, 1.0)
+    let shimmer: f64 = 0.5 + 0.5 * sin_approx(colf * 0.14 - glow.phase * 2.1 + shift)
+    let rgb: HslRgb = hue_to_rgb(hue, 0.88 + 0.1 * shimmer, 0.56 + 0.14 * shimmer)
+    let edge: f64 = 0.5 + 0.5 * sin_approx(colf * 0.085 + if bottom { 2.1 } else { 0.0 })
+    let local: f64 = clamp01(glow.mix * 1.3 - edge * 0.3)
+    let rr: i64 = round_i64(GLOW_AMANITA_R.to_f64() + (rgb.r.to_f64() - GLOW_AMANITA_R.to_f64()) * local)
+    let gg: i64 = round_i64(GLOW_AMANITA_G.to_f64() + (rgb.g.to_f64() - GLOW_AMANITA_G.to_f64()) * local)
+    let bb: i64 = round_i64(GLOW_AMANITA_B.to_f64() + (rgb.b.to_f64() - GLOW_AMANITA_B.to_f64()) * local)
+    (rr.to_u64(), gg.to_u64(), bb.to_u64())
+}
+
+pub fn rule_segment(from: u64, count: u64, glow: Option<RuleGlow>, bottom: bool) -> str {
+    if count == 0u64 { return "" }
+    let out: str = std.text.with_capacity(count * 8u64 + 32u64)
+    match glow {
+        .None => {
+            out.push(render.ANSI_AMANITA)
+            for _i in 0..count { out.push("─") }
+            out.push(render.ANSI_RESET)
+        },
+        .Some(g) => {
+            if g.mix <= 0.0 {
+                out.push(render.ANSI_AMANITA)
+                for _i in 0..count { out.push("─") }
+                out.push(render.ANSI_RESET)
+            } else {
+                let prev: i64 = -1i64
+                for i in 0..count {
+                    let c: (u64, u64, u64) = rule_color_at(from + i, g, bottom)
+                    let key: i64 = ((c.0.to_i64() << 16i64) | (c.1.to_i64() << 8i64) | c.2.to_i64())
+                    if key != prev {
+                        out.push("\u{1b}[38;2;")
+                        std.text.push_u64(mut out, c.0)
+                        out.push(";")
+                        std.text.push_u64(mut out, c.1)
+                        out.push(";")
+                        std.text.push_u64(mut out, c.2)
+                        out.push("m")
+                        prev = key
+                    }
+                    out.push("─")
+                }
+                out.push(render.ANSI_RESET)
+            }
+        },
+    }
+    out
+}

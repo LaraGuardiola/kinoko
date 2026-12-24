@@ -1,0 +1,49 @@
+namespace ktools;
+
+pub fn default_specs() -> Vec<core.ToolSpec> {
+    let specs: Vec<core.ToolSpec> = Vec.with_capacity(6u64);
+    specs.push(core.ToolSpec {
+        name: "read",
+        description: r##"Read a text file (or multiple files in parallel via `paths`), returning line-numbered lines ("  12: text"). offset = 1-based first line, limit = max lines (default 2000). An image (PNG, JPEG, GIF, WebP) is attached to the result for a vision model. Other binary files are refused."##,
+        schema: schema(r##"{"type":"object","properties":{"path":{"type":"string"},"paths":{"type":"array","items":{"type":"string"},"description":"optional list of text file paths to read in parallel in one native batch"},"offset":{"type":"number","description":"1-based first line (default 1)"},"limit":{"type":"number","description":"max lines (default 2000)"}},"required":["path"]}"##),
+    });
+    specs.push(core.ToolSpec {
+        name: "write",
+        description: r"Create or overwrite a file with the given content (parent dirs are created). An existing file must have been read and be unchanged since.",
+        schema: schema(r##"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}"##),
+    });
+    specs.push(core.ToolSpec {
+        name: "edit",
+        description: r"Apply exact substring edits [{old,new}] to a file. Each old must match exactly once (not-found and ambiguous errors are reported with hints); overlapping edits are rejected; all edits apply or none. Several changes to one file: one call with several edits. The file must have been read and be unchanged since.",
+        schema: schema(r##"{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"]}}},"required":["path","edits"]}"##),
+    });
+    specs.push(core.ToolSpec {
+        name: "bash",
+        description: r"Run a shell command (sh -c) in the session cwd. Output is budgeted; on user abort or timeout the whole process group is killed. background: true starts a long command (a download, a build, a server, waiting for something) as a job and returns at once; you get a message when it ends, so never wait or poll for it.",
+        schema: schema(r##"{"type":"object","properties":{"command":{"type":"string","description":"shell command"},"timeout":{"type":"number","description":"kill after N ms (default 300000)"},"background":{"type":"boolean","description":"run it as a background job: return at once, be told when it ends"}},"required":["command"]}"##),
+    });
+    specs.push(core.ToolSpec {
+        name: "search",
+        description: search_description(),
+        schema: search_schema(),
+    });
+    specs.push(core.ToolSpec {
+        name: "todo",
+        description: todo_description(),
+        schema: todo_schema(),
+    });
+    specs
+}
+
+pub fn run_tool(name: str, args: std.json.Value, ctx: core.ToolContext) -> core.ToolResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, TrackerStore } {
+    if std.tasks.CancelToken.is_cancelled(ctx.cancel) {
+        return core.ToolResult { text: "Aborted by user", ok: false }
+    };
+    if name == "read" { return read_tool(args, ctx) };
+    if name == "write" { return write_tool(args, ctx) };
+    if name == "edit" { return edit_tool(args, ctx) };
+    if name == "bash" { return bash_tool(args, ctx) };
+    if name == "search" { return search_tool(args, ctx) };
+    if name == "todo" { return todo_tool(args) };
+    core.ToolResult { text: "ERROR: unknown tool ${name}", ok: false }
+}

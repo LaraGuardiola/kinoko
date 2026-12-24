@@ -1,0 +1,8 @@
+/// Root fence renderer hook: forwards Markdown fences and math to extension renderers.
+namespace kinoko
+
+pub layer FenceHooks.Kinoko: render.FenceHooks needs { ExtHost } {
+    fn render(lang: str, source: str, width: u64) -> Option<Vec<str>> {
+        ExtHost.render(lang, source, width)
+    }
+}

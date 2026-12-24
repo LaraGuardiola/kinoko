@@ -1,0 +1,305 @@
+namespace ktools;
+
+pub const BASH_DEFAULT_MAX_TOKENS: u64 = 4000u64;
+pub const BASH_DEFAULT_TIMEOUT_MS: u64 = 300_000u64;
+const DRAIN_NS: u64 = 200_000_000u64;
+const POLL_NS: u64 = 10_000_000u64;
+
+fn is_system32(path: str) -> bool {
+    let lower: str = std.text.lower(path);
+    let flavor: std.path.PathFlavor = std.path.host_flavor();
+    let norm: str = std.path.normalize_in(flavor, lower);
+    norm.contains("/system32/") || norm.contains("\\system32\\")
+}
+
+fn git_bash_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let on_path: Option<str> = std.sys.which("bash", std.sys.WhichMode.BinaryOnly);
+    if on_path is .Some(p) {
+        if !is_system32(p) { return Option.Some(p) }
+    };
+    let git_opt: Option<str> = std.sys.which("git", std.sys.WhichMode.BinaryOnly);
+    let git: str = match git_opt { .Some(p) => p, .None => return Option.None };
+    let flavor: std.path.PathFlavor = std.path.host_flavor();
+    let dir_opt: Option<str> = try {
+        Option.Some { value: std.path.parent_in(flavor, git)? }
+    } catch {
+        std.NotFound { .. } => Option.None,
+    };
+    let dir: str = match dir_opt {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let ups: Vec<str> = ["..", "../.."];
+    for i in 0..ups.len() {
+        let base: str = std.path.join_in(flavor, dir, ups[i]);
+        let bash: str = std.path.join_in(flavor, std.path.join_in(flavor, base, "bin"), "bash.exe");
+        let ok: bool = try { std.sys.Fs.exists(bash)? } catch { std.sys.IoError { .. } => false };
+        if ok { return Option.Some(bash) }
+    };
+    Option.None
+}
+
+fn host_shell_name() -> str {
+    if std.os.target() is .Windows { "powershell (PowerShell)" } else { "sh (POSIX shell)" }
+}
+
+fn make_shell_command(script: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        if git_bash_path() is .Some(bash) {
+            let cmd: std.sys.Command = std.sys.command(bash);
+            std.sys.arg(mut cmd, "-c");
+            std.sys.arg(mut cmd, script);
+            return cmd
+        };
+        let ps_opt: Option<str> = std.sys.which("pwsh", std.sys.WhichMode.AllowScripts);
+        let ps: str = match ps_opt { .Some(p) => p, .None => "powershell" };
+        let cmd: std.sys.Command = std.sys.command(ps);
+        std.sys.arg(mut cmd, "-NoProfile");
+        std.sys.arg(mut cmd, "-NonInteractive");
+        std.sys.arg(mut cmd, "-Command");
+        std.sys.arg(mut cmd, script);
+        return cmd
+    };
+    let cmd: std.sys.Command = std.sys.command("sh");
+    std.sys.arg(mut cmd, "-c");
+    std.sys.arg(mut cmd, script);
+    cmd
+}
+
+fn shell_error_name() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        if git_bash_path() is .Some(_) { "bash (Git for Windows)" } else { "PowerShell" }
+    } else {
+        "sh (POSIX shell)"
+    }
+}
+
+pub fn stop_hint(pid: u32) -> str {
+    if std.os.target() is .Windows { "taskkill /pid ${pid} /T /F" } else { "kill -- -${pid}" }
+}
+
+fn left_note(pid: u32, after: str) -> str {
+    "It left processes running on their own (& or nohup): kinoko does not watch them and nobody is told when they end; ${after}. To stop them: ${stop_hint(pid)}. To be told when something ends, run it with background: true, without & or nohup."
+}
+
+fn group_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if std.os.target() is .Windows || pid == 0u32 { return false };
+    let cmd: std.sys.Command = std.sys.command("sh");
+    std.sys.arg(mut cmd, "-c");
+    std.sys.arg(mut cmd, "kill -0 -${pid}");
+    cmd.stdout = std.sys.Stream.Null;
+    cmd.stderr = std.sys.Stream.Null;
+    let out_opt: Option<std.sys.Output> = try {
+        Option.Some { value: std.sys.Process.run_status(cmd)? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    };
+    match out_opt {
+        .Some(out) => out.status is std.sys.Exit.Code { code: 0u8 },
+        .None => false,
+    }
+}
+
+fn cancelled(token: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    match token {
+        .Some(tok) => std.tasks.CancelToken.is_cancelled(tok),
+        .None => false,
+    }
+}
+
+pub fn bash_run(
+    script: str,
+    cwd: str,
+    timeout_ms: u64,
+    on_output: |str| -> (),
+    cancel: Option<std.tasks.CancelToken>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let timeout_ms_eff: u64 = if timeout_ms == 0u64 { BASH_DEFAULT_TIMEOUT_MS } else { timeout_ms };
+    let timeout_ns: u64 = timeout_ms_eff * 1_000_000u64;
+    let t0: u64 = std.perf.now_ns();
+    let cmd: std.sys.Command = make_shell_command(script);
+    if cwd.len > 0u64 { std.sys.in_dir(mut cmd, cwd) };
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+    };
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind, .. } => return "ERROR: bash: could not start ${shell_error_name()}: ${kind.message()}",
+    };
+    let pid: u32 = child.pid();
+    let all: std.bytes.Bytes = std.bytes.Bytes.new();
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new();
+    let exit_opt: Option<std.sys.Exit> = Option.None {};
+    let drain_deadline: u64 = 0u64;
+    let has_drain: bool = false;
+    let aborted: bool = false;
+    let timed_out: bool = false;
+
+    while true {
+        if cancelled(cancel) { aborted = true; break };
+        let now: u64 = std.perf.now_ns();
+        if now - t0 >= timeout_ns { timed_out = true; break };
+        if exit_opt is .None {
+            let w_opt: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => Option.None };
+            if w_opt is .Some(value) {
+                exit_opt = Option.Some { value };
+                drain_deadline = now + DRAIN_NS;
+                has_drain = true
+            }
+        };
+        if has_drain && now >= drain_deadline { break };
+        chunk.clear();
+        let read_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok { value: child.read_stdout_within(mut chunk, POLL_NS)? }
+        } catch {
+            e => Result.Err { error: e },
+        };
+        match read_res {
+            .Ok { value: n } => {
+                if n == 0u64 { break };
+                all.push_bytes(chunk.view_of());
+                let piece: str = std.text.from_utf8_lossy(chunk.view_of());
+                if piece.len > 0u64 { on_output(piece) }
+            },
+            .Err { error: e } => {
+                match e.kind {
+                    std.sys.IoKind.TimedOut => continue,
+                    std.sys.IoKind.Other { code } => if code == std.os.EINTR { continue } else { break },
+                    _ => break,
+                }
+            },
+        }
+    };
+
+    if exit_opt is .None && !aborted && !timed_out {
+        while true {
+            if cancelled(cancel) { aborted = true; break };
+            let now: u64 = std.perf.now_ns();
+            if now - t0 >= timeout_ns { timed_out = true; break };
+            let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                Result.Ok { value: child.wait_within(POLL_NS)? }
+            } catch {
+                e => Result.Err { error: e },
+            };
+            match wait_res {
+                .Ok { value: ex } => match ex {
+                    .Some(value) => { exit_opt = Option.Some { value }; break },
+                    .None => continue,
+                },
+                .Err { error: e } => match e.kind {
+                    std.sys.IoKind.TimedOut => continue,
+                    std.sys.IoKind.Other { code } => if code == std.os.EINTR { continue } else { break },
+                    _ => break,
+                },
+            }
+        }
+    };
+
+    let elapsed: u64 = std.perf.now_ns() - t0;
+    let _ = elapsed;
+    if aborted {
+        child.abort();
+        return "Aborted by user"
+    };
+    let id: str = "${pid}-${t0}";
+    let body_text: str = std.text.from_utf8_lossy(all.view_of());
+    if timed_out {
+        child.abort();
+        let full: str = "${body_text}\n[timed out after ${timeout_ms_eff}ms — process group killed]";
+        return try { budget_at(full, BASH_DEFAULT_MAX_TOKENS, id, cwd)? } catch { std.sys.IoError { .. } => full }
+    };
+    if exit_opt is .None {
+        child.abort();
+        return try { budget_at(body_text, BASH_DEFAULT_MAX_TOKENS, id, cwd)? } catch { std.sys.IoError { .. } => body_text }
+    };
+    // The child exited (reaped by try_wait/wait_within). Detach closes parent pipes without killing
+    // anything it left behind or blocking on a grandchild holding the pipe open.
+    match std.sys.IoChild.detach(move child) {
+        .Ok { value: _ } => (),
+        .Err { error: std.sys.IoDetachError { child: leftover, error: _ } } => std.sys.IoChild.abort(move leftover),
+    };
+    let exit: std.sys.Exit = match exit_opt { .Some(v) => v, .None => std.sys.Exit.Unknown };
+    let exit_note: str = match exit {
+        std.sys.Exit.Code { code } => if code != 0u8 { "\n[exit code ${code}]" } else { "" },
+        _ => "",
+    };
+    let left: str = if group_alive(pid) {
+        "\n[${left_note(pid, "they keep running after kinoko quits")}]"
+    } else { "" };
+    let full: str = "${body_text}${exit_note}${left}";
+    try { budget_at(full, BASH_DEFAULT_MAX_TOKENS, id, cwd)? } catch { std.sys.IoError { .. } => full }
+}
+
+pub fn bash_background_try(command: str, cwd: str) -> Result<core.BackgroundJob, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let id: u64 = std.perf.now_ns();
+    let job_dir: str = std.path.join_in(std.path.host_flavor(), cwd, ".kinoko/jobs");
+    let log: str = std.path.join_in(std.path.host_flavor(), job_dir, "bg-${id}.log");
+    try { ensure_parent_dir(log)? } catch {
+        std.sys.IoError { kind, .. } => return Result.Err { error: "ERROR: bash: could not create job log dir: ${kind.message()}" },
+    };
+    let cmd: std.sys.Command = make_shell_command(command);
+    if cwd.len > 0u64 { std.sys.in_dir(mut cmd, cwd) };
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: log.clone(), append: true },
+        stderr: std.sys.Stream.File { path: log.clone(), append: true },
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    };
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind, .. } => return Result.Err { error: "ERROR: bash: could not start ${shell_error_name()}: ${kind.message()}" },
+    };
+    match std.sys.IoChild.detach(move child) {
+        .Ok { value: pid } => Result.Ok { value: core.BackgroundJob { id, pid, log } },
+        .Err { error: std.sys.IoDetachError { child: leftover, error } } => {
+            let msg: str = error.kind.message();
+            std.sys.IoChild.abort(move leftover);
+            Result.Err { error: "ERROR: bash: could not detach job: ${msg}" }
+        },
+    }
+}
+
+pub fn bash_background(command: str, cwd: str) -> core.BackgroundJob needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match bash_background_try(command, cwd) {
+        .Ok { value: job } => job,
+        .Err { error: _ } => core.BackgroundJob { id: 0u64, pid: 0u32, log: "" },
+    }
+}
+
+pub fn bash_tool(args: std.json.Value, ctx: core.ToolContext) -> core.ToolResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let cmd_opt: Option<str> = match core.jsonx.object_get_str(args, "command") {
+        .Some(v) => Option.Some(v),
+        .None => core.jsonx.object_get_str(args, "cmd"),
+    };
+    let command: str = match cmd_opt {
+        .Some(v) => v,
+        .None => return core.ToolResult { text: "ERROR: bash: missing command (string)", ok: false },
+    };
+    if bool_arg(args, "background") {
+        if !ctx.background {
+            return core.ToolResult { text: "ERROR: bash: background jobs only run in kinoko's interactive and rpc modes", ok: false }
+        };
+        match bash_background_try(command, ctx.cwd) {
+            .Err { error } => return core.ToolResult { text: error, ok: false },
+            .Ok { value: job } => {
+                let text: str = "started background job #${job.id} (pid ${job.pid}): ${command}\nDo not wait for it: no wait, sleep, tail or polling (wait does not work on it). Do other work, or end your reply now.\nWhen it ends, kinoko sends you a message with its exit code and last lines: do what comes after it then.\nIts output: ${job.log}. To stop it: ${stop_hint(job.pid)}";
+                return core.ToolResult { text, ok: true }
+            },
+        }
+    };
+    let timeout_ms: u64 = number_arg_positive(args, "timeout", BASH_DEFAULT_TIMEOUT_MS);
+    let out: str = bash_run(command, ctx.cwd, timeout_ms, |_s: str| -> () {}, Option.Some(ctx.cancel));
+    if out == "Aborted by user" || out.starts_with("ERROR:") || out.contains("[timed out after") {
+        core.ToolResult { text: out, ok: false }
+    } else {
+        core.ToolResult { text: out, ok: true }
+    }
+}

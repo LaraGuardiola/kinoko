@@ -1,0 +1,121 @@
+/// Where an extension or a skill works (linux, darwin/macOS, win32/Windows).
+namespace store.platforms;
+
+fn alias(p: str) -> Option<str> {
+    let k: str = std.text.lower(p.trim())
+    if k == "linux" { .Some("linux") }
+    else if k == "darwin" || k == "macos" || k == "mac" || k == "osx" { .Some("darwin") }
+    else if k == "win32" || k == "windows" || k == "win" { .Some("win32") }
+    else { .None }
+}
+
+fn split_words(text: str) -> Vec<str> {
+    let norm: str = text.replace(",", " ").replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    std.text.split_whitespace(norm)
+}
+
+fn collect_strings(raw: Vec<str>) -> Option<Vec<str>> {
+    let known: Vec<str> = Vec.new<str>()
+    for item in raw {
+        if alias(item) is .Some(p) {
+            if !known.contains(p) { known.push(p) }
+        }
+    }
+    if known.len() > 0u64 { .Some(known) } else { .None }
+}
+
+/// The systems named, as Node names them; None when none is (everywhere).
+pub fn platforms_of(raw: std.json.Value) -> Option<Vec<str>> {
+    match raw {
+        .Str { value } => {
+            let stripped: str = if value.starts_with("[") {
+                value[1u64..value.len()].clone()
+            } else {
+                value.clone()
+            }
+            let trimmed: str = if stripped.ends_with("]") && stripped.len() >= 1u64 {
+                stripped[0u64..stripped.len() - 1u64].clone()
+            } else {
+                stripped
+            }
+            collect_strings(split_words(trimmed))
+        },
+        .List { items } => {
+            let parts: Vec<str> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                if items.get(i).as_str() is .Some(s) { parts.push(s) }
+            }
+            collect_strings(parts)
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Object { .. } => .None,
+    }
+}
+
+/// Parse a comma/space separated frontmatter list of platforms.
+pub fn platforms_of_text(raw: str) -> Option<Vec<str>> {
+    let stripped: str = if raw.starts_with("[") { raw[1u64..raw.len()].clone() } else { raw.clone() }
+    let trimmed: str = if stripped.ends_with("]") && stripped.len() >= 1u64 {
+        stripped[0u64..stripped.len() - 1u64].clone()
+    } else {
+        stripped
+    }
+    collect_strings(split_words(trimmed))
+}
+
+/// Whether it works on this system: everything that names none does.
+pub fn runs_here(platforms: Option<Vec<str>>, platform: str) -> bool {
+    match platforms {
+        .None => true,
+        .Some(list) => list.contains(platform),
+    }
+}
+
+/// The compile target's Node-style platform name.
+pub fn current_platform() -> str {
+    let tag: u8 = std.os.target_os()
+    if tag == 0u8 { "linux" }
+    else if tag == 1u8 { "darwin" }
+    else if tag == 2u8 { "win32" }
+    else { "wasm" }
+}
+
+pub fn runs_here_now(platforms: Option<Vec<str>>) -> bool {
+    runs_here(platforms, current_platform())
+}
+
+fn platform_name(p: str) -> str {
+    if p == "linux" { "Linux" }
+    else if p == "darwin" { "macOS" }
+    else if p == "win32" { "Windows" }
+    else { p.clone() }
+}
+
+/// "Linux only", "Linux and macOS": what the lists show beside one that does not work here.
+pub fn platforms_label(platforms: Vec<str>) -> str {
+    if platforms.len() == 0u64 { return "" }
+    if platforms.len() == 1u64 {
+        let only: str = platform_name(platforms.get_cloned(0u64) ?? "")
+        return "${only} only"
+    }
+    let names: Vec<str> = Vec.with_capacity(platforms.len())
+    for p in platforms { names.push(platform_name(p)) }
+    let head: Vec<str> = Vec.with_capacity(names.len() - 1u64)
+    for i in 0..names.len() - 1u64 {
+        if names.get_cloned(i) is .Some(n) { head.push(n) }
+    }
+    let last: str = names.get_cloned(names.len() - 1u64) ?? ""
+    let joined: str = std.text.join(head, ", ")
+    "${joined} and ${last}"
+}
+
+/// An extension folder's systems (package.json "os"); None: everywhere, or no package.json.
+pub fn extension_platforms(folder: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let pkg: Option<std.json.Value> = store.config.read_json_file(std.path.join(folder, "package.json"))
+    match pkg {
+        .Some(v) => match core.jsonx.object_get(v, "os") {
+            .Some(os) => platforms_of(os),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}

@@ -1,0 +1,282 @@
+namespace integrations.telegram
+
+const TOKEN: str = "123456:good-token-for-tests"
+const BASE: str = "https://api.telegram.org"
+
+fn tg_ok<T: std.Json>(path: str, status: u16, value: T) needs { http.ClientStubCtrl } {
+    let body: str = "{\"ok\":true,\"result\":${std.json.encode<T>(value)}}"
+    http.ClientStubCtrl.on_post(path, status, body)
+}
+
+fn body_of(req: http.ClientRequest) -> str {
+    match req.body {
+        http.ClientBody.Json { data } => data.clone(),
+        _ => "",
+    }
+}
+
+test "getMe sends JSON POST and decodes a typed result; token never leaks on 401 or transport errors" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let path: str = "/bot${TOKEN}/getMe"
+        tg_ok(path.clone(), 200u16, TgUser { id: 1i64, first_name: .Some("Kinoko"), username: .Some("kinoko_test_bot") })
+        let tg: Telegram = Telegram.new(TOKEN.clone(), BASE.clone())
+        let user: TgUser = tg.get_me()?
+        assert user.id == 1i64
+        assert user.username == .Some("kinoko_test_bot")
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].url == "${BASE}${path}"
+        assert body_of(reqs[0]) == "{}"
+
+        // 401 with token in description: error carries status and redacts token
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post(path.clone(), 401u16, "{\"ok\":false,\"description\":\"Unauthorized for ${TOKEN}\"}")
+        let bad: Result<TgUser, TelegramError> = try { Result.Ok(tg.get_me()?) } catch { err => Result.Err(err) }
+        match bad {
+            .Err(err) => {
+                assert err.status == 401u16
+                assert !err.message.contains(TOKEN)
+                assert err.message.contains("<token>")
+            },
+            .Ok(_) => assert false,
+        }
+
+        // transport failure becomes status 0 and is redacted too
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(http.Method.Post, http.StubMatch.Exact { path }, http.RequestError.Transport { detail: "boom ${TOKEN}" })
+        let gone: Result<TgUser, TelegramError> = try { Result.Ok(tg.get_me()?) } catch { err => Result.Err(err) }
+        match gone {
+            .Err(err) => {
+                assert err.status == 0u16
+                assert err.message.starts_with("could not reach Telegram: ")
+                assert !err.message.contains(TOKEN)
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "sendMessage builds HTML, link preview, buttons and reply parameters; omits absent options" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let path: str = "/bot${TOKEN}/sendMessage"
+        let sent: TgMessage = TgMessage { message_id: 7i64, chat: TgChat { id: 42i64, kind: "private" }, text: .Some("<b>hi</b>") }
+        tg_ok(path, 200u16, sent)
+        let tg: Telegram = Telegram.new(TOKEN.clone(), BASE.clone())
+        let buttons: Vec<Vec<TgButton>> = [[TgButton { text: "ok", callback_data: "x" }]]
+        let msg: TgMessage = tg.send_message(42i64, "<b>hi</b>", 5000u64, .Some(buttons), .Some(9i64))?
+        assert msg.message_id == 7i64
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        let b: str = body_of(reqs[0])
+        assert b.contains("\"chat_id\":42")
+        assert b.contains("\"text\":\"<b>hi</b>\"")
+        assert b.contains("\"parse_mode\":\"HTML\"")
+        assert b.contains("\"link_preview_options\":{\"is_disabled\":true}")
+        assert b.contains("\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"ok\",\"callback_data\":\"x\"}]]}")
+        assert b.contains("\"reply_parameters\":{\"message_id\":9,\"allow_sending_without_reply\":true}")
+
+        let plain: TgMessage = tg.send_message(42i64, "plain", 5000u64)?
+        assert plain.message_id == 7i64
+        let reqs2: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        let b2: str = body_of(reqs2[1])
+        assert !b2.contains("reply_markup")
+        assert !b2.contains("reply_parameters")
+    }
+}
+
+test "getUpdates encodes offset/timeout/allowed_updates and decodes messages and callbacks" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let path: str = "/bot${TOKEN}/getUpdates"
+        let updates: Vec<TgUpdate> = [
+            TgUpdate { update_id: 100u64, message: .Some(TgMessage {
+                message_id: 5i64,
+                chat: TgChat { id: 777i64, kind: "private" },
+                from: .Some(TgUser { id: 777i64, first_name: .Some("Lara") }),
+                text: .Some("/start 111111"),
+                date: .Some(1_791_799_200u64),
+            }) },
+            TgUpdate { update_id: 101u64, callback_query: .Some(TgCallback {
+                id: "q",
+                from: TgUser { id: 777i64 },
+                message: .Some(TgMessage { message_id: 6i64, chat: TgChat { id: 777i64, kind: "private" } }),
+                data: .Some("ap:y:a1:r1"),
+            }) },
+        ]
+        tg_ok(path, 200u16, updates)
+        let tg: Telegram = Telegram.new(TOKEN.clone(), BASE.clone())
+        let got: Vec<TgUpdate> = tg.get_updates(.Some(10i64), 1u64, 3000u64)?
+        assert got.len() == 2u64
+        assert got[0].update_id == 100u64
+        match got[0].message {
+            .Some(m) => {
+                assert m.chat.id == 777i64
+                assert m.chat.kind == "private"
+                assert m.text == .Some("/start 111111")
+                assert m.from is .Some
+            },
+            .None => assert false,
+        }
+        assert got[1].callback_query is .Some
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        let b: str = body_of(reqs[0])
+        assert b.contains("\"offset\":10")
+        assert b.contains("\"timeout\":1")
+        assert b.contains("\"allowed_updates\":[\"message\",\"callback_query\"]")
+
+        // no offset: omit_empty keeps the key out
+        let _: Vec<TgUpdate> = tg.get_updates(.None, 2u64, 3000u64)?
+        let reqs2: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        let b2: str = body_of(reqs2[1])
+        assert !b2.contains("\"offset\"")
+        assert b2.contains("\"timeout\":2")
+    }
+}
+
+test "getFile, download, edit, callback answer and command registration" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tg: Telegram = Telegram.new(TOKEN.clone(), BASE.clone())
+        http.ClientStubCtrl.on_post("/bot${TOKEN}/getFile", 200u16, "{\"ok\":true,\"result\":{\"file_id\":\"f1\",\"file_path\":\"docs/a.txt\"}}")
+        let path: str = tg.get_file("f1")?
+        assert path == "docs/a.txt"
+        let bytes: Vec<u8> = [104u8, 105u8]
+        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: "/file/bot${TOKEN}/docs/a.txt" }, 200u16, bytes)
+        let downloaded: Vec<u8> = tg.download("docs/a.txt")?
+        assert downloaded.len() == 2u64
+        assert downloaded[0] == 104u8
+
+        http.ClientStubCtrl.on_post("/bot${TOKEN}/editMessageText", 200u16, "{\"ok\":true,\"result\":true}")
+        assert tg.edit_message_text(777i64, 6i64, "edited")?
+        http.ClientStubCtrl.on_post("/bot${TOKEN}/answerCallbackQuery", 200u16, "{\"ok\":true,\"result\":true}")
+        assert tg.answer_callback_query("q", 5000u64, .Some("noted"))?
+        http.ClientStubCtrl.on_post("/bot${TOKEN}/setMyCommands", 200u16, "{\"ok\":true,\"result\":true}")
+        let cmds: Vec<TgCommand> = [TgCommand { command: "agents", description: "Pick an agent" }]
+        assert tg.set_my_commands(cmds)?
+
+        // missing file_path is a TelegramError status 0
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/bot${TOKEN}/getFile", 200u16, "{\"ok\":true,\"result\":{\"file_id\":\"f1\"}}")
+        let missing: Result<str, TelegramError> = try { Result.Ok(tg.get_file("f1")?) } catch { err => Result.Err(err) }
+        match missing {
+            .Err(err) => {
+                assert err.status == 0u16
+                assert err.message == "Telegram gave no path for the file"
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "text helpers: HTML escape, 4096 cap, pairing code parse" {
+    assert escape_html("a < b && c > d") == "a &lt; b &amp;&amp; c &gt; d"
+    let long: str = std.text.repeat("x", 5000u64)
+    let capped: str = cap_message(long.clone())
+    assert capped.len() == 4096u64
+    assert capped.ends_with("… (full reply in kinoko)")
+    assert cap_message("short") == "short"
+    assert pairing_code_in("/start 123456") == .Some("123456")
+    assert pairing_code_in(" 123456 ") == .Some("123456")
+    assert pairing_code_in("/start@kinoko_test_bot 111111") == .Some("111111")
+    assert pairing_code_in("/start 12345") is .None
+    assert pairing_code_in("hello 123456") is .None
+    assert pairing_code_in("/start@bot") is .None
+    assert pairing_code_in("/start") is .None
+}
+
+test "waitForPairing returns a private /start reply and confirms the update" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Clock.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let updates: Vec<TgUpdate> = [TgUpdate { update_id: 5u64, message: .Some(TgMessage {
+            message_id: 1i64,
+            chat: TgChat { id: 42i64, kind: "private" },
+            text: .Some("/start 222222"),
+        }) }]
+        tg_ok("/bot${TOKEN}/getUpdates", 200u16, updates)
+        let tg: Telegram = Telegram.new(TOKEN.clone(), BASE.clone())
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let tok: std.tasks.CancelToken = src.token()
+        let msg: Option<TgMessage> = wait_for_pairing(tg.clone(), "222222", tok, 0u64)?
+        match msg {
+            .Some(m) => {
+                assert m.chat.id == 42i64
+                assert m.chat.kind == "private"
+            },
+            .None => assert false,
+        }
+        // old, poll, confirm = at least 3 calls
+        assert http.ClientStubCtrl.request_count() >= 3u64
+    }
+}
+
+test "waitForPairing and bridge polling stop when the cancel token fires" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Clock.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let update: Vec<TgUpdate> = [TgUpdate { update_id: 1u64, message: .Some(TgMessage {
+            message_id: 1i64,
+            chat: TgChat { id: 9i64, kind: "private" },
+            text: .Some("unrelated"),
+        }) }]
+        tg_ok("/bot${TOKEN}/getUpdates", 200u16, update)
+        let tg: Telegram = Telegram.new(TOKEN.clone(), BASE.clone())
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let tok: std.tasks.CancelToken = src.token()
+        let paired: Option<TgMessage> = scope {
+            let canceller = fork {
+                let _ = std.tasks.CancelToken.wait_timeout(tok, 40_000_000u64)
+                std.tasks.CancelToken.cancel(tok)
+            }
+            let got: Option<TgMessage> = try {
+                wait_for_pairing(tg.clone(), "999999", tok, 0u64)?
+            } catch {
+                TelegramError { .. } => Option.None,
+            }
+            let _ = canceller.join_ok()
+            got
+        }
+        assert paired is .None
+        assert std.tasks.CancelToken.is_cancelled(tok)
+    }
+}
+
+test "run_bridge_poll advances offset, invokes handler in order, and stops cancelled" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Clock.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let updates: Vec<TgUpdate> = [
+            TgUpdate { update_id: 10u64, message: .Some(TgMessage { message_id: 1i64, chat: TgChat { id: 42i64, kind: "private" }, text: .Some("one") }) },
+            TgUpdate { update_id: 11u64, message: .Some(TgMessage { message_id: 2i64, chat: TgChat { id: 42i64, kind: "private" }, text: .Some("two") }) },
+        ]
+        tg_ok("/bot${TOKEN}/getUpdates", 200u16, updates)
+        let tg: Telegram = Telegram.new(TOKEN.clone(), BASE.clone())
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let tok: std.tasks.CancelToken = src.token()
+        let seen: Vec<str> = []
+        // Cancel after two updates so one loop iteration runs and exits.
+        let stats: PollStats = run_bridge_poll(tg.clone(), .Some(10i64), 0u64, tok, { u =>
+            match u.message {
+                .Some(m) => match m.text {
+                    .Some(t) => seen.push(t.clone()),
+                    .None => (),
+                },
+                .None => (),
+            }
+            if seen.len() >= 2u64 {
+                std.tasks.CancelToken.cancel(tok)
+            }
+        })
+        assert seen.len() == 2u64
+        assert seen[0] == "one" && seen[1] == "two"
+        assert stats.updates == 2u64
+        assert stats.errors == 0u64
+        assert std.tasks.CancelToken.is_cancelled(tok)
+    }
+}

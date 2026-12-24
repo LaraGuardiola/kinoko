@@ -1,0 +1,205 @@
+/// "@" file references: query parsing, narrowing, and picker state.
+namespace tui
+
+pub const MAX_FILES: u64 = 200u64
+
+pub struct FileEntry {
+    pub name: str
+    pub dir: bool
+}
+
+pub struct AtQuery {
+    pub start: u64
+    pub query: str
+}
+
+pub fn at_query(text: str, cursor: u64) -> Option<AtQuery> {
+    let lim: u64 = std.num.min<u64>(cursor, text.len)
+    let before: str = text[0..lim].clone()
+    // find last whitespace; @ must be at start or right after whitespace
+    let mut_start: u64 = before.len
+    while mut_start > 0u64 {
+        let b: u8 = before.byte(mut_start - 1u64)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { break }
+        mut_start -= 1u64
+    }
+    if mut_start >= before.len || before.byte(mut_start) != 64u8 { return .None }
+    let query: str = before[mut_start + 1u64..before.len].clone()
+    // only one @ token, no spaces in query
+    .Some(AtQuery { start: mut_start, query })
+}
+
+pub struct SplitQuery {
+    pub dir: str
+    pub prefix: str
+}
+
+pub fn split_query(query: str) -> SplitQuery {
+    let slash: i64 = -1i64
+    for i in 0..query.len {
+        let b: u8 = query.byte(i)
+        if b == 47u8 || b == 92u8 { slash = i.to_i64() }
+    }
+    if slash < 0i64 { SplitQuery { dir: ".", prefix: query.clone() } }
+    else {
+        let at: u64 = (slash + 1i64).to_u64()
+        SplitQuery { dir: query[0..at].clone(), prefix: query[at..query.len].clone() }
+    }
+}
+
+fn rank(e: FileEntry, p: str) -> u64 {
+    if std.text.ascii_lower_str(e.name.clone()).starts_with(p.clone()) { 0u64 } else { 1u64 }
+}
+
+pub fn narrow(entries: Vec<FileEntry>, prefix: str) -> Vec<FileEntry> {
+    let p: str = std.text.ascii_lower_str(prefix)
+    let hidden: bool = !p.starts_with(".")
+    let filtered: Vec<FileEntry> = []
+    for e in entries {
+        if hidden && e.name.starts_with(".") { continue }
+        if std.text.ascii_lower_str(e.name).contains(p) { filtered.push(FileEntry { name: own_text(e.name), dir: e.dir }) }
+    }
+    // insertion sort: rank asc, dir desc, name asc (case-insensitive)
+    let i: u64 = 1u64
+    while i < filtered.len() {
+        let j: u64 = i
+        while j > 0u64 && less_fe_at(filtered, j, j - 1u64, p) {
+            filtered.swap(j, j - 1u64)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    filtered.slice(0u64, std.num.min<u64>(MAX_FILES, filtered.len()))
+}
+
+fn own_text(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len)
+    out.push(s)
+    out
+}
+
+fn less_fe_at(filtered: Vec<FileEntry>, ai: u64, bi: u64, p: str) -> bool {
+    let a: FileEntry = filtered[ai]
+    let b: FileEntry = filtered[bi]
+    let ra: u64 = if std.text.ascii_lower_str(a.name).starts_with(p) { 0u64 } else { 1u64 }
+    let rb: u64 = if std.text.ascii_lower_str(b.name).starts_with(p) { 0u64 } else { 1u64 }
+    if ra != rb { return ra < rb }
+    if a.dir != b.dir { return a.dir }
+    std.text.ascii_lower_str(a.name) < std.text.ascii_lower_str(b.name)
+}
+
+pub struct FileEdit {
+    pub start: u64
+    pub end: u64
+    pub text: str
+}
+
+pub struct FilePicker {
+    pub token: Option<AtQuery> = .None
+    pub dismissed: Option<u64> = .None
+    pub index: u64 = 0u64
+    pub entries: Vec<FileEntry> = []
+    pub entries_known: bool = false
+    pub where_dir: str = ""
+    pub entries_dir: str = ""
+}
+
+pub fn FilePicker.new() -> FilePicker { FilePicker {} }
+
+pub fn FilePicker.sync(mut p: FilePicker, text: str, cursor: u64) {
+    let token: Option<AtQuery> = at_query(text, cursor)
+    match (p.token, token) {
+        (.None, .Some(t)) => {
+            p.index = 0u64
+            p.token = .Some(t)
+            p.dismissed = .None
+        },
+        (.Some(old), .Some(t)) => {
+            if old.start != t.start || old.query != t.query {
+                p.index = 0u64
+            }
+            p.token = .Some(t)
+        },
+        (.Some(_), .None) => {
+            p.token = .None
+            p.dismissed = .None
+            p.entries = []
+            p.entries_known = false
+        },
+        (.None, .None) => (),
+    }
+    match p.token {
+        .Some(t) => {
+            let sq: SplitQuery = split_query(t.query.clone())
+            if p.dismissed is .Some(d) && d != t.start { p.dismissed = .None }
+            p.where_dir = if sq.dir == "." { "./" } else { sq.dir.clone() }
+            if p.entries_known && p.entries_dir != "" && p.entries_dir != p.where_dir {
+                p.entries_known = false
+                p.entries = []
+            }
+        },
+        .None => p.where_dir = "",
+    }
+}
+
+pub fn FilePicker.open(p: FilePicker) -> bool {
+    match p.token {
+        .Some(t) => match p.dismissed { .Some(d) => d != t.start, .None => true },
+        .None => false,
+    }
+}
+
+pub fn FilePicker.set_entries(mut p: FilePicker, entries: Vec<FileEntry>) {
+    p.entries = entries.clone()
+    p.entries_known = true
+    p.entries_dir = p.where_dir.clone()
+}
+
+pub fn FilePicker.visible_entries(p: FilePicker) -> Option<Vec<FileEntry>> {
+    if !p.entries_known { return .None }
+    match p.token {
+        .Some(t) => {
+            let sq: SplitQuery = split_query(t.query.clone())
+            .Some(narrow(p.entries, sq.prefix))
+        },
+        .None => .Some([]),
+    }
+}
+
+pub fn FilePicker.step(mut p: FilePicker, delta: i64) {
+    let count: u64 = match p.visible_entries() { .Some(list) => list.len(), .None => 0u64 }
+    if count == 0u64 { return }
+    let c: i64 = count.to_i64()
+    let next: i64 = ((p.index.to_i64() + delta) % c + c) % c
+    p.index = next.to_u64()
+}
+
+pub fn FilePicker.dismiss(mut p: FilePicker) {
+    match p.token {
+        .Some(t) => p.dismissed = .Some(t.start),
+        .None => (),
+    }
+}
+
+pub fn FilePicker.accept(p: FilePicker) -> Option<FileEdit> {
+    let .Some(t) = p.token else { return .None }
+    let .Some(list) = p.visible_entries() else { return .None }
+    if p.index >= list.len() { return .None }
+    let entry: FileEntry = list[p.index].clone()
+    let sq: SplitQuery = split_query(t.query.clone())
+    let dir_part: str = if sq.dir == "." { "" } else { sq.dir.clone() }
+    let suffix: str = if entry.dir { "/" } else { " " }
+    let path: str = "${dir_part}${entry.name}${suffix}"
+    .Some(FileEdit { start: t.start, end: t.start + 1u64 + t.query.len, text: "@${path}" })
+}
+
+pub fn list_dir(dir: str) -> Vec<FileEntry> needs { std.sys.Fs } {
+    let out: Vec<FileEntry> = []
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for e in entries {
+        out.push(FileEntry { name: e.name.clone(), dir: e.kind is .Dir })
+    }
+    out
+}

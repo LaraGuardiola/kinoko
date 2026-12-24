@@ -1,0 +1,446 @@
+// Telegram Bot API subset from src/serve/telegram.ts: JSON POST calls with timeouts,
+// token redaction in every failure, long polling getUpdates, JSON-typed responses, and
+// polling/pairing loops driven by a std.tasks.CancelToken.
+namespace integrations.telegram
+
+@derive(std.Eq, std.Show)
+pub struct TelegramError {
+    pub status: u16,
+    pub message: str,
+}
+
+@derive(std.Json, std.Eq)
+pub struct TgUser {
+    pub id: i64,
+    pub first_name: Option<str> = .None,
+    pub username: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct TgChat {
+    pub id: i64,
+    @std.Json(rename: "type") pub kind: str,
+}
+
+@derive(std.Json, std.Eq)
+pub struct TgFile {
+    pub file_id: str,
+    pub file_name: Option<str> = .None,
+    pub mime_type: Option<str> = .None,
+    pub file_size: Option<u64> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct TgReply {
+    pub message_id: i64,
+    pub chat: TgChat,
+    pub text: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct TgMessage {
+    pub message_id: i64,
+    pub chat: TgChat,
+    pub from: Option<TgUser> = .None,
+    pub text: Option<str> = .None,
+    pub date: Option<u64> = .None,
+    pub reply_to_message: Option<TgReply> = .None,
+    pub caption: Option<str> = .None,
+    pub photo: Option<Vec<TgFile>> = .None,
+    pub document: Option<TgFile> = .None,
+    pub video: Option<TgFile> = .None,
+    pub audio: Option<TgFile> = .None,
+    pub voice: Option<TgFile> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct TgCallback {
+    pub id: str,
+    pub from: TgUser,
+    pub message: Option<TgMessage> = .None,
+    pub data: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct TgUpdate {
+    pub update_id: u64,
+    pub message: Option<TgMessage> = .None,
+    pub callback_query: Option<TgCallback> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct TgButton {
+    pub text: str,
+    pub callback_data: str,
+}
+
+@derive(std.Json)
+priv struct ReplyMarkup {
+    inline_keyboard: Vec<Vec<TgButton>>,
+}
+
+@derive(std.Json, Copy)
+priv struct ReplyParameters {
+    message_id: i64,
+    allow_sending_without_reply: bool,
+}
+
+@derive(std.Json, Copy)
+priv struct LinkPreviewOptions {
+    is_disabled: bool,
+}
+
+@derive(std.Json)
+priv struct GetUpdatesBody {
+    @std.Json(omit_empty: true) offset: Option<i64> = .None,
+    timeout: u64,
+    allowed_updates: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct SendMessageBody {
+    chat_id: i64,
+    text: str,
+    parse_mode: str,
+    link_preview_options: LinkPreviewOptions,
+    @std.Json(omit_empty: true) reply_markup: Option<ReplyMarkup> = .None,
+    @std.Json(omit_empty: true) reply_parameters: Option<ReplyParameters> = .None,
+}
+
+@derive(std.Json)
+priv struct EditMessageBody {
+    chat_id: i64,
+    message_id: i64,
+    text: str,
+    parse_mode: str,
+    @std.Json(omit_empty: true) reply_markup: Option<ReplyMarkup> = .None,
+}
+
+@derive(std.Json)
+priv struct AnswerCallbackBody {
+    callback_query_id: str,
+    @std.Json(omit_empty: true) text: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct GetFileBody {
+    file_id: str,
+}
+
+@derive(std.Json)
+pub struct TgCommand {
+    command: str,
+    description: str,
+}
+
+@derive(std.Json)
+priv struct SetCommandsBody {
+    commands: Vec<TgCommand>,
+}
+
+@derive(std.Json, std.Eq)
+pub struct TgCredentials {
+    pub token: str,
+    pub base: str = "https://api.telegram.org",
+}
+
+pub struct Telegram {
+    pub api: TgCredentials,
+}
+
+pub fn Telegram.new(token: str, base: str = "https://api.telegram.org") -> Telegram {
+    Telegram { api: TgCredentials { token: token.clone(), base: base.clone() } }
+}
+
+pub const API_BASE: str = "https://api.telegram.org"
+
+priv fn clean_token(token: str, text: str) -> str {
+    if token.len == 0 { return text.clone() }
+    let parts: Vec<str> = std.text.split(text, token)
+    std.text.join(parts, "<token>")
+}
+
+priv fn timeout_for(total_ms: u64) -> http.ClientTimeout {
+    let cap: u64 = if total_ms == 0 { 1000u64 } else { total_ms }
+    http.ClientTimeout { connect_ms: std.num.min<u64>(10_000u64, cap), headers_ms: cap, total_ms: cap, idle_ms: cap }
+}
+
+priv struct CallText {
+    status: u16,
+    text: str,
+}
+
+priv fn call_text(tg: Telegram, method: str, body: str, total_ms: u64) -> CallText needs { http.Client } fails { TelegramError } {
+    let url: str = "${tg.api.base}/bot${tg.api.token}/${method}"
+    let req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_json_body(body)
+        .with_timeout(timeout_for(total_ms))
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => {
+            let why: str = clean_token(tg.api.token, http.ClientError.describe(err))
+            fail TelegramError { status: 0u16, message: "could not reach Telegram: ${why}" }
+        },
+    }
+    let status: u16 = resp.status
+    let text: str = resp.text() ?? ""
+    CallText { status, text }
+}
+
+priv fn call_json<T: std.Json>(tg: Telegram, method: str, body: str, total_ms: u64) -> T
+    needs { http.Client } fails { TelegramError } {
+    let got: CallText = call_text(tg, method, body, total_ms)?
+    let raw: [u8] = got.text
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let ok: bool = try { root.opt_bool("ok")? ?? false } catch { std.json.Bad { .. } => false }
+    if got.status < 200u16 || got.status > 299u16 || !ok {
+        let desc: str = try {
+            root.opt_str("description")? ?? "HTTP ${got.status}"
+        } catch {
+            std.json.Bad { .. } => "HTTP ${got.status}",
+        }
+        fail TelegramError { status: got.status, message: clean_token(tg.api.token, desc) }
+    }
+    try {
+        root.field("result")?.decode<T>()?
+    } catch {
+        std.json.Bad { .. } => fail TelegramError { status: got.status, message: "Telegram returned an unexpected response" },
+    }
+}
+
+pub fn Telegram.get_me(tg: Telegram, total_ms: u64 = 5000u64) -> TgUser needs { http.Client } fails { TelegramError } {
+    call_json<TgUser>(tg, "getMe", "{}", total_ms)?
+}
+
+/// Long-poll updates after `offset` (pass Some(-1) to ask only for the newest pending update).
+pub fn Telegram.get_updates(tg: Telegram, offset: Option<i64>, poll_secs: u64, total_ms: u64 = 0u64) -> Vec<TgUpdate>
+    needs { http.Client } fails { TelegramError } {
+    let ms: u64 = if total_ms > 0 { total_ms } else { poll_secs * 1000u64 + 5_000u64 }
+    let body: str = std.json.encode<GetUpdatesBody>(GetUpdatesBody {
+        offset,
+        timeout: poll_secs,
+        allowed_updates: ["message", "callback_query"],
+    })
+    call_json<Vec<TgUpdate>>(tg, "getUpdates", body, ms)?
+}
+
+pub fn Telegram.send_message(tg: Telegram, chat: i64, text: str, total_ms: u64 = 10_000u64, buttons: Option<Vec<Vec<TgButton>>> = .None, reply_to: Option<i64> = .None) -> TgMessage
+    needs { http.Client } fails { TelegramError } {
+    let markup: Option<ReplyMarkup> = match buttons {
+        .Some(rows) => .Some(ReplyMarkup { inline_keyboard: rows.clone() }),
+        .None => .None,
+    }
+    let params: Option<ReplyParameters> = match reply_to {
+        .Some(id) => .Some(ReplyParameters { message_id: id, allow_sending_without_reply: true }),
+        .None => .None,
+    }
+    let body: str = std.json.encode<SendMessageBody>(SendMessageBody {
+        chat_id: chat,
+        text: text.clone(),
+        parse_mode: "HTML",
+        link_preview_options: LinkPreviewOptions { is_disabled: true },
+        reply_markup: markup,
+        reply_parameters: params,
+    })
+    call_json<TgMessage>(tg, "sendMessage", body, total_ms)?
+}
+
+pub fn Telegram.edit_message_text(tg: Telegram, chat: i64, message: i64, text: str, total_ms: u64 = 10_000u64, buttons: Option<Vec<Vec<TgButton>>> = .None) -> bool
+    needs { http.Client } fails { TelegramError } {
+    let markup: Option<ReplyMarkup> = match buttons {
+        .Some(rows) => .Some(ReplyMarkup { inline_keyboard: rows.clone() }),
+        .None => .None,
+    }
+    let body: str = std.json.encode<EditMessageBody>(EditMessageBody {
+        chat_id: chat,
+        message_id: message,
+        text: text.clone(),
+        parse_mode: "HTML",
+        reply_markup: markup,
+    })
+    call_json<bool>(tg, "editMessageText", body, total_ms)?
+}
+
+pub fn Telegram.answer_callback_query(tg: Telegram, id: str, total_ms: u64 = 10_000u64, text: Option<str> = .None) -> bool
+    needs { http.Client } fails { TelegramError } {
+    let body: str = std.json.encode<AnswerCallbackBody>(AnswerCallbackBody { callback_query_id: id.clone(), text: text.clone() })
+    call_json<bool>(tg, "answerCallbackQuery", body, total_ms)?
+}
+
+pub fn Telegram.set_my_commands(tg: Telegram, commands: Vec<TgCommand>, total_ms: u64 = 10_000u64) -> bool
+    needs { http.Client } fails { TelegramError } {
+    let body: str = std.json.encode<SetCommandsBody>(SetCommandsBody { commands: commands.clone() })
+    call_json<bool>(tg, "setMyCommands", body, total_ms)?
+}
+
+// `getFile` answers {"file_id":...,"file_path":...}; decoded separately from TgFile.
+@derive(std.Json)
+priv struct TgFilePath {
+    file_id: str,
+    file_path: Option<str> = .None,
+}
+
+pub fn Telegram.get_file(tg: Telegram, id: str, total_ms: u64 = 10_000u64) -> str
+    needs { http.Client } fails { TelegramError } {
+    let body: str = std.json.encode<GetFileBody>(GetFileBody { file_id: id.clone() })
+    let file: TgFilePath = call_json<TgFilePath>(tg, "getFile", body, total_ms)?
+    match file.file_path {
+        .Some(p) => p,
+        .None => fail TelegramError { status: 0u16, message: "Telegram gave no path for the file" },
+    }
+}
+
+pub fn Telegram.download(tg: Telegram, path: str, total_ms: u64 = 30_000u64) -> Vec<u8>
+    needs { http.Client } fails { TelegramError } {
+    let url: str = "${tg.api.base}/file/bot${tg.api.token}/${path}"
+    let req: http.ClientRequest = http.ClientRequest.get(url).with_timeout(timeout_for(total_ms))
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => {
+            let why: str = clean_token(tg.api.token, http.ClientError.describe(err))
+            fail TelegramError { status: 0u16, message: "could not reach Telegram: ${why}" }
+        },
+    }
+    if resp.status < 200u16 || resp.status > 299u16 {
+        fail TelegramError { status: resp.status, message: "the download failed (HTTP ${resp.status})" }
+    }
+    std.slice.to_vec(resp.bytes())
+}
+
+pub fn escape_html(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+pub fn cap_message(text: str, max: u64 = 4096u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let tail: str = "\n… (full reply in kinoko)"
+    if max <= tail.len() { return tail[0..std.num.min<u64>(tail.len(), max)].clone() }
+    let cut: u64 = text.floor_char_boundary(max - tail.len())
+    "${text[0..cut].clone()}${tail}"
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn six_digits(s: str) -> bool {
+    if s.len() != 6u64 { return false }
+    for i in 0..6u64 {
+        if !is_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// The pairing code in "/start 123456", "/start@bot 123456" or a bare 6-digit code.
+pub fn pairing_code_in(text: str) -> Option<str> {
+    let s: str = std.text.trim(text)
+    if six_digits(s) { return .Some(s) }
+    if !s.starts_with("/start") { return .None }
+    let after: u64 = 6u64
+    let n: u64 = s.len()
+    let mut_i: u64 = after
+    let start_i: u64 = after
+    if start_i < n && s.byte(start_i) == '@' {
+        let j: u64 = start_i + 1u64
+        while j < n && is_word(s.byte(j)) { j += 1u64 }
+        if j == start_i + 1u64 { return .None }
+        mut_i = j
+    }
+    if mut_i >= n || !(s.byte(mut_i) == ' ' || s.byte(mut_i) == '\t') { return .None }
+    while mut_i < n && (s.byte(mut_i) == ' ' || s.byte(mut_i) == '\t') { mut_i += 1u64 }
+    let code: str = s[mut_i..n].clone()
+    if six_digits(code) { .Some(code) } else { .None }
+}
+
+@derive(Copy)
+pub struct PollStats {
+    pub rounds: u64,
+    pub updates: u64,
+    pub errors: u64,
+}
+
+priv fn cancel_sleep(ms: i64, stop: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.millis(ms))?
+        std.tasks.CancelToken.is_cancelled(stop)
+    } catch {
+        std.tasks.Cancelled { .. } => true,
+    }
+}
+
+/// The bridge's long-poll loop: one getUpdates at a time, advancing `offset`, invoking
+/// `on_update` synchronously in order, and sleeping 5 s after failures. Ends when `stop` cancels.
+pub fn run_bridge_poll(
+    tg: Telegram,
+    start_offset: Option<i64>,
+    poll_secs: u64,
+    stop: std.tasks.CancelToken,
+    on_update: (TgUpdate) -> () from {},
+) -> PollStats needs { http.Client, std.tasks.Tasks } {
+    let offset: Option<i64> = start_offset
+    let stats: PollStats = PollStats { rounds: 0u64, updates: 0u64, errors: 0u64 }
+    while !std.tasks.CancelToken.is_cancelled(stop) {
+        let batch: Result<Vec<TgUpdate>, TelegramError> = try {
+            Result.Ok(tg.get_updates(offset, poll_secs)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match batch {
+            .Ok(updates) => {
+                stats.rounds += 1u64
+                if updates.len() == 0u64 && poll_secs == 0u64 {
+                    if cancel_sleep(20i64, stop) { break }
+                }
+                for u in move updates {
+                    offset = .Some(u.update_id.to_i64() + 1i64)
+                    stats.updates += 1u64
+                    on_update(u)
+                }
+            },
+            .Err(_) => {
+                stats.errors += 1u64
+                if cancel_sleep(5000i64, stop) { break }
+            },
+        }
+    }
+    stats
+}
+
+/// Waits for a private message carrying `code`, starting after the newest pending update and
+/// confirming the match with a short getUpdates so the bridge will not see it again.
+pub fn wait_for_pairing(tg: Telegram, code: str, stop: std.tasks.CancelToken, poll_secs: u64 = 25u64) -> Option<TgMessage>
+    needs { http.Client, std.tasks.Tasks } fails { TelegramError } {
+    let old: Vec<TgUpdate> = tg.get_updates(.Some(-1i64), 0u64, 5000u64)?
+    let offset: Option<i64> = if old.len() > 0u64 { .Some(old[old.len() - 1u64].update_id.to_i64() + 1i64) } else { .None }
+    while !std.tasks.CancelToken.is_cancelled(stop) {
+        let updates: Vec<TgUpdate> = tg.get_updates(offset, poll_secs, 0u64)?
+        if updates.len() == 0u64 && poll_secs == 0u64 {
+            if cancel_sleep(20i64, stop) { break }
+        }
+        for u in move updates {
+            offset = .Some(u.update_id.to_i64() + 1i64)
+            match u.message {
+                .Some(m) => {
+                    if m.chat.kind == "private" {
+                        let text: str = m.text.clone() ?? ""
+                        if pairing_code_in(text) is .Some(found) && found == code {
+                            let _: bool = try {
+                                let _ = tg.get_updates(offset, 0u64, 2000u64)?
+                                true
+                            } catch {
+                                TelegramError { .. } => false,
+                            }
+                            return .Some(m)
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    .None
+}

@@ -1,0 +1,648 @@
+/// WebSocket connection tasks: protocol v1 device sockets, pub/sub sockets, framing, broadcast
+/// outbox fan-out, uploads, and agent/command routing.
+namespace server
+
+const WS_POLL_TOKEN: u64 = 1u64
+const WS_MAX_FRAME: u64 = 32u64 * 1024u64 * 1024u64
+const WS_READ_CHUNK: u64 = 32_768u64
+const WS_POLL_NS: u64 = 20_000_000u64
+
+priv fn ws_is_retry(e: std.sys.IoError) -> bool {
+    e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted()
+}
+
+priv fn ws_flush_out(fd: std.os.Fd, tx: std.bytes.Bytes, sent: u64) -> (u64, bool, bool) needs { std.sys.Net } {
+    let at: u64 = sent
+    while at < tx.len() {
+        let res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.send_from(fd, tx, at)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match res {
+            .Ok(0u64) => return (at, false, true),
+            .Ok(n) => at += n,
+            .Err(err) => {
+                if ws_is_retry(err) { return (at, true, false) }
+                return (at, false, true)
+            },
+        }
+    }
+    (at, false, false)
+}
+
+priv fn ws_queue_text(mut tx: std.bytes.Bytes, text: str) {
+    let payload: Vec<u8> = std.bytes.of_str(text)
+    http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_TEXT, payload.view_of(), Option.None)
+}
+
+priv fn ws_queue_control(mut tx: std.bytes.Bytes, opcode: u8, payload: [u8]) {
+    http.ws_encode_frame_into(mut tx, true, opcode, payload, Option.None)
+}
+
+priv fn ws_queue_close(mut tx: std.bytes.Bytes, code: u16, reason: str) {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    payload.push_u16_be(code)
+    if reason.len() > 0u64 { payload.push_str(reason) }
+    http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_CLOSE, payload.view_of(), Option.None)
+}
+
+pub fn ws_supervisor(move state: std.sync.Shared<std.sync.Mutex<HubState>>)
+    needs {
+        std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Fs,
+    } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            if hub_is_stopped(state) { break }
+            match hub_claim_conn(state) {
+                .Some(id) => {
+                    let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        let owned = std.sync.Shared.share(state)
+                        ws_conn_task(id, move owned)
+                    }
+                    tasks.push_linear(move t)
+                },
+                .None => {
+                    let slept: bool = try {
+                        std.tasks.sleep(std.time.millis(5i64))?
+                        true
+                    } catch {
+                        std.tasks.Cancelled { .. } => false,
+                    }
+                    if !slept { break }
+                },
+            }
+        }
+        for t in move tasks {
+            std.tasks.Task.join_ok<()>(move t)
+        }
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn ws_conn_task(job_id: u64, move state: std.sync.Shared<std.sync.Mutex<HubState>>)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Fs,
+    } {
+    let job_opt: Option<ConnJob> = hub_take_conn(state, job_id)
+    let .Some(job) = job_opt else {
+        std.sync.Shared.release_mutex(move state)
+        return
+    }
+    let fd: std.os.Fd = std.os.from_raw(job.fd)
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.open()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let poller: std.sys.Poller = match poller_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            std.sync.Shared.release_mutex(move state)
+            return
+        },
+    }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: WS_POLL_TOKEN }, std.sys.Interest.of(.Readable)) ?? ()
+    let rx: std.bytes.Bytes = job.buffered
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sent: u64 = 0u64
+    let done: bool = false
+    let close_after_flush: bool = false
+    let writable_watched: bool = false
+    let last_out: u64 = hub_out_head(state)
+    let attached: Vec<str> = []
+    let topics: Vec<str> = []
+    let frag_active: bool = false
+    let frag_opcode: u8 = 0u8
+    let frag_buf: Vec<u8> = []
+    let is_device: bool = job.kind == 0u8
+    let device_id: str = job.device_id.clone()
+    let device_name: str = job.device_name.clone()
+    let events: Vec<std.sys.PollEvent> = []
+
+    if is_device {
+        ws_queue_text(mut tx, hub_hello_json(state, device_id, device_name))
+    } else {
+        let o: std.json.ObjectBuilder = jobj()
+        o.push("type", jstr("welcome"))
+        o.push("protocol", ju64(PROTOCOL))
+        o.push("version", jstr(hub_version(state)))
+        ws_queue_text(mut tx, encode(o.finish()))
+    }
+
+    loop {
+        if done && sent >= tx.len() { break }
+        if hub_is_stopped(state) { done = true }
+        let pending: bool = sent < tx.len()
+        if pending != writable_watched {
+            let interest: std.sys.Interest = if pending {
+                std.sys.Interest.of(.Readable).with(.Writable)
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+            let _ = std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: WS_POLL_TOKEN }, interest) ?? ()
+            writable_watched = pending
+        }
+        let _ = std.sys.Poll.wait(mut poller, mut events, Option.Some(WS_POLL_NS)) ?? 0u64
+
+        if !done {
+            let read_res: Result<u64, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.recv_upto(fd, mut rx, WS_READ_CHUNK)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match read_res {
+                .Ok(0u64) => done = true,
+                .Ok(_) => {
+                    let keep: bool = true
+                    while keep {
+                        match http.ws_decode_frame(rx.view_of(), WS_MAX_FRAME) {
+                            .Incomplete => keep = false,
+                            .Malformed => {
+                                ws_queue_close(mut tx, http.WS_CLOSE_PROTOCOL_ERROR, "malformed")
+                                close_after_flush = true
+                                done = true
+                                keep = false
+                            },
+                            .TooLarge { .. } => {
+                                ws_queue_close(mut tx, http.WS_CLOSE_MESSAGE_TOO_BIG, "too large")
+                                close_after_flush = true
+                                done = true
+                                keep = false
+                            },
+                            .Frame { frame, consumed } => {
+                                rx.consume(consumed)
+                                if !frame.masked {
+                                    ws_queue_close(mut tx, http.WS_CLOSE_PROTOCOL_ERROR, "unmasked client frame")
+                                    close_after_flush = true
+                                    done = true
+                                    keep = false
+                                } else if frame.opcode == http.WS_OPCODE_PING {
+                                    ws_queue_control(mut tx, http.WS_OPCODE_PONG, frame.payload.view_of())
+                                } else if frame.opcode == http.WS_OPCODE_PONG {
+                                    ()
+                                } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                                    ws_queue_control(mut tx, http.WS_OPCODE_CLOSE, frame.payload.view_of())
+                                    close_after_flush = true
+                                    done = true
+                                    keep = false
+                                } else if frame.opcode == http.WS_OPCODE_TEXT
+                                    || frame.opcode == http.WS_OPCODE_BINARY
+                                    || frame.opcode == http.WS_OPCODE_CONTINUATION
+                                {
+                                    if frame.opcode == http.WS_OPCODE_CONTINUATION {
+                                        if !frag_active {
+                                            ws_queue_close(mut tx, http.WS_CLOSE_PROTOCOL_ERROR, "unexpected continuation")
+                                            close_after_flush = true
+                                            done = true
+                                        } else {
+                                            let raw: [u8] = frame.payload.view_of()
+                                            for i in 0..raw.len() { frag_buf.push(raw[i]) }
+                                            if frame.fin {
+                                                if frag_opcode == http.WS_OPCODE_TEXT {
+                                                    dispatch_ws_text(state, job.id, is_device, device_id, device_name, mut attached, mut topics, frag_buf.view_of(), mut tx)
+                                                }
+                                                frag_buf.clear()
+                                                frag_active = false
+                                            }
+                                        }
+                                    } else if frame.opcode == http.WS_OPCODE_BINARY {
+                                        ws_queue_close(mut tx, http.WS_CLOSE_UNSUPPORTED_DATA, "binary unsupported")
+                                        close_after_flush = true
+                                        done = true
+                                    } else {
+                                        if frag_active {
+                                            ws_queue_close(mut tx, http.WS_CLOSE_PROTOCOL_ERROR, "interleaved data")
+                                            close_after_flush = true
+                                            done = true
+                                        } else if frame.fin {
+                                            dispatch_ws_text(state, job.id, is_device, device_id, device_name, mut attached, mut topics, frame.payload.view_of(), mut tx)
+                                        } else {
+                                            frag_active = true
+                                            frag_opcode = frame.opcode
+                                            frag_buf.clear()
+                                            let raw: [u8] = frame.payload.view_of()
+                                            for i in 0..raw.len() { frag_buf.push(raw[i]) }
+                                        }
+                                    }
+                                } else {
+                                    ws_queue_close(mut tx, http.WS_CLOSE_PROTOCOL_ERROR, "bad opcode")
+                                    close_after_flush = true
+                                    done = true
+                                    keep = false
+                                }
+                            },
+                        }
+                    }
+                },
+                .Err(err) => {
+                    if !ws_is_retry(err) { done = true }
+                },
+            }
+        }
+
+        // Drain hub outbox entries for this connection.
+        let msgs: Vec<OutMsg> = hub_out_since(state, last_out)
+        for m in msgs {
+            last_out = m.seq
+            if m.kind == 0u8 {
+                if is_device { ws_queue_text(mut tx, m.json) }
+            } else if m.kind == 1u8 {
+                if is_device && attached.contains(m.agent.clone()) {
+                    let ev: Option<std.json.Value> = parse(m.json)
+                    if ev is .Some(evv) {
+                        let o: std.json.ObjectBuilder = jobj()
+                        o.push("type", jstr("event"))
+                        o.push("agent", jstr(m.agent))
+                        o.push("event", evv)
+                        ws_queue_text(mut tx, encode(o.finish()))
+                    }
+                }
+            } else if m.kind == 2u8 {
+                if is_device && m.target == "${job.id}" {
+                    ws_queue_text(mut tx, m.json)
+                }
+            } else if m.kind == 3u8 {
+                if !is_device && topics.contains(m.target.clone()) {
+                    ws_queue_text(mut tx, m.json)
+                }
+            } else if m.kind == 4u8 {
+                if is_device && m.target == device_id {
+                    ws_queue_close(mut tx, 4001u16, "unpaired")
+                    close_after_flush = true
+                    done = true
+                }
+            }
+        }
+
+        if tx.len() > 0u64 {
+            let flushed: (u64, bool, bool) = ws_flush_out(fd, tx, sent)
+            sent = flushed.0
+            if flushed.2 || (!flushed.1 && sent >= tx.len()) {
+                if flushed.2 { done = true }
+                tx.clear()
+                sent = 0u64
+            }
+            if close_after_flush && sent >= tx.len() { done = true }
+        }
+    }
+
+    let _ = std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+    let _ = std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn dispatch_ws_text(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    conn_id: u64,
+    is_device: bool,
+    device_id: str,
+    device_name: str,
+    mut attached: Vec<str>,
+    mut topics: Vec<str>,
+    payload: [u8],
+    mut tx: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let text: str = try {
+        std.bytes.to_str(payload)?
+    } catch {
+        std.Malformed { .. } => {
+            let o: std.json.ObjectBuilder = jobj()
+            o.push("type", jstr("error"))
+            o.push("detail", jstr("not JSON"))
+            ws_queue_text(mut tx, encode(o.finish()))
+            return
+        },
+    }
+    let parsed: Option<std.json.Value> = parse(text)
+    let .Some(msg) = parsed else {
+        if is_device {
+            let o: std.json.ObjectBuilder = jobj()
+            o.push("type", jstr("error"))
+            o.push("detail", jstr("not JSON"))
+            ws_queue_text(mut tx, encode(o.finish()))
+        } else {
+            reply_pubsub_error(state, conn_id, "invalid JSON")
+        }
+        return
+    }
+    if is_device {
+        handle_device_msg(state, conn_id, device_id, device_name, mut attached, msg)
+    } else {
+        handle_pubsub_msg(state, conn_id, mut topics, msg)
+    }
+}
+
+priv fn send_conn(state: std.sync.Shared<std.sync.Mutex<HubState>>, conn_id: u64, value: std.json.Value) {
+    hub_reply_conn(state, conn_id, encode(value))
+}
+
+priv fn reply_error(state: std.sync.Shared<std.sync.Mutex<HubState>>, conn_id: u64, id: str, detail: str) {
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("type", jstr("error"))
+    if id.len() > 0u64 { o.push("id", jstr(id)) }
+    o.push("detail", jstr(detail))
+    send_conn(state, conn_id, o.finish())
+}
+
+priv fn reply_ok(state: std.sync.Shared<std.sync.Mutex<HubState>>, conn_id: u64, id: str) {
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("type", jstr("ok"))
+    if id.len() > 0u64 { o.push("id", jstr(id)) }
+    send_conn(state, conn_id, o.finish())
+}
+
+priv fn reply_pubsub_error(state: std.sync.Shared<std.sync.Mutex<HubState>>, conn_id: u64, detail: str) {
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("type", jstr("error"))
+    o.push("detail", jstr(detail))
+    send_conn(state, conn_id, o.finish())
+}
+
+priv fn handle_pubsub_msg(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    conn_id: u64,
+    mut topics: Vec<str>,
+    msg: std.json.Value,
+) needs { std.sys.Clock } {
+    let kind: str = field_str(msg, "type") ?? ""
+    if kind == "ping" {
+        let o: std.json.ObjectBuilder = jobj()
+        o.push("type", jstr("pong"))
+        o.push("at", ju64(now_ms()))
+        send_conn(state, conn_id, o.finish())
+    } else if kind == "subscribe" {
+        let topic: str = std.text.trim(field_str(msg, "topic") ?? "")
+        if topic.len() == 0u64 {
+            reply_pubsub_error(state, conn_id, "subscribe requires a non-empty topic")
+        } else {
+            if !topics.contains(topic.clone()) { topics.push(topic.clone()) }
+            let o: std.json.ObjectBuilder = jobj()
+            o.push("type", jstr("subscribed"))
+            o.push("topic", jstr(topic))
+            send_conn(state, conn_id, o.finish())
+        }
+    } else if kind == "unsubscribe" {
+        let topic: str = std.text.trim(field_str(msg, "topic") ?? "")
+        if topic.len() == 0u64 {
+            reply_pubsub_error(state, conn_id, "unsubscribe requires a non-empty topic")
+        } else {
+            for i in 0..topics.len() {
+                if topics[i] == topic { let _ = topics.try_remove(i); break }
+            }
+            let o: std.json.ObjectBuilder = jobj()
+            o.push("type", jstr("unsubscribed"))
+            o.push("topic", jstr(topic))
+            send_conn(state, conn_id, o.finish())
+        }
+    } else {
+        reply_pubsub_error(state, conn_id, "unknown message type: ${field_str(msg, "type") ?? ""}")
+    }
+}
+
+priv fn agent_ready(state: std.sync.Shared<std.sync.Mutex<HubState>>, agent: str) -> Option<str> {
+    match hub_agent_state(state, agent) {
+        .None => .Some("no agent ${agent}"),
+        .Some(s) => if s == "exited" { .Some("the agent exited") } else { .None },
+    }
+}
+
+priv fn queue_rpc(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    conn_id: u64,
+    orig_id: str,
+    agent: str,
+    kind: u8,
+    what: str,
+    mut cmd: std.json.Value,
+) -> bool {
+    if agent_ready(state, agent) is .Some(_) { return false }
+    let tag: str = hub_add_pending(state, conn_id, orig_id, agent, kind, what)
+    let _ = core.jsonx.set_field(mut cmd, "id", jstr(tag))
+    hub_queue_agent_cmd(state, agent, 0u8, encode(cmd))
+    true
+}
+
+priv fn handle_device_msg(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    conn_id: u64,
+    device_id: str,
+    device_name: str,
+    mut attached: Vec<str>,
+    msg: std.json.Value,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let id: str = field_str(msg, "id") ?? ""
+    let kind: str = field_str(msg, "type") ?? ""
+    let agent: str = field_str(msg, "agent") ?? ""
+    if kind == "list" {
+        let o: std.json.ObjectBuilder = jobj()
+        o.push("type", jstr("agents"))
+        if id.len() > 0u64 { o.push("id", jstr(id)) }
+        o.push("agents", hub_agents_list_json(state))
+        send_conn(state, conn_id, o.finish())
+    } else if kind == "projects" {
+        let o: std.json.ObjectBuilder = jobj()
+        o.push("type", jstr("projects"))
+        if id.len() > 0u64 { o.push("id", jstr(id)) }
+        o.push("projects", projects_json(hub_sessions_dir(state)))
+        send_conn(state, conn_id, o.finish())
+    } else if kind == "folders" {
+        let path: str = field_str(msg, "path") ?? ""
+        let home: str = hub_home(state)
+        let list: Vec<str> = folders(path, home)
+        let o: std.json.ObjectBuilder = jobj()
+        o.push("type", jstr("folders"))
+        if id.len() > 0u64 { o.push("id", jstr(id)) }
+        o.push("path", jstr(path))
+        o.push("folders", folders_json(list))
+        send_conn(state, conn_id, o.finish())
+    } else if kind == "start" {
+        let raw_cwd: str = field_str(msg, "cwd") ?? ""
+        let home: str = hub_home(state)
+        let cwd: str = expand_home(raw_cwd, home)
+        let exists: bool = try {
+            let st: std.sys.Stat = std.sys.Fs.stat(cwd)?
+            st.kind is std.sys.FileKind.Dir
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists {
+            reply_error(state, conn_id, id, "no directory ${raw_cwd}")
+            return
+        }
+        let session: str = field_str(msg, "session") ?? ""
+        let model: str = field_str(msg, "model") ?? ""
+        let info: std.json.Value = hub_add_app_agent(state, cwd, session, model)
+        let new_id: str = field_str(info, "id") ?? ""
+        if new_id.len() > 0u64 && !attached.contains(new_id.clone()) { attached.push(new_id) }
+        let o: std.json.ObjectBuilder = jobj()
+        o.push("type", jstr("ok"))
+        if id.len() > 0u64 { o.push("id", jstr(id)) }
+        o.push("agent", info)
+        send_conn(state, conn_id, o.finish())
+    } else if kind == "attach" {
+        match hub_agent_info(state, agent) {
+            .None => reply_error(state, conn_id, id, "no agent ${agent}"),
+            .Some(_) => {
+                if !attached.contains(agent.clone()) { attached.push(agent.clone()) }
+                let cmd: std.json.Value = obj_with_type("get_messages")
+                if !queue_rpc(state, conn_id, id, agent, 4u8, "", mut cmd) {
+                    reply_error(state, conn_id, id, "the agent exited")
+                }
+            },
+        }
+    } else if kind == "detach" {
+        for i in 0..attached.len() {
+            if attached[i] == agent { let _ = attached.try_remove(i); break }
+        }
+        reply_ok(state, conn_id, id)
+    } else if kind == "prompt" || kind == "steer" || kind == "follow_up" || kind == "abort" {
+        let e = agent_ready(state, agent)
+        if e is .Some(detail) { reply_error(state, conn_id, id, detail); return }
+        let text0: str = field_str(msg, "text") ?? ""
+        let uploads: Vec<integrations.uploads.Upload> = parse_uploads(msg)
+        let now: u64 = now_ms()
+        let uploads_dir: str = hub_uploads_dir(state)
+        let up_res: Result<integrations.uploads.SavedUploads, std.sys.IoError> = if uploads.len() > 0u64 {
+            try {
+                Result.Ok(integrations.uploads.save_uploads(uploads_dir, uploads, now)?)
+            } catch {
+                err => Result.Err(err),
+            }
+        } else {
+            Result.Ok(integrations.uploads.SavedUploads { saved: [], images: [] })
+        }
+        let up: integrations.uploads.SavedUploads = match up_res {
+            .Ok(u) => u,
+            .Err(_) => {
+                reply_error(state, conn_id, id, "could not save the file")
+                return
+            },
+        }
+        let text: str = if up.saved.len() > 0u64 { integrations.uploads.with_uploads(text0, up.saved) } else { text0 }
+        let cmd: std.json.Value = obj_with_type(kind)
+        let _ = core.jsonx.set_field(mut cmd, "text", jstr(text))
+        let imgs: std.json.Value = jarr()
+        for iv in field_arr(msg, "images") {
+            if field_str(iv, "mime") is .Some(m) && field_str(iv, "data") is .Some(d) {
+                let io: std.json.ObjectBuilder = jobj()
+                io.push("mime", jstr(m))
+                io.push("data", jstr(d))
+                jpush(mut imgs, io.finish())
+            }
+        }
+        for im in up.images {
+            let io: std.json.ObjectBuilder = jobj()
+            io.push("mime", jstr(im.mime.clone()))
+            io.push("data", jstr(im.data.clone()))
+            jpush(mut imgs, io.finish())
+        }
+        let img_count: u64 = core.jsonx.array_len(imgs) ?? 0u64
+        if img_count > 0u64 {
+            let _ = core.jsonx.set_field(mut cmd, "images", imgs)
+        }
+        if !queue_rpc(state, conn_id, id, agent, 0u8, "", mut cmd) {
+            reply_error(state, conn_id, id, "no agent ${agent}")
+        }
+    } else if kind == "approve" {
+        let request_opt: Option<str> = field_str(msg, "request")
+        let allow_opt: Option<bool> = field_bool(msg, "allow")
+        let .Some(request) = request_opt else { reply_error(state, conn_id, id, "approve needs request and allow"); return }
+        let .Some(allow) = allow_opt else { reply_error(state, conn_id, id, "approve needs request and allow"); return }
+        let cmd: std.json.Value = obj_with_type("approve")
+        let _ = core.jsonx.set_field(mut cmd, "request", jstr(request))
+        let _ = core.jsonx.set_field(mut cmd, "allow", jbool(allow))
+        let _ = core.jsonx.set_field(mut cmd, "remember", jbool(field_bool(msg, "remember") ?? false))
+        let _ = core.jsonx.set_field(mut cmd, "by", jstr("app"))
+        if !queue_rpc(state, conn_id, id, agent, 0u8, "", mut cmd) {
+            reply_error(state, conn_id, id, "no agent ${agent}")
+        }
+    } else if kind == "commands" {
+        let cmd: std.json.Value = obj_with_type("get_commands")
+        if !queue_rpc(state, conn_id, id, agent, 1u8, "", mut cmd) {
+            reply_error(state, conn_id, id, agent_ready(state, agent) ?? "no agent")
+        }
+    } else if kind == "command" {
+        let name: str = field_str(msg, "name") ?? ""
+        let arg: str = field_str(msg, "arg") ?? ""
+        let cmd: std.json.Value = obj_with_type("command")
+        let _ = core.jsonx.set_field(mut cmd, "name", jstr(name))
+        let _ = core.jsonx.set_field(mut cmd, "arg", jstr(arg))
+        if !queue_rpc(state, conn_id, id, agent, 2u8, "", mut cmd) {
+            reply_error(state, conn_id, id, agent_ready(state, agent) ?? "no agent")
+        }
+    } else if kind == "inspect" {
+        let what_raw: str = field_str(msg, "what") ?? "request"
+        let what: str = if what_raw == "system" || what_raw == "tools" { what_raw } else { "request" }
+        let cmd: std.json.Value = obj_with_type("inspect")
+        let _ = core.jsonx.set_field(mut cmd, "what", jstr(what))
+        if !queue_rpc(state, conn_id, id, agent, 3u8, what, mut cmd) {
+            reply_error(state, conn_id, id, agent_ready(state, agent) ?? "no agent")
+        }
+    } else if kind == "render" {
+        let text_opt: Option<str> = field_str(msg, "text")
+        let .Some(text0) = text_opt else { reply_error(state, conn_id, id, "nothing renders here"); return }
+        let w_raw: u64 = field_u64(msg, "width") ?? 0u64
+        let width: u64 = if w_raw == 0u64 { 80u64 } else { std.num.min<u64>(200u64, std.num.max<u64>(20u64, w_raw)) }
+        let limit: u64 = std.num.min<u64>(text0.len(), 200_000u64)
+        let cut: u64 = text0.floor_char_boundary(limit)
+        let text: str = text0[0..cut].clone()
+        let o: std.json.ObjectBuilder = jobj()
+        o.push("type", jstr("rendered"))
+        if id.len() > 0u64 { o.push("id", jstr(id)) }
+        o.push("lines", render_simple_lines(text, width))
+        send_conn(state, conn_id, o.finish())
+    } else if kind == "stop" {
+        match hub_agent_origin(state, agent) {
+            .None => reply_error(state, conn_id, id, "no agent ${agent}"),
+            .Some(origin) => if origin == "terminal" {
+                reply_error(state, conn_id, id, "this agent runs in a terminal: it stops there")
+            } else {
+                hub_queue_agent_cmd(state, agent, 1u8, "{}")
+                hub_remove_agent(state, agent)
+                for i in 0..attached.len() {
+                    if attached[i] == agent { let _ = attached.try_remove(i); break }
+                }
+                reply_ok(state, conn_id, id)
+            },
+        }
+    } else {
+        reply_error(state, conn_id, id, "unknown message type: ${kind}")
+    }
+}
+
+priv fn obj_with_type(kind: str) -> std.json.Value {
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("type", jstr(kind))
+    o.finish()
+}
+
+priv fn parse_uploads(msg: std.json.Value) -> Vec<integrations.uploads.Upload> {
+    let list: Vec<std.json.Value> = field_arr(msg, "files")
+    let out: Vec<integrations.uploads.Upload> = []
+    for v in list {
+        let name: str = field_str(v, "name") ?? ""
+        let data: str = field_str(v, "data") ?? ""
+        if name.len() > 0u64 && data.len() > 0u64 {
+            out.push(integrations.uploads.Upload { name, mime: field_str(v, "mime"), data })
+        }
+    }
+    integrations.uploads.uploads_of(out)
+}
+
+priv fn render_simple_lines(text: str, width: u64) -> std.json.Value {
+    let out: std.json.Value = jarr()
+    let lines: Vec<str> = std.text.split(text, "\n")
+    for line in lines {
+        let l: str = line.clone()
+        let shown: str = if l.len() > width * 4u64 { l[0..l.floor_char_boundary(width * 4u64)].clone() } else { l }
+        jpush(mut out, jstr(shown))
+    }
+    out
+}

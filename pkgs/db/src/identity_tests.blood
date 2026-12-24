@@ -1,0 +1,57 @@
+namespace kinoko_db
+
+test "PQ identity creates, saves, loads, rotates and rejects corruption" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("kinoko-pq-id")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.r#test.TempDir.path(dir)
+        let path = pq_identity_path(home)
+        assert !std.sys.Fs.exists(path)?
+
+        let first = load_or_create_pq_identity(home)?
+        assert std.sys.Fs.exists(path)?
+        assert first.version == 1u64
+        assert first.algorithm == "X25519-ML-KEM-768"
+        assert first.public_key.len() == 1216u64
+        assert first.secret_key.len() == 2464u64
+        assert first.rotated_at.is_none()
+        let raw: str = std.sys.Fs.read_text(path)?
+        assert raw.contains("\"algorithm\": \"X25519-ML-KEM-768\"")
+        assert raw.contains("\"publicKeyBase64\"")
+        assert raw.contains("\"secretKeyBase64\"")
+        assert !raw.contains("\"rotatedAt\"")
+
+        let loaded = load_or_create_pq_identity(home)?
+        assert loaded.public_key.view_of() == first.public_key.view_of()
+        assert loaded.secret_key.view_of() == first.secret_key.view_of()
+
+        let rotated = rotate_pq_identity(home)?
+        assert rotated.path == path
+        assert rotated.previous.is_some()
+        let .Some(prev) = rotated.previous else { fail IdentityError.Invalid }
+        assert prev.public_key.view_of() == first.public_key.view_of()
+        assert rotated.current.algorithm == "X25519-ML-KEM-768"
+        assert rotated.current.public_key.view_of() != first.public_key.view_of()
+        assert rotated.current.secret_key.view_of() != first.secret_key.view_of()
+        assert rotated.current.rotated_at.is_some()
+        let reloaded = load_or_create_pq_identity(home)?
+        assert reloaded.public_key.view_of() == rotated.current.public_key.view_of()
+
+        // Corrupt JSON fails closed.
+        std.sys.write_text(path, "{not json")?
+        let bad_json: Result<core.PqIdentity, IdentityError> = try { load_or_create_pq_identity(home)? }
+        assert bad_json.is_err()
+
+        // Wrong algorithm fails Invalid.
+        let good_pub = std.enc.base64_str(rotated.current.public_key.view_of(), .Standard)
+        let good_sec = std.enc.base64_str(rotated.current.secret_key.view_of(), .Standard)
+        std.sys.write_text(path, "{\n  \"version\": 1,\n  \"algorithm\": \"wrong\",\n  \"createdAt\": 7,\n  \"publicKeyBase64\": \"$good_pub\",\n  \"secretKeyBase64\": \"$good_sec\"\n}\n")?
+        let bad_alg: Result<core.PqIdentity, IdentityError> = try { load_or_create_pq_identity(home)? }
+        assert bad_alg.is_err()
+
+        // Wrong key dimensions fail CorruptKey.
+        std.sys.write_text(path, "{\n  \"version\": 1,\n  \"algorithm\": \"X25519-ML-KEM-768\",\n  \"createdAt\": 7,\n  \"publicKeyBase64\": \"AAAA\",\n  \"secretKeyBase64\": \"$good_sec\"\n}\n")?
+        let bad_len: Result<core.PqIdentity, IdentityError> = try { load_or_create_pq_identity(home)? }
+        assert bad_len.is_err()
+    }
+}

@@ -1,0 +1,19 @@
+namespace store.home_tests;
+
+test "user home prefers HOME then USERPROFILE; paths follow ~/.kinoko" (seed: u64) {
+    let _ = seed
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("HOME")
+        std.sys.Env.Test.unset("USERPROFILE")
+        assert store.home.user_home() is .None
+        std.sys.Env.Test.set("USERPROFILE", "/win/home")
+        assert store.home.user_home() == .Some("/win/home")
+        std.sys.Env.Test.set("HOME", "/home/u")
+        assert store.home.user_home() == .Some("/home/u")
+        assert store.home.kinoko_dir("/h") == "/h/.kinoko"
+        assert store.home.kinoko_path("/h", "config.json") == "/h/.kinoko/config.json"
+        assert store.home.project_kinoko_path("/p", "config.json") == "/p/.kinoko/config.json"
+        assert store.home.sessions_dir("/h") == "/h/.kinoko/sessions"
+        assert store.home.history_path("/h") == "/h/.kinoko/history.jsonl"
+    }
+}

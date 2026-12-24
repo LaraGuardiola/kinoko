@@ -1,0 +1,920 @@
+/// Fenced code block panels: background, full language label, copy/fold cache, diff split panes,
+/// gutter line numbers and editor-style soft wrapping. Ported from src/tui/code.ts.
+namespace render
+
+const PANEL_BG: str = "\x1b[48;2;36;38;52m"
+const CODE_LABEL: str = "\x1b[3m\x1b[38;2;150;156;182m"
+const CODE_MARK: str = "\x1b[38;2;150;156;182m"
+const CODE_FORMULA: str = "\x1b[38;2;238;222;186m"
+
+pub const COPY: str = "⧉"
+pub const CODE_FOLD_ROWS: u64 = 8u64
+pub const SPLIT_DIFF_MIN: u64 = 150u64
+
+struct KeptCode {
+    rows: Vec<str>,
+    foldable: bool,
+}
+
+struct CopyEntry {
+    code: str,
+    kept: KeptCode,
+}
+
+pub struct RenderCache {
+    priv copies: Vec<CopyEntry>,
+    priv folded: Vec<str>,
+}
+
+pub fn RenderCache.new() -> RenderCache {
+    RenderCache { copies: Vec.new<CopyEntry>(), folded: Vec.new<str>() }
+}
+
+/// A new boot: no block remembered as folded.
+pub fn reset_code_folds(mut cache: RenderCache) {
+    cache.folded = Vec.new<str>()
+}
+
+/// The code panel under a click: fold it, or open it again. Keyed by the code itself.
+pub fn toggle_code_fold(mut cache: RenderCache, code: str) {
+    let found: i64 = -1i64
+    for i in 0..cache.folded.len() {
+        if cache.folded[i] == code {
+            found = i.to_i64()
+            break
+        }
+    }
+    if found >= 0i64 {
+        let kept: Vec<str> = Vec.new<str>()
+        for i in 0..cache.folded.len() {
+            if i != found.to_u64() {
+                kept.push(cache.folded[i].clone())
+            }
+        }
+        cache.folded = move kept
+    } else {
+        cache.folded.push(code.clone())
+    }
+}
+
+pub fn is_code_row(line: str) -> bool {
+    line.contains(PANEL_BG)
+}
+
+pub fn RenderCache.is_folded(cache: RenderCache, code: str) -> bool {
+    for item in cache.folded {
+        if item == code {
+            return true
+        }
+    }
+    false
+}
+
+/// `under` is where the rows under the label start (a panel has a padding row above its label).
+pub fn RenderCache.keep(mut cache: RenderCache, code: str, rows: Vec<str>, under: u64, foldable: bool) {
+    let kept_rows: Vec<str> = Vec.new<str>()
+    let end: u64 = if under + 8u64 < rows.len() { under + 8u64 } else { rows.len() }
+    for i in under..end {
+        kept_rows.push(std.text.trim(strip_ansi(rows[i].clone())).clone())
+    }
+    let kept: KeptCode = KeptCode { rows: kept_rows, foldable: foldable }
+    let next: Vec<CopyEntry> = Vec.new<CopyEntry>()
+    for idx in 0..cache.copies.len() {
+        if cache.copies[idx].code != code {
+            let entry: CopyEntry = CopyEntry {
+                code: cache.copies[idx].code.clone(),
+                kept: KeptCode {
+                    rows: cache.copies[idx].kept.rows.clone(),
+                    foldable: cache.copies[idx].kept.foldable,
+                },
+            }
+            next.push(entry)
+        }
+    }
+    next.push(CopyEntry { code: code.clone(), kept: kept })
+    cache.copies = move next
+}
+
+/// The code of the block whose first rows are `below`, using an explicit cache.
+pub fn RenderCache.copy_for(cache: RenderCache, below: [str]) -> Option<str> {
+    let shown: Vec<str> = Vec.new<str>()
+    for row in below {
+        shown.push(std.text.trim(strip_ansi(row.clone())).clone())
+    }
+    let mut_best: Option<str> = .None
+    let best_rows: u64 = 0u64
+    for idx in 0..cache.copies.len() {
+        let rows: Vec<str> = cache.copies[idx].kept.rows.clone()
+        let mismatch: i64 = -1i64
+        for i in 0..rows.len() {
+            let missing: bool = i >= shown.len()
+            if missing || rows[i] != shown[i] {
+                mismatch = i.to_i64()
+                break
+            }
+        }
+        let matched: u64 = if mismatch < 0i64 { rows.len() } else { mismatch.to_u64() }
+        let aligned: bool = mismatch < 0i64 || matched == shown.len()
+        if aligned && matched > 0u64 && matched >= best_rows {
+            mut_best = .Some(cache.copies[idx].code.clone())
+            best_rows = matched
+        }
+    }
+    mut_best
+}
+
+/// The foldable code block whose rows `below` start, using an explicit cache.
+pub fn RenderCache.fold_key_for(cache: RenderCache, below: [str]) -> Option<str> {
+    let shown: Vec<str> = Vec.new<str>()
+    for row in below {
+        shown.push(std.text.trim(strip_ansi(row.clone())).clone())
+    }
+    let best: Option<str> = .None
+    let best_matched: u64 = 0u64
+    for idx in 0..cache.copies.len() {
+        if !cache.copies[idx].kept.foldable {
+            continue
+        }
+        let rows: Vec<str> = cache.copies[idx].kept.rows.clone()
+        let matched: u64 = 0u64
+        while matched < rows.len() && matched < shown.len() && rows[matched] == shown[matched] {
+            matched += 1u64
+        }
+        if matched > 0u64 && matched > best_matched {
+            best = .Some(cache.copies[idx].code.clone())
+            best_matched = matched
+        }
+    }
+    best
+}
+
+/// Stateless copy lookup for a code panel: the clicked rows keep the panel background, so their
+/// trimmed text reconstructs the block shown (a blank panel row ends the code rows).
+pub fn copy_for(below: [str]) -> Option<str> {
+    let lines: Vec<str> = Vec.new<str>()
+    let saw_panel: bool = false
+    for row in below {
+        if row.contains(PANEL_BG) {
+            saw_panel = true
+            let text: str = std.text.trim(strip_ansi(row.clone())).clone()
+            if text.len == 0u64 {
+                if lines.len() > 0u64 {
+                    break
+                }
+            } else {
+                lines.push(text)
+            }
+        } else if saw_panel && lines.len() > 0u64 {
+            break
+        }
+    }
+    if !saw_panel || lines.len() == 0u64 {
+        return .None
+    }
+    let code: str = ""
+    for i in 0..lines.len() {
+        if i > 0u64 {
+            code.push("\n")
+        }
+        code.push(lines[i].clone())
+    }
+    .Some(code)
+}
+
+/// Stateless fold-key lookup (same panel reconstruction; used when no cache is carried).
+pub fn fold_key_for(below: [str]) -> Option<str> {
+    copy_for(below)
+}
+
+@derive(std.Eq, std.Show)
+pub struct CodeOptions {
+    pub lang: str,
+    pub width: u64,
+    pub color: bool = true,
+    pub split: bool = false,
+    pub line_numbers: bool = false,
+    pub fold: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct DrawnOptions {
+    pub lang: str,
+    pub width: u64,
+    pub code: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FormulaOptions {
+    pub width: u64,
+    pub code: str,
+}
+
+priv fn code_meta_line(text: str) -> bool {
+    text.starts_with("--- ") || text.starts_with("+++ ") || text.starts_with("@@")
+        || diff_meta_line(text)
+}
+
+@derive(Copy)
+struct Numbers {
+    old: Option<u64>,
+    now: Option<u64>,
+}
+
+
+struct SideLine {
+    text: str,
+    value: Option<u64>,
+}
+
+struct Seg {
+    text: str,
+    width: u64,
+}
+
+priv fn code_diff_numbers(lines: [str]) -> Vec<Numbers> {
+    let out: Vec<Numbers> = Vec.new<Numbers>()
+    let old: u64 = 0u64
+    let now: u64 = 0u64
+    let in_hunk: bool = false
+    for line in lines {
+        if line.starts_with("@@ -") {
+            let p: u64 = 4u64
+            let old_start: u64 = 0u64
+            let old_ok: bool = false
+            while p < line.len && line.byte(p) >= '0' && line.byte(p) <= '9' {
+                old_start = old_start * 10u64 + (line.byte(p) - '0').to_u64()
+                old_ok = true
+                p += 1u64
+            }
+            if old_ok && p < line.len && line.byte(p) == ',' {
+                p += 1u64
+                while p < line.len && line.byte(p) >= '0' && line.byte(p) <= '9' {
+                    p += 1u64
+                }
+            }
+            if old_ok && eq_at(line, p, " +") {
+                p += 2u64
+                let now_start: u64 = 0u64
+                let now_ok: bool = false
+                while p < line.len && line.byte(p) >= '0' && line.byte(p) <= '9' {
+                    now_start = now_start * 10u64 + (line.byte(p) - '0').to_u64()
+                    now_ok = true
+                    p += 1u64
+                }
+                if now_ok && p < line.len && line.byte(p) == ',' {
+                    p += 1u64
+                    while p < line.len && line.byte(p) >= '0' && line.byte(p) <= '9' {
+                        p += 1u64
+                    }
+                }
+                if now_ok && eq_at(line, p, " @@") {
+                    old = old_start
+                    now = now_start
+                    in_hunk = true
+                    out.push(Numbers { old: .None, now: .None })
+                    continue
+                }
+            }
+            out.push(Numbers { old: .None, now: .None })
+            continue
+        }
+        if !in_hunk || code_meta_line(line) {
+            out.push(Numbers { old: .None, now: .None })
+            continue
+        }
+        if line.starts_with("-") {
+            out.push(Numbers { old: .Some(old), now: .None })
+            old += 1u64
+        } else if line.starts_with("+") {
+            out.push(Numbers { old: .None, now: .Some(now) })
+            now += 1u64
+        } else if line.starts_with(" ") {
+            out.push(Numbers { old: .Some(old), now: .Some(now) })
+            old += 1u64
+            now += 1u64
+        } else {
+            out.push(Numbers { old: .None, now: .None })
+        }
+    }
+    out
+}
+
+priv fn number_width(numbers: [Numbers]) -> u64 {
+    let max: u64 = 0u64
+    for n in numbers {
+        if n.old is .Some(v) && v > max { max = v }
+        if n.now is .Some(v) && v > max { max = v }
+    }
+    let digits: u64 = 1u64
+    let x: u64 = max
+    while x >= 10u64 {
+        x /= 10u64
+        digits += 1u64
+    }
+    digits
+}
+
+priv fn number_cell(value: Option<u64>, width: u64) -> str {
+    if width == 0u64 {
+        return ""
+    }
+    let text: str = ""
+    match value {
+        .Some(v) => text.push("$v"),
+        .None => (),
+    }
+    let pad: u64 = if text.len < width { width - text.len } else { 0u64 }
+    let out: str = " ".repeat(pad)
+    out.push(text)
+    out.push(" ")
+    out
+}
+
+priv fn code_pane(text: str, width: u64, bg: str) -> str {
+    let body: str = std.text.replace(text.clone(), RESET, "$RESET$bg")
+    let pad: u64 = {
+        let w: u64 = visible_length(text)
+        if width > w { width - w } else { 0u64 }
+    }
+    let out: str = bg.clone()
+    out.push(body)
+    out.push(" ".repeat(pad))
+    out
+}
+
+priv fn code_split_row(left: str, left_bg: str, right: str, right_bg: str, left_w: u64, right_w: u64) -> str {
+    let l_text: str = " "
+    l_text.push(left)
+    let l: str = code_pane(l_text, left_w, left_bg)
+    let r_text: str = " "
+    r_text.push(right)
+    let r: str = code_pane(r_text, right_w, right_bg)
+    let out: str = PANEL_BG.clone()
+    out.push(" ")
+    out.push(l)
+    out.push(r)
+    out.push(PANEL_BG)
+    out.push(" ")
+    out.push(RESET)
+    out
+}
+
+priv fn pane_pieces(text: str, value: Option<u64>, width: u64, num_width: u64) -> Vec<str> {
+    let gutter: u64 = if num_width == 0u64 { 0u64 } else { num_width + 1u64 }
+    let avail: u64 = if width > 2u64 + gutter { width - 2u64 - gutter } else { 0u64 }
+    let max_w: u64 = if avail > 4u64 { avail } else { 4u64 }
+    let pieces: Vec<str> = if text.len == 0u64 { [""] } else { wrap_code(text, max_w, 2u64) }
+    let out: Vec<str> = Vec.new<str>()
+    for n in 0..pieces.len() {
+        let cell: str = number_cell(if n == 0u64 { value } else { .None }, num_width)
+        cell.push(pieces[n])
+        out.push(cell)
+    }
+    out
+}
+
+priv fn split_diff_rows(lines: Vec<DiffLine>, numbers: Option<Vec<Numbers>>, num_width: u64, inner: u64) -> Vec<str> {
+    let left_w: u64 = inner / 2u64
+    let right_w: u64 = inner - left_w
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: DiffLine = lines[i]
+        if line.bg is .None {
+            if code_meta_line(strip_ansi(line.text)) {
+                let max_w: u64 = if inner > 2u64 { inner - 2u64 } else { 0u64 }
+                let wrap_w: u64 = if max_w > 4u64 { max_w } else { 4u64 }
+                for piece in wrap_code(line.text, wrap_w, 2u64) {
+                    let piece_line: str = " "
+                    piece_line.push(piece)
+                    out.push(code_row(piece_line, inner, PANEL_BG))
+                }
+            } else {
+                let info: Option<Numbers> = match numbers {
+                    .Some(nums) => if i < nums.len() { .Some(nums[i]) } else { .None },
+                    .None => .None,
+                };
+                let old_v: Option<u64> = match info {
+                    .Some(n) => n.old,
+                    .None => .None,
+                }
+                let now_v: Option<u64> = match info {
+                    .Some(n) => n.now,
+                    .None => .None,
+                }
+                let left: Vec<str> = pane_pieces(line.text, old_v, left_w, num_width)
+                let right: Vec<str> = pane_pieces(line.text, now_v, right_w, num_width)
+                let height: u64 = if left.len() > right.len() { left.len() } else { right.len() }
+                for n in 0..height {
+                    let l: str = if n < left.len() { left[n].clone() } else { "" }
+                    let r: str = if n < right.len() { right[n].clone() } else { "" }
+                    out.push(code_split_row(l, PANEL_BG, r, PANEL_BG, left_w, right_w))
+                }
+            }
+            i += 1u64
+            continue
+        }
+        let end: u64 = {
+            let j: u64 = i
+            while j < lines.len() && lines[j].bg is .Some(_) {
+                j += 1u64
+            }
+            j
+        }
+        let removed: Vec<SideLine> = Vec.new<SideLine>()
+        let added: Vec<SideLine> = Vec.new<SideLine>()
+        for j in i..end {
+            let changed: DiffLine = lines[j]
+            let bg_val: str = match changed.bg {
+                .Some(b) => b,
+                .None => "",
+            }
+            let value: Option<u64> = match numbers {
+                .Some(nums) => if j < nums.len() {
+                    if bg_val == REMOVED_BG { nums[j].old } else { nums[j].now }
+                } else { .None },
+                .None => .None,
+            }
+            if bg_val == REMOVED_BG {
+                removed.push(SideLine { text: changed.text, value: value })
+            } else {
+                added.push(SideLine { text: changed.text, value: value })
+            }
+        }
+        let height: u64 = if removed.len() > added.len() { removed.len() } else { added.len() }
+        for k in 0..height {
+            let old: Option<SideLine> = if k < removed.len() {
+                .Some(SideLine { text: removed[k].text.clone(), value: removed[k].value })
+            } else {
+                .None
+            }
+            let now: Option<SideLine> = if k < added.len() {
+                .Some(SideLine { text: added[k].text.clone(), value: added[k].value })
+            } else {
+                .None
+            }
+            let old_text: str = match old { .Some(x) => x.text, .None => "" }
+            let now_text: str = match now { .Some(x) => x.text, .None => "" }
+            let old_v: Option<u64> = match old { .Some(x) => x.value, .None => .None }
+            let now_v: Option<u64> = match now { .Some(x) => x.value, .None => .None }
+            let left: Vec<str> = pane_pieces(old_text, old_v, left_w, num_width)
+            let right: Vec<str> = pane_pieces(now_text, now_v, right_w, num_width)
+            let nheight: u64 = if left.len() > right.len() { left.len() } else { right.len() }
+            let left_bg: str = match old {
+                .Some(_) => REMOVED_BG.clone(),
+                .None => PANEL_BG.clone(),
+            }
+            let right_bg: str = match now {
+                .Some(_) => ADDED_BG.clone(),
+                .None => PANEL_BG.clone(),
+            }
+            for n in 0..nheight {
+                let l: str = if n < left.len() { left[n].clone() } else { "" }
+                let r: str = if n < right.len() { right[n].clone() } else { "" }
+                out.push(code_split_row(l, left_bg, r, right_bg, left_w, right_w))
+            }
+        }
+        i = end
+    }
+    out
+}
+
+/// One panel row: background, padding column each side, content padded to `inner`.
+priv fn code_row(content: str, inner: u64, bg: str) -> str {
+    let body: str = std.text.replace(content.clone(), RESET, "$RESET$bg")
+    let pad: u64 = {
+        let w: u64 = visible_length(content)
+        if inner > w { inner - w } else { 0u64 }
+    }
+    let out: str = bg.clone()
+    out.push(" ")
+    out.push(body)
+    out.push(" ".repeat(pad))
+    out.push(" ")
+    out.push(RESET)
+    out
+}
+
+priv fn code_label(lang: str, inner: u64) -> str {
+    let name: str = language_name(lang)
+    let named: str = if name.len == 0u64 {
+        " "
+    } else {
+        let s: str = CODE_LABEL.clone()
+        s.push(name.clone())
+        s.push(RESET)
+        s.push(" ")
+        s
+    }
+    let pad: u64 = if inner > name.len + 2u64 { inner - name.len - 2u64 } else { 0u64 }
+    let out: str = " ".repeat(pad)
+    out.push(named)
+    out.push(CODE_MARK)
+    out.push(COPY)
+    out.push(RESET)
+    out
+}
+
+/// Rows an extension drew for the fence (a diagram), in the same panel, uncoloured by us.
+pub fn drawn_block_cached(drawn: [str], opts: DrawnOptions, mut cache: RenderCache) -> Vec<str> {
+    let width: u64 = if opts.width < 12u64 { 12u64 } else { opts.width }
+    let inner: u64 = width - 2u64
+    let rows: Vec<str> = Vec.new<str>()
+    rows.push(code_row("", inner, PANEL_BG))
+    rows.push(code_row(code_label(opts.lang, inner), inner, PANEL_BG))
+    for line in drawn {
+        let line_row: str = " "
+        line_row.push(line)
+        rows.push(code_row(line_row, inner, PANEL_BG))
+    }
+    rows.push(code_row("", inner, PANEL_BG))
+    cache.keep(opts.code.clone(), rows.clone(), 2u64, false)
+    rows
+}
+
+pub fn drawn_block(drawn: [str], opts: DrawnOptions) -> Vec<str> {
+    let cache: RenderCache = RenderCache.new()
+    drawn_block_cached(drawn, opts, mut cache)
+}
+
+/// A display formula as LaTeX sets it: centred in cream, no panel; Math label and ⧉ above it.
+pub fn formula_block_cached(drawn: [str], opts: FormulaOptions, mut cache: RenderCache) -> Vec<str> {
+    let w: u64 = {
+        let max: u64 = 0u64
+        for row in drawn {
+            let rw: u64 = visible_length(row)
+            if rw > max { max = rw }
+        }
+        max
+    }
+    let left_even: u64 = if opts.width > w { (opts.width - w) / 2u64 } else { 0u64 }
+    let left_n: u64 = if left_even > 2u64 { left_even } else { 2u64 }
+    let left: str = " ".repeat(left_n)
+    let label_w: u64 = if opts.width > 1u64 { opts.width - 1u64 } else { 0u64 }
+    let rows: Vec<str> = Vec.new<str>()
+    rows.push(code_label("math", label_w))
+    for row in drawn {
+        if std.text.trim(row).is_empty() {
+            rows.push("")
+        } else {
+            let line: str = left.clone()
+            line.push(CODE_FORMULA)
+            line.push(std.text.trim_end(row).clone())
+            line.push(RESET)
+            rows.push(line)
+        }
+    }
+    cache.keep(opts.code.clone(), rows.clone(), 1u64, false)
+    rows
+}
+
+pub fn formula_block(drawn: [str], opts: FormulaOptions) -> Vec<str> {
+    let cache: RenderCache = RenderCache.new()
+    formula_block_cached(drawn, opts, mut cache)
+}
+
+/// Full language name for the panel label.
+pub fn language_name(lang: str) -> str {
+    if lang.len == 0u64 {
+        return ""
+    }
+    let lower: str = ascii_lower(lang)
+    if lower == "ts" || lower == "typescript" { return "TypeScript" }
+    if lower == "tsx" { return "TypeScript JSX" }
+    if lower == "js" || lower == "javascript" || lower == "mjs" || lower == "cjs" { return "JavaScript" }
+    if lower == "jsx" { return "JavaScript JSX" }
+    if lower == "json" { return "JSON" }
+    if lower == "jsonc" { return "JSON with Comments" }
+    if lower == "py" || lower == "python" { return "Python" }
+    if lower == "sh" || lower == "shell" { return "Shell" }
+    if lower == "bash" { return "Bash" }
+    if lower == "zsh" { return "Zsh" }
+    if lower == "fish" { return "Fish" }
+    if lower == "console" { return "Console" }
+    if lower == "rs" || lower == "rust" { return "Rust" }
+    if lower == "go" { return "Go" }
+    if lower == "java" { return "Java" }
+    if lower == "kt" || lower == "kotlin" { return "Kotlin" }
+    if lower == "swift" { return "Swift" }
+    if lower == "c" || lower == "h" { return "C" }
+    if lower == "cpp" || lower == "c++" { return "C++" }
+    if lower == "cs" || lower == "csharp" { return "C#" }
+    if lower == "php" { return "PHP" }
+    if lower == "rb" || lower == "ruby" { return "Ruby" }
+    if lower == "scala" { return "Scala" }
+    if lower == "dart" { return "Dart" }
+    if lower == "zig" { return "Zig" }
+    if lower == "sql" { return "SQL" }
+    if lower == "html" || lower == "htm" { return "HTML" }
+    if lower == "xml" { return "XML" }
+    if lower == "css" { return "CSS" }
+    if lower == "scss" { return "SCSS" }
+    if lower == "md" || lower == "markdown" { return "Markdown" }
+    if lower == "yml" || lower == "yaml" { return "YAML" }
+    if lower == "glsl" || lower == "frag" || lower == "vert" { return "GLSL" }
+    if lower == "hlsl" { return "HLSL" }
+    if lower == "wgsl" { return "WGSL" }
+    if lower == "toml" { return "TOML" }
+    if lower == "ini" { return "INI" }
+    if lower == "conf" { return "Config" }
+    if lower == "dockerfile" { return "Dockerfile" }
+    if lower == "diff" || lower == "patch" { return "Diff" }
+    if lower == "text" || lower == "txt" { return "Text" }
+    if lower == "tree" { return "Tree" }
+    if lower == "mermaid" { return "Mermaid" }
+    if lower == "vue" { return "Vue" }
+    if lower == "svelte" { return "Svelte" }
+    if lower == "astro" { return "Astro" }
+    if lower == "svg" { return "SVG" }
+    let first: u8 = lang.byte(0u64)
+    let up: u8 = if first >= 'a' && first <= 'z' { first - 32u8 } else { first }
+    let out: str = ""
+    out.push(std.text.from_scalar(up.to_u32()))
+    out.push(lang[scalar_step(lang, 0u64)..lang.len].clone())
+    out
+}
+
+/// Strips spaces after leading SGR sequences: a continuation never starts with break spaces.
+priv fn strip_break_spaces(piece: str) -> str {
+    let i: u64 = 0u64
+    while i < piece.len {
+        let e: u64 = sgr_end(piece, i)
+        if e > i {
+            i = e
+        } else {
+            break
+        }
+    }
+    if i < piece.len && piece.byte(i) == 32u8 {
+        let start: u64 = i
+        while i < piece.len && piece.byte(i) == 32u8 {
+            i += 1u64
+        }
+        let out: str = piece[0..start].clone()
+        out.push(piece[i..piece.len].clone())
+        return out
+    }
+    piece.clone()
+}
+
+priv fn wrap_active_track(mut active: str, text: str) {
+    let i: u64 = 0u64
+    while i < text.len {
+        let e: u64 = sgr_end(text, i)
+        if e > i {
+            let seq: str = text[i..e].clone()
+            if seq == RESET {
+                std.text.clear(mut active)
+            } else {
+                active.push(seq)
+            }
+            i = e
+        } else {
+            i += scalar_step(text, i)
+        }
+    }
+}
+
+/// Soft-wraps a highlighted line at editor break opportunities; a run without one is cut by column.
+pub fn wrap_code(line: str, max: u64, hang: u64) -> Vec<str> {
+    let rows: Vec<str> = Vec.new<str>()
+    if visible_length(line) <= max {
+        rows.push(line.clone())
+        return rows
+    }
+    let segments: Vec<Seg> = Vec.new<Seg>()
+    let text: str = ""
+    let width: u64 = 0u64
+    for cell in cells(line) {
+        if !cell.seq && cell.text == "." && width > 0u64 {
+            if text.len > 0u64 {
+                segments.push(Seg { text: move text, width: width })
+                text = ""
+                width = 0u64
+            }
+        }
+        text.push(cell.text)
+        width += cell.width
+        if !cell.seq && (cell.text == " " || cell.text == "\t" || cell.text == "," || cell.text == ";"
+            || cell.text == "(" || cell.text == "[" || cell.text == "{") {
+            segments.push(Seg { text: move text, width: width })
+            text = ""
+            width = 0u64
+        }
+    }
+    if text.len > 0u64 {
+        segments.push(Seg { text: move text, width: width })
+    }
+    let pad: str = " ".repeat(hang)
+    let cur: str = ""
+    let used: u64 = 0u64
+    let active: str = ""
+    for seg in segments {
+        let piece: str = seg.text.clone()
+        let w: u64 = seg.width
+        if used + w > max && used > (if rows.len() == 0u64 { 0u64 } else { hang }) {
+            rows.push(move cur)
+            cur = pad.clone()
+            cur.push(active)
+            used = hang
+            piece = strip_break_spaces(piece)
+            w = visible_length(piece)
+            if used + w > max {
+                let combined: str = active.clone()
+                combined.push(piece.clone())
+                let avail: u64 = if max > hang { max - hang } else { 1u64 }
+                let parts: Vec<str> = wrap_ansi(combined, avail)
+                let last_i: u64 = if parts.len() > 0u64 { parts.len() - 1u64 } else { 0u64 }
+                for k in 0..parts.len() {
+                    if k < last_i {
+                        let full: str = cur.clone()
+                        full.push(parts[k].clone())
+                        rows.push(full)
+                        cur = pad.clone()
+                        used = hang
+                    } else {
+                        cur.push(parts[k].clone())
+                        used += visible_length(parts[k])
+                        wrap_active_track(mut active, parts[k])
+                    }
+                }
+                continue
+            }
+        } else if used + w > max {
+            let combined: str = active.clone()
+            combined.push(piece.clone())
+            let avail: u64 = if max > hang { max - hang } else { 1u64 }
+            let parts: Vec<str> = wrap_ansi(combined, avail)
+            let last_i: u64 = if parts.len() > 0u64 { parts.len() - 1u64 } else { 0u64 }
+            for k in 0..parts.len() {
+                if k < last_i {
+                    let full: str = cur.clone()
+                    full.push(parts[k].clone())
+                    rows.push(full)
+                    cur = pad.clone()
+                    used = hang
+                } else {
+                    cur.push(parts[k].clone())
+                    used += visible_length(parts[k])
+                    wrap_active_track(mut active, parts[k])
+                }
+            }
+            continue
+        }
+        cur.push(piece)
+        used += w
+        wrap_active_track(mut active, piece)
+    }
+    rows.push(move cur)
+    rows
+}
+
+priv fn code_block_impl(lines: [str], opts: CodeOptions, mut cache: RenderCache) -> Vec<str> {
+    let color: bool = opts.color
+    let fold_key: Option<str> = opts.fold
+    let folded: bool = match fold_key {
+        .Some(key) => cache.is_folded(key) && lines.len() > CODE_FOLD_ROWS,
+        .None => false,
+    }
+    let body: Vec<str> = Vec.new<str>()
+    let body_n: u64 = if folded && lines.len() > CODE_FOLD_ROWS { CODE_FOLD_ROWS } else { lines.len() }
+    for i in 0..body_n {
+        body.push(lines[i].clone())
+    }
+    let low_lang: str = ascii_lower(opts.lang)
+    let tree_lang: bool = low_lang == "" || low_lang == "text" || low_lang == "txt"
+        || low_lang == "plain" || low_lang == "plaintext" || low_lang == "tree"
+        || low_lang == "sh" || low_lang == "bash" || low_lang == "shell" || low_lang == "console"
+    let tree: bool = is_tree(body.view_of()) && tree_lang
+    if !color {
+        let out: Vec<str> = Vec.new<str>()
+        if tree {
+            let tw: u64 = if opts.width > 2u64 { opts.width - 2u64 } else { 0u64 }
+            let w: u64 = if tw > 4u64 { tw } else { 4u64 }
+            for line in tree_rows(body.view_of(), w, false) {
+                let row: str = "  "
+                row.push(line)
+                out.push(row)
+            }
+        } else {
+            for line in body {
+                let row: str = "  "
+                row.push(line)
+                out.push(row)
+            }
+        }
+        return out
+    }
+    let width: u64 = if opts.width < 12u64 { 12u64 } else { opts.width }
+    let inner: u64 = width - 2u64
+    let code_width: u64 = if inner > 1u64 { inner - 1u64 } else { 4u64 }
+    let diff: bool = is_diff(opts.lang, body.view_of())
+    let rows: Vec<str> = Vec.new<str>()
+    rows.push(code_row("", inner, PANEL_BG))
+    let label_lang: str = if diff { "diff" } else if tree { "tree" } else { opts.lang.clone() }
+    rows.push(code_row(code_label(label_lang, inner), inner, PANEL_BG))
+    if tree {
+        for line in tree_rows(body.view_of(), code_width, true) {
+            let line_row: str = " "
+        line_row.push(line)
+        rows.push(code_row(line_row, inner, PANEL_BG))
+        }
+    } else if diff {
+        let rendered: Vec<DiffLine> = diff_lines(body.view_of())
+        let numbers: Option<Vec<Numbers>> = if opts.line_numbers { .Some(code_diff_numbers(body.view_of())) } else { .None }
+        let num_width: u64 = match numbers {
+            .Some(nums) => number_width(nums),
+            .None => 0u64,
+        }
+        if opts.split {
+            for line in split_diff_rows(rendered, numbers, num_width, inner) {
+                rows.push(line.clone())
+            }
+        } else {
+            let gutter: u64 = if num_width == 0u64 { 0u64 } else { num_width + 1u64 }
+            for i in 0..rendered.len() {
+                let line: DiffLine = rendered[i]
+                let bg: str = match line.bg {
+                    .Some(b) => b,
+                    .None => PANEL_BG.clone(),
+                }
+                if numbers is .Some(_) && code_meta_line(strip_ansi(line.text)) {
+                    for piece in wrap_code(line.text, code_width, 2u64) {
+                        let piece_row: str = " "
+                        piece_row.push(piece)
+                        rows.push(code_row(piece_row, inner, bg))
+                    }
+                    continue
+                }
+                let number: Option<u64> = match numbers {
+                    .Some(nums) => if i < nums.len() {
+                        match nums[i].now {
+                            .Some(v) => .Some(v),
+                            .None => nums[i].old,
+                        }
+                    } else { .None },
+                    .None => .None,
+                }
+                let avail: u64 = if code_width > gutter { code_width - gutter } else { 0u64 }
+                let wrap_w: u64 = if avail > 4u64 { avail } else { 4u64 }
+                let pieces: Vec<str> = wrap_code(line.text, wrap_w, 2u64)
+                for n in 0..pieces.len() {
+                    let gutter_text: str = if n == 0u64 {
+                        number_cell(number, num_width)
+                    } else {
+                        " ".repeat(gutter)
+                    }
+                    let body_row: str = " "
+                    body_row.push(gutter_text)
+                    body_row.push(pieces[n])
+                    rows.push(code_row(body_row, inner, bg))
+                }
+            }
+        }
+    } else {
+        let state: HighlightState = HighlightState {}
+        for line in body {
+            let run = highlight_line(line, opts.lang, state)
+            state = run.1
+            let indent: u64 = 0u64
+            while indent < line.len && line.byte(indent) == 32u8 {
+                indent += 1u64
+            }
+            let cap: u64 = code_width / 2u64
+            let hang: u64 = if indent + 2u64 < cap { indent + 2u64 } else { cap }
+            for piece in wrap_code(run.0, code_width, hang) {
+                let piece_row: str = " "
+                piece_row.push(piece)
+                rows.push(code_row(piece_row, inner, PANEL_BG))
+            }
+        }
+    }
+    if folded {
+        let more: str = CODE_LABEL.clone()
+        more.push("… ${lines.len() - CODE_FOLD_ROWS} more lines (click to expand)")
+        more.push(RESET)
+        rows.push(code_row(more, inner, PANEL_BG))
+    }
+    rows.push(code_row("", inner, PANEL_BG))
+    let key_text: str = {
+        let s: str = ""
+        for i in 0..lines.len() {
+            if i > 0u64 { s.push("\n") }
+            s.push(lines[i].clone())
+        }
+        s
+    }
+    cache.keep(key_text, rows, 2u64, fold_key is .Some(_) && lines.len() > CODE_FOLD_ROWS)
+    rows
+}
+
+/// The panel's rows for a code block's lines (fences excluded), using an explicit render cache.
+pub fn code_block_cached(lines: [str], opts: CodeOptions, mut cache: RenderCache) -> Vec<str> {
+    code_block_impl(lines, opts, mut cache)
+}
+
+/// Convenience panel render with a fresh cache (no cross-call copy/fold state).
+pub fn code_block(lines: [str], opts: CodeOptions) -> Vec<str> {
+    let cache: RenderCache = RenderCache.new()
+    code_block_impl(lines, opts, mut cache)
+}

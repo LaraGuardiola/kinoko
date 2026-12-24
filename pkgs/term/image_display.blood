@@ -1,0 +1,407 @@
+/// Terminal picture previews: PNG decode, Sixel encoder, coloured half blocks, and Kitty/iTerm
+/// inline image protocols. Ported from image-display.ts and extended with Kitty/iTerm protocols.
+namespace kterm;
+
+pub struct PngImage {
+    pub width: u64
+    pub height: u64
+    pub data: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub enum PngError { Malformed, Unsupported }
+
+@derive(Copy)
+pub struct ImageTarget {
+    pub cols: u64
+    pub sixel: bool
+    pub cell_width: u64
+    pub cell_height: u64
+    pub kitty: bool = false
+    pub iterm: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImageKind { Sixel, Blocks, Kitty, Iterm }
+
+pub enum PreparedImage {
+    Sixel { escape: str, rows: u64 },
+    Blocks { lines: Vec<str>, rows: u64 },
+    Kitty { escape: str, rows: u64 },
+    Iterm { escape: str, rows: u64 },
+}
+
+pub fn PreparedImage.kind(p: PreparedImage) -> ImageKind {
+    match p {
+        .Sixel { .. } => .Sixel,
+        .Blocks { .. } => .Blocks,
+        .Kitty { .. } => .Kitty,
+        .Iterm { .. } => .Iterm,
+    }
+}
+
+pub fn PreparedImage.rows(p: PreparedImage) -> u64 {
+    match p {
+        .Sixel { rows, .. } => rows,
+        .Blocks { rows, .. } => rows,
+        .Kitty { rows, .. } => rows,
+        .Iterm { rows, .. } => rows,
+    }
+}
+
+pub fn PreparedImage.escape(p: PreparedImage) -> str {
+    match p {
+        .Sixel { escape, .. } => escape.clone(),
+        .Kitty { escape, .. } => escape.clone(),
+        .Iterm { escape, .. } => escape.clone(),
+        .Blocks { .. } => "",
+    }
+}
+
+priv fn be_u32(bytes: [u8], at: u64) -> u64 {
+    if at + 4u64 > bytes.len() { return 0u64 }
+    (bytes[at].to_u64() << 24u64) | (bytes[at + 1u64].to_u64() << 16u64)
+        | (bytes[at + 2u64].to_u64() << 8u64) | bytes[at + 3u64].to_u64()
+}
+
+priv fn tag_is(bytes: [u8], at: u64, tag: str) -> bool {
+    if at + 4u64 > bytes.len() || tag.len() != 4u64 { return false }
+    bytes[at] == tag.byte(0u64) && bytes[at + 1u64] == tag.byte(1u64)
+        && bytes[at + 2u64] == tag.byte(2u64) && bytes[at + 3u64] == tag.byte(3u64)
+}
+
+/// Decode an 8-bit, non-interlaced PNG (RGB, RGBA, grey or grey+alpha) to RGBA pixels.
+pub fn decode_png(bytes: [u8]) -> PngImage fails { PngError } {
+    if bytes.len() < 8u64 { fail PngError.Malformed }
+    let pos: u64 = 8u64
+    let width: u64 = 0u64
+    let height: u64 = 0u64
+    let color_type: u8 = 0u8
+    let bit_depth: u8 = 0u8
+    let interlace: u8 = 0u8
+    let idat: Vec<u8> = []
+    while pos + 8u64 <= bytes.len() {
+        let length: u64 = be_u32(bytes, pos)
+        let type_at: u64 = pos + 4u64
+        let start: u64 = pos + 8u64
+        if tag_is(bytes, type_at, "IHDR") {
+            width = be_u32(bytes, start)
+            height = be_u32(bytes, start + 4u64)
+            bit_depth = bytes[start + 8u64]
+            color_type = bytes[start + 9u64]
+            interlace = bytes[start + 12u64]
+        } else if tag_is(bytes, type_at, "IDAT") {
+            let end: u64 = std.num.min<u64>(start + length, bytes.len())
+            if start < end { idat.push_bytes(bytes[start..end]) }
+        } else if tag_is(bytes, type_at, "IEND") {
+            break
+        }
+        pos = start + length + 4u64
+    }
+    let channels: u64 = if color_type == 6u8 { 4u64 }
+        else if color_type == 2u8 { 3u64 }
+        else if color_type == 4u8 { 2u64 }
+        else if color_type == 0u8 { 1u64 }
+        else { 0u64 }
+    if bit_depth != 8u8 || interlace != 0u8 || channels == 0u64 || width == 0u64 || height == 0u64 {
+        fail PngError.Unsupported
+    }
+    let raw: Vec<u8> = try {
+        std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options.default())?
+    } catch {
+        _ => fail PngError.Malformed,
+    }
+    let stride: u64 = width * channels
+    let data: Vec<u8> = Vec.filled<u8>(width * height * 4u64, 0u8)
+    let previous: Vec<u8> = Vec.filled<u8>(stride, 0u8)
+    let at: u64 = 0u64
+    for y in 0..height {
+        let filter: u8 = if at < raw.len() { raw[at] } else { 0u8 }
+        at += 1u64
+        let row_start: u64 = at
+        if at + stride > raw.len() { fail PngError.Malformed }
+        at += stride
+        let cur: Vec<u8> = Vec.filled<u8>(stride, 0u8)
+        for x in 0..stride {
+            let a: u8 = if x >= channels { cur[x - channels] } else { 0u8 }
+            let b: u8 = previous[x]
+            let c: u8 = if x >= channels { previous[x - channels] } else { 0u8 }
+            let value: i64 = raw[row_start + x].to_i64()
+            let add: i64 = if filter == 1u8 { a.to_i64() }
+                else if filter == 2u8 { b.to_i64() }
+                else if filter == 3u8 { (a.to_i64() + b.to_i64()) >> 1i64 }
+                else if filter == 4u8 { paeth(a, b, c) }
+                else { 0i64 }
+            cur[x] = ((value + add) & 255i64).to_u8()
+        }
+        for x in 0..width {
+            let dst: u64 = (y * width + x) * 4u64
+            let i: u64 = x * channels
+            if channels == 4u64 {
+                data[dst] = cur[i]
+                data[dst + 1u64] = cur[i + 1u64]
+                data[dst + 2u64] = cur[i + 2u64]
+                data[dst + 3u64] = cur[i + 3u64]
+            } else if channels == 3u64 {
+                data[dst] = cur[i]
+                data[dst + 1u64] = cur[i + 1u64]
+                data[dst + 2u64] = cur[i + 2u64]
+                data[dst + 3u64] = 255u8
+            } else {
+                let grey: u8 = cur[i]
+                data[dst] = grey
+                data[dst + 1u64] = grey
+                data[dst + 2u64] = grey
+                data[dst + 3u64] = if channels == 2u64 { cur[i + 1u64] } else { 255u8 }
+            }
+        }
+        previous = cur
+    }
+    PngImage { width, height, data }
+}
+
+priv fn paeth(a: u8, b: u8, c: u8) -> i64 {
+    let p: i64 = a.to_i64() + b.to_i64() - c.to_i64()
+    let pa: i64 = abs_i64(p - a.to_i64())
+    let pb: i64 = abs_i64(p - b.to_i64())
+    let pc: i64 = abs_i64(p - c.to_i64())
+    if pa <= pb && pa <= pc { a.to_i64() } else if pb <= pc { b.to_i64() } else { c.to_i64() }
+}
+
+priv fn abs_i64(x: i64) -> i64 { if x < 0i64 { -x } else { x } }
+
+const BG_R: u8 = 26u8;
+const BG_G: u8 = 28u8;
+const BG_B: u8 = 40u8;
+
+/// One RGBA pixel as RGB over the dark panel colour (alpha composited).
+pub fn rgb_on_bg(data: [u8], i: u64) -> Rgb {
+    let a: f64 = data[i + 3u64].to_f64() / 255.0
+    if a >= 1.0 {
+        return Rgb { r: data[i], g: data[i + 1u64], b: data[i + 2u64] }
+    }
+    let r: u8 = (data[i].to_f64() * a + BG_R.to_f64() * (1.0 - a)).round().to_u8()
+    let g: u8 = (data[i + 1u64].to_f64() * a + BG_G.to_f64() * (1.0 - a)).round().to_u8()
+    let b: u8 = (data[i + 2u64].to_f64() * a + BG_B.to_f64() * (1.0 - a)).round().to_u8()
+    Rgb { r, g, b }
+}
+
+/// The picture as coloured half blocks: two pixels per character, 1 across, 2 down.
+pub fn half_blocks(width: u64, height: u64, data: Vec<u8>) -> Vec<str> {
+    let lines: Vec<str> = []
+    let y: u64 = 0u64
+    while y < height {
+        let line: str = std.text.with_capacity(width * 32u64 + 8u64)
+        for x in 0..width {
+            let top: Rgb = rgb_on_bg(data, (y * width + x) * 4u64)
+            let bottom: Rgb = if y + 1u64 < height {
+                rgb_on_bg(data, ((y + 1u64) * width + x) * 4u64)
+            } else {
+                Rgb { r: BG_R, g: BG_G, b: BG_B }
+            }
+            line.push("\u{1b}[38;2;")
+            std.text.push_u64(mut line, top.r.to_u64())
+            line.push(";")
+            std.text.push_u64(mut line, top.g.to_u64())
+            line.push(";")
+            std.text.push_u64(mut line, top.b.to_u64())
+            line.push("m\u{1b}[48;2;")
+            std.text.push_u64(mut line, bottom.r.to_u64())
+            line.push(";")
+            std.text.push_u64(mut line, bottom.g.to_u64())
+            line.push(";")
+            std.text.push_u64(mut line, bottom.b.to_u64())
+            line.push("m▀")
+        }
+        line.push("\u{1b}[0m")
+        lines.push(line)
+        y += 2u64
+    }
+    lines
+}
+
+/// Encode RGBA pixels as a Sixel escape sequence (adaptive 256-colour palette + dithering).
+pub fn sixel(width: u64, height: u64, data: Vec<u8>) -> str {
+    let flat: Vec<u8> = Vec.with_capacity(width * height * 3u64)
+    for i in 0..(width * height) {
+        let p: Rgb = rgb_on_bg(data, i * 4u64)
+        flat.push(p.r)
+        flat.push(p.g)
+        flat.push(p.b)
+    }
+    encode_sixel(width, height, flat.view_of())
+}
+
+priv fn decode_image_bytes(image: core.Image) -> Vec<u8> fails { PngError } {
+    let b64: [u8] = image.data
+    try {
+        std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail PngError.Malformed,
+    }
+}
+
+priv fn resize_nearest(move img: PngImage, dw: u64, dh: u64) -> PngImage {
+    if img.width == dw && img.height == dh { return img }
+    let out: Vec<u8> = Vec.filled<u8>(dw * dh * 4u64, 0u8)
+    for y in 0..dh {
+        let sy: u64 = (y * img.height) / dh
+        for x in 0..dw {
+            let sx: u64 = (x * img.width) / dw
+            let s: u64 = (sy * img.width + sx) * 4u64
+            let d: u64 = (y * dw + x) * 4u64
+            out[d] = img.data[s]
+            out[d + 1u64] = img.data[s + 1u64]
+            out[d + 2u64] = img.data[s + 2u64]
+            out[d + 3u64] = img.data[s + 3u64]
+        }
+    }
+    PngImage { width: dw, height: dh, data: out }
+}
+
+priv fn fmin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn fmax(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+priv fn kitty_escape(png: [u8], cols: u64, rows: u64) -> str {
+    let b64: str = std.enc.base64_str(png, std.enc.Base64.Standard)
+    let out: str = std.text.with_capacity(b64.len() + 96u64)
+    // Kitty graphics protocol: transmit + display, PNG data (f=100), explicit cell size, chunked at 4096.
+    let chunk_max: u64 = 4096u64
+    let total: u64 = b64.len()
+    let at: u64 = 0u64
+    let first: bool = true
+    while at < total {
+        let n: u64 = std.num.min<u64>(chunk_max, total - at)
+        out.push("\u{1b}_G")
+        if first {
+            out.push("a=T,f=100,c=")
+            std.text.push_u64(mut out, cols)
+            out.push(",r=")
+            std.text.push_u64(mut out, rows)
+            out.push(",m=")
+            std.text.push_u64(mut out, if at + n < total { 1u64 } else { 0u64 })
+            first = false
+        } else {
+            out.push("m=")
+            std.text.push_u64(mut out, if at + n < total { 1u64 } else { 0u64 })
+        }
+        out.push(";")
+        out.push(b64[at..at + n])
+        out.push("\u{1b}\\")
+        at += n
+    }
+    out
+}
+
+priv fn iterm_escape(png: [u8], cols: u64, rows: u64) -> str {
+    let b64: str = std.enc.base64_str(png, std.enc.Base64.Standard)
+    let out: str = std.text.with_capacity(b64.len() + 96u64)
+    out.push("\u{1b}]1337;File=inline=1;width=")
+    std.text.push_u64(mut out, cols)
+    out.push(";height=")
+    std.text.push_u64(mut out, rows)
+    out.push(";preserveAspectRatio=1:")
+    out.push(b64)
+    out.push("\u{07}")
+    out
+}
+
+/// Decode, resize and prepare one attached picture for the terminal.
+pub fn prepare_image(image: core.Image, target: ImageTarget) -> PreparedImage fails { PngError } {
+    let bytes: Vec<u8> = decode_image_bytes(image)?
+    let meta: PngImage = decode_png(bytes.view_of())?
+    let max_cols: u64 = std.num.max<u64>(8u64, if target.cols > 2u64 { target.cols - 2u64 } else { 0u64 })
+    let width: u64 = 0u64
+    let height: u64 = 0u64
+    if target.kitty || target.iterm {
+        let max_w: u64 = std.num.max<u64>(8u64, std.num.min<u64>(if target.cols > 2u64 { target.cols - 2u64 } else { 8u64 }, 72u64))
+        let max_h: u64 = 40u64
+        let eff_w: f64 = if target.cell_width > 0u64 && target.cell_height > 0u64 {
+            let pa: f64 = fmin(2.0, fmax(0.5, (2u64 * target.cell_width).to_f64() / target.cell_height.to_f64()))
+            meta.width.to_f64() / pa
+        } else {
+            meta.width.to_f64()
+        }
+        let scale: f64 = fmin(1.0, fmin(max_w.to_f64() / eff_w, max_h.to_f64() / meta.height.to_f64()))
+        width = std.num.max<u64>(1u64, (eff_w * scale).round().to_u64())
+        height = std.num.max<u64>(1u64, (meta.height.to_f64() * scale).round().to_u64())
+    } else if target.sixel {
+        let max_w: u64 = std.num.max<u64>(32u64, std.num.min<u64>(900u64, max_cols * target.cell_width))
+        let max_h: u64 = std.num.max<u64>(32u64, std.num.min<u64>(540u64, 22u64 * target.cell_height))
+        let scale: f64 = fmin(1.0, fmin(max_w.to_f64() / meta.width.to_f64(), max_h.to_f64() / meta.height.to_f64()))
+        width = std.num.max<u64>(1u64, (meta.width.to_f64() * scale).round().to_u64())
+        height = std.num.max<u64>(1u64, (meta.height.to_f64() * scale).round().to_u64())
+    } else {
+        let max_w: u64 = std.num.max<u64>(8u64, std.num.min<u64>(72u64, max_cols))
+        let max_h: u64 = std.num.max<u64>(4u64, 40u64)
+        let pixel_aspect: f64 = if target.cell_height > 0u64 {
+            fmin(2.0, fmax(0.5, (2u64 * target.cell_width).to_f64() / target.cell_height.to_f64()))
+        } else {
+            1.0
+        }
+        let eff_w: f64 = meta.width.to_f64() / pixel_aspect
+        let scale: f64 = fmin(1.0, fmin(max_w.to_f64() / eff_w, max_h.to_f64() / meta.height.to_f64()))
+        width = std.num.max<u64>(1u64, (eff_w * scale).round().to_u64())
+        height = std.num.max<u64>(1u64, (meta.height.to_f64() * scale).round().to_u64())
+    }
+    let resized: PngImage = resize_nearest(meta, width, height)
+    if target.kitty {
+        let cols: u64 = std.num.max<u64>(1u64, (width + if target.cell_width > 0u64 { target.cell_width } else { 10u64 } - 1u64) / if target.cell_width > 0u64 { target.cell_width } else { 10u64 })
+        let rows: u64 = std.num.max<u64>(1u64, (height + if target.cell_height > 0u64 { target.cell_height } else { 20u64 } - 1u64) / if target.cell_height > 0u64 { target.cell_height } else { 20u64 })
+        let png: Vec<u8> = png_bytes(resized)
+        return .Kitty { escape: kitty_escape(png.view_of(), cols, rows), rows }
+    }
+    if target.iterm {
+        let rows: u64 = std.num.max<u64>(1u64, (height + if target.cell_height > 0u64 { target.cell_height } else { 20u64 } - 1u64) / if target.cell_height > 0u64 { target.cell_height } else { 20u64 })
+        let png: Vec<u8> = png_bytes(resized)
+        return .Iterm { escape: iterm_escape(png.view_of(), width, rows), rows }
+    }
+    if target.sixel {
+        let rows: u64 = if target.cell_height > 0u64 {
+            std.num.max<u64>(1u64, (resized.height + target.cell_height - 1u64) / target.cell_height)
+        } else { 1u64 }
+        return .Sixel { escape: sixel(resized.width, resized.height, resized.data), rows }
+    }
+    let lines: Vec<str> = half_blocks(resized.width, resized.height, resized.data)
+    let rows: u64 = lines.len()
+    .Blocks { lines, rows }
+}
+
+priv fn png_bytes(img: PngImage) -> Vec<u8> {
+    // Minimal PNG encoder for Kitty/iTerm protocols: RGBA 8-bit, filter 0 rows.
+    let out: Vec<u8> = []
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let ihdr: Vec<u8> = []
+    push_be32(mut ihdr, img.width.to_u32())
+    push_be32(mut ihdr, img.height.to_u32())
+    ihdr.push(8u8)
+    ihdr.push(6u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    png_chunk(mut out, "IHDR", ihdr.view_of())
+    let raw: Vec<u8> = Vec.with_capacity(img.height * (1u64 + img.width * 4u64))
+    for y in 0..img.height {
+        raw.push(0u8)
+        let start: u64 = y * img.width * 4u64
+        raw.push_bytes(img.data[start..start + img.width * 4u64])
+    }
+    let z: Vec<u8> = std.compress.deflate.deflate_zlib(raw.view_of())
+    png_chunk(mut out, "IDAT", z.view_of())
+    png_chunk(mut out, "IEND", b"")
+    out
+}
+
+priv fn push_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push((v & 255u32).to_u8())
+}
+
+priv fn png_chunk(mut out: Vec<u8>, tag: str, data: [u8]) {
+    push_be32(mut out, data.len().to_u32())
+    out.push_bytes(tag)
+    out.push_bytes(data)
+    out.push_bytes(b"\x00\x00\x00\x00")
+}

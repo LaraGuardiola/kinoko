@@ -1,0 +1,85 @@
+namespace integrations.settings
+
+priv fn full(token: str) -> TelegramSettings {
+    TelegramSettings { token: token.clone(), bot: "b", notify: true, prompts: true, approvals: true, on: true }
+}
+
+test "none yet: nothing set up; saved mode 600 with on-by-default switches; forgotten again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-settings")?
+        defer td.close_quiet()
+        let home: str = td.path()
+        assert integrations_summary(read_integrations(home)) == ""
+        let first: Option<TelegramSettings> = set_telegram(home, { cur =>
+            let _ = cur
+            .Some(TelegramSettings { token: "1:t", bot: "b", notify: true, prompts: true, approvals: true, on: true })
+        })?
+        assert first is .Some
+        let file: str = integrations_file(home)
+        let st = std.sys.Fs.lstat(file.clone())?
+        assert (st.mode & 0o777u16) == 0o600u16
+        let raw: str = std.sys.Fs.read_text(file.clone())?
+        assert raw.contains("\"telegram\"")
+        assert raw.contains("approvals")
+        assert !raw.contains("null")
+        assert raw.starts_with("{\n  \"telegram\"")
+        let updated: Option<TelegramSettings> = set_telegram(home, { cur =>
+            match cur {
+                .Some(t) => .Some(TelegramSettings { token: t.token.clone(), bot: t.bot.clone(), chat: .Some(5i64), name: .Some("Lara"), notify: false, prompts: t.prompts, approvals: t.approvals, on: t.on }),
+                .None => .None,
+            }
+        })?
+        let t = match updated { .Some(v) => v, .None => { assert false; return } }
+        assert t.chat == .Some(5i64)
+        let read = read_integrations(home)
+        let got = match read.telegram { .Some(v) => v, .None => { assert false; return } }
+        assert got.token == "1:t"
+        assert got.bot == "b"
+        assert got.chat == .Some(5i64)
+        assert got.name == .Some("Lara")
+        assert !got.notify
+        assert got.prompts && got.approvals && got.on
+        let gone: Option<TelegramSettings> = set_telegram(home, { cur =>
+            let _ = cur
+            Option.None
+        })?
+        assert gone is .None
+        assert read_integrations(home).telegram is .None
+    }
+}
+
+test "the panel line: none, not paired, running, or switched off" {
+    assert integrations_summary(Integrations { telegram: .None }) == ""
+    let t = full("1:t")
+    assert integrations_summary(Integrations { telegram: .Some(t.clone()) }) == "telegram (not paired)"
+    t.chat = .Some(5i64)
+    assert integrations_summary(Integrations { telegram: .Some(t.clone()) }) == "telegram"
+    t.on = false
+    assert integrations_summary(Integrations { telegram: .Some(t) }) == "telegram (off)"
+}
+
+test "broken file or one without a token is not set up; missing switches are on" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-settings-bad")?
+        defer td.close_quiet()
+        let home: str = td.path()
+        let dir: str = std.path.join(home, ".kinoko")
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let file: str = integrations_file(home)
+        std.sys.write_text(file.clone(), "{ not json")?
+        assert read_integrations(home).telegram is .None
+        std.sys.write_text(file.clone(), "{\"telegram\":{\"bot\":\"b\"}}")?
+        assert read_integrations(home).telegram is .None
+        std.sys.write_text(file.clone(), "{\"telegram\":{\"token\":\"1:t\"}}")?
+        let got = match read_integrations(home).telegram { .Some(v) => v, .None => { assert false; return } }
+        assert got.bot == ""
+        assert got.chat is .None
+        assert got.notify && got.prompts && got.approvals && got.on
+        std.sys.write_text(file.clone(), "{\"telegram\":{\"token\":\"1:t\",\"bot\":\"b\",\"chat\":\"not a number\",\"prompts\":false,\"on\":0}}")?
+        let odd = match read_integrations(home).telegram { .Some(v) => v, .None => { assert false; return } }
+        assert odd.chat is .None
+        assert !odd.prompts
+        // JS `t.on !== false`: a non-boolean 0 is not literal false, so remains on.
+        assert odd.on
+    }
+}

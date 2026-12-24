@@ -1,0 +1,1296 @@
+/// Markdown for a terminal: headings, lists, task lists, quotes, rules, tables, fenced code
+/// (as an editor pane), inline spans and math hooks, wrapped to width. Ported 1-1 from
+/// src/tui/markdown.ts; hooks and caches are explicit because Blood has no module-global mutable
+/// state.
+namespace render
+
+const MD_RESET: str = "\x1b[0m"
+const MD_BOLD: str = "\x1b[1m"
+const MD_ITALIC: str = "\x1b[3m"
+const MD_UNDERLINE: str = "\x1b[4m"
+const MD_STRIKE: str = "\x1b[9m"
+const MD_DIM: str = "\x1b[2m"
+const MD_CODE: str = "\x1b[38;2;137;220;235m"
+const MD_RED: str = "\x1b[38;2;232;36;36m"
+const MD_CREAM: str = "\x1b[38;2;238;222;186m"
+const MD_QUOTE: str = "\x1b[38;2;150;156;182m"
+const MD_LINK_URL: str = "\x1b[38;2;120;126;154m"
+
+pub const STREAM_ROWS: u64 = 12u64
+
+@derive(Copy)
+pub struct MarkdownOptions {
+    pub color: bool = true,
+    pub width: u64 = 80u64,
+}
+
+struct MdFence {
+    marker: str,
+    lang: str,
+}
+
+pub struct MathBlock {
+    pub source: str,
+    pub end: u64,
+}
+
+pub struct SplitStable {
+    pub commit: str,
+    pub rest: str,
+    pub gap: bool,
+}
+
+priv fn md_step(s: str, at: u64) -> u64 {
+    let d: std.text.Decoded = std.text.decode_char(s, at)
+    if d.len > 0u64 { d.len } else { 1u64 }
+}
+
+priv fn md_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+priv fn md_is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn md_find_opt(s: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len == 0u64 || from >= s.len {
+        return .None
+    }
+    let start: u64 = std.text.floor_char_boundary(s.clone(), from)
+    let at: u64 = s.find_from(needle, start) ?? s.len
+    if at < s.len { .Some(at) } else { .None }
+}
+
+priv fn md_eq_at(s: str, at: u64, pat: str) -> bool {
+    if at > s.len || pat.len > s.len - at { return false }
+    let i: u64 = 0u64
+    while i < pat.len {
+        if s.byte(at + i) != pat.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn md_boundary(text: str, start: u64, length: u64) -> bool {
+    if start > 0u64 && md_is_word(text.byte(start - 1u64)) { return false }
+    let after: u64 = start + length
+    if after < text.len && md_is_word(text.byte(after)) { return false }
+    true
+}
+
+priv fn md_run_len(text: str, at: u64, ch: u8) -> u64 {
+    let n: u64 = 0u64
+    while at + n < text.len && text.byte(at + n) == ch {
+        n += 1u64
+    }
+    n
+}
+
+priv fn md_escape_ok(b: u8) -> bool {
+    b == '\\' || b == '`' || b == '*' || b == '_' || b == '~' || b == '['
+        || b == ']' || b == '(' || b == ')' || b == '#' || b == '|' || b == '>'
+        || b == '$' || b == '-'
+}
+
+priv fn md_join_parts(a: str, b: str) -> str {
+    let out: str = a.clone()
+    out.push(b)
+    out
+}
+
+priv fn md_replace_first(s: str, from: str, to: str) -> str {
+    if from.len == 0u64 {
+        return s.clone()
+    }
+    match md_find_opt(s, from, 0u64) {
+        .Some(at) => {
+            let out: str = s[0..at].clone()
+            out.push(to)
+            out.push(s[at + from.len..s.len].clone())
+            out
+        },
+        .None => s.clone(),
+    }
+}
+
+priv fn md_inline_math(text: str, i: u64) -> Option<(str, u64)> {
+    if md_eq_at(text, i, "\\(") {
+        if md_find_opt(text, "\\)", i + 2u64) is .Some(close) {
+            if close > i + 2u64 {
+                return .Some((text[i + 2u64..close].clone(), close + 2u64))
+            }
+        }
+        return .None
+    }
+    if md_eq_at(text, i, "$$$$") {
+        if md_find_opt(text, "$$$$", i + 2u64) is .Some(close) {
+            if close > i + 2u64 {
+                return .Some((text[i + 2u64..close].clone(), close + 2u64))
+            }
+        }
+        return .None
+    }
+    if text.byte(i) != '$' {
+        return .None
+    }
+    if i + 1u64 >= text.len || md_is_space(text.byte(i + 1u64)) {
+        return .None
+    }
+    let from: u64 = i + 1u64
+    while from < text.len {
+        match md_find_opt(text, "$", from) {
+            .Some(j) => {
+                if j <= i + 1u64 {
+                    from = j + 1u64
+                    continue
+                }
+                let prev: u8 = text.byte(j - 1u64)
+                if prev == '\\' || md_is_space(prev) {
+                    from = j + 1u64
+                    continue
+                }
+                if j + 1u64 < text.len {
+                    let nxt: u8 = text.byte(j + 1u64)
+                    if nxt >= '0' && nxt <= '9' {
+                        return .None
+                    }
+                }
+                return .Some((text[i + 1u64..j].clone(), j + 1u64))
+            },
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+priv fn md_fence_at(text: str, offset: u64, needle: str, ch: u8) -> Option<u64> {
+    let at: u64 = offset
+    while at < text.len {
+        match md_find_opt(text, needle, at) {
+            .Some(close) => {
+                let after_ok: bool = close + needle.len >= text.len
+                    || text.byte(close + needle.len) != ch
+                if after_ok {
+                    return .Some(close)
+                }
+                at = close + 1u64
+            },
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+/// Nested inline spans: code, bold, italic, strike, links and escapes, keeping the outer style.
+priv fn md_inline_color(text: str, outer: str, hook: fn(str, str, u64) -> Option<Vec<str>>) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b == '$' || md_eq_at(text, i, "\\(") {
+            if md_inline_math(text, i) is .Some(math) {
+                if md_check_drawn(hook("math-inline", math.0.clone(), 1000u64), 1000u64) is .Some(rows) {
+                    if rows.len() == 1u64 {
+                        out.push(rows[0].clone())
+                        i = math.1
+                        continue
+                    }
+                }
+            }
+        }
+        if b == '\\' && i + 1u64 < text.len && md_escape_ok(text.byte(i + 1u64)) {
+            out.push(text[i + 1u64..i + 2u64].clone())
+            i += 2u64
+            continue
+        }
+        if b == '`' {
+            let ticks: u64 = md_run_len(text, i, '`')
+            let marker: str = std.text.repeat("`", ticks)
+            if md_find_opt(text, marker, i + ticks) is .Some(close) {
+                let body: str = std.text.trim(text[i + ticks..close].clone())
+                out.push(MD_CODE)
+                out.push(body)
+                out.push(MD_RESET)
+                out.push(outer)
+                i = close + ticks
+                continue
+            }
+        }
+        if b == '[' {
+            if md_find_opt(text, "]", i + 1u64) is .Some(rb) {
+                if rb > i + 1u64 && rb + 1u64 < text.len && text.byte(rb + 1u64) == '(' {
+                    if md_find_opt(text, ")", rb + 2u64) is .Some(rp) {
+                        let label: str = text[i + 1u64..rb].clone()
+                        let url: str = text[rb + 2u64..rp].clone()
+                        let url_ok: bool = url.len > 0u64 && for k in 0..url.len {
+                            if md_is_space(url.byte(k)) { break false }
+                        } else { true }
+                        if url_ok {
+                            let nested: str = outer.clone()
+                            nested.push(MD_UNDERLINE)
+                            let label_out: str = MD_UNDERLINE.clone()
+                            label_out.push(md_inline_color(label, nested, hook))
+                            label_out.push(MD_RESET)
+                            label_out.push(outer)
+                            out.push(label_out)
+                            if label != url {
+                                out.push(" ")
+                                out.push(MD_LINK_URL)
+                                out.push("($url)")
+                                out.push(MD_RESET)
+                                out.push(outer)
+                            }
+                            i = rp + 1u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        if (b == '*' || b == '_') && i + 1u64 < text.len && text.byte(i + 1u64) == b {
+            let marker: str = if b == '*' { "**" } else { "__" }
+            if i + 2u64 < text.len && !md_is_space(text.byte(i + 2u64)) {
+                if md_find_opt(text, marker, i + 2u64) is .Some(close) {
+                    if close > i + 2u64 {
+                        let inner: str = text[i + 2u64..close].clone()
+                        let last: u8 = inner.byte(inner.len - 1u64)
+                        let end_ok: bool = b == '*' || md_boundary(text, i, close + 2u64 - i)
+                        if !md_is_space(last) && end_ok {
+                            let nested: str = outer.clone()
+                            nested.push(MD_BOLD)
+                            let span: str = MD_BOLD.clone()
+                            span.push(md_inline_color(inner, nested, hook))
+                            span.push(MD_RESET)
+                            span.push(outer)
+                            out.push(span)
+                            i = close + 2u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        if b == '~' && i + 1u64 < text.len && text.byte(i + 1u64) == '~' {
+            if i + 2u64 < text.len && !md_is_space(text.byte(i + 2u64)) {
+                if md_find_opt(text, "~~", i + 2u64) is .Some(close) {
+                    if close > i + 2u64 {
+                        let inner: str = text[i + 2u64..close].clone()
+                        if !md_is_space(inner.byte(inner.len - 1u64)) {
+                            let nested: str = outer.clone()
+                            nested.push(MD_STRIKE)
+                            let span: str = MD_STRIKE.clone()
+                            span.push(md_inline_color(inner, nested, hook))
+                            span.push(MD_RESET)
+                            span.push(outer)
+                            out.push(span)
+                            i = close + 2u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        if b == '*' || b == '_' {
+            let next_ok: bool = i + 1u64 < text.len && !md_is_space(text.byte(i + 1u64))
+                && text.byte(i + 1u64) != '*' && text.byte(i + 1u64) != '_'
+            if next_ok {
+                let marker: str = if b == '*' { "*" } else { "_" }
+                if md_fence_at(text, i + 2u64, marker, b) is .Some(close) {
+                    if close > i + 1u64 {
+                        let inner: str = text[i + 1u64..close].clone()
+                        let last: u8 = inner.byte(inner.len - 1u64)
+                        let last_ok: bool = !md_is_space(last) && last != '\\'
+                        let end_ok: bool = b == '*' || md_boundary(text, i, close + 1u64 - i)
+                        if last_ok && end_ok {
+                            let nested: str = outer.clone()
+                            nested.push(MD_ITALIC)
+                            let span: str = MD_ITALIC.clone()
+                            span.push(md_inline_color(inner, nested, hook))
+                            span.push(MD_RESET)
+                            span.push(outer)
+                            out.push(span)
+                            i = close + 1u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        let step: u64 = md_step(text, i)
+        out.push(text[i..i + step].clone())
+        i += step
+    }
+    out
+}
+
+priv fn md_inline_color_hooked(text: str, outer: str) -> str needs { FenceHooks } {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b == '$' || md_eq_at(text, i, "\\(") {
+            if md_inline_math(text, i) is .Some(math) {
+                if md_check_drawn(FenceHooks.render("math-inline", math.0, 1000u64), 1000u64) is .Some(rows) {
+                    if rows.len() == 1u64 {
+                        out.push(rows[0].clone())
+                        i = math.1
+                        continue
+                    }
+                }
+            }
+        }
+        if b == '\\' && i + 1u64 < text.len && md_escape_ok(text.byte(i + 1u64)) {
+            out.push(text[i + 1u64..i + 2u64].clone())
+            i += 2u64
+            continue
+        }
+        if b == '`' {
+            let ticks: u64 = md_run_len(text, i, '`')
+            let marker: str = std.text.repeat("`", ticks)
+            if md_find_opt(text, marker, i + ticks) is .Some(close) {
+                let body: str = std.text.trim(text[i + ticks..close].clone())
+                out.push(MD_CODE)
+                out.push(body)
+                out.push(MD_RESET)
+                out.push(outer)
+                i = close + ticks
+                continue
+            }
+        }
+        if b == '[' {
+            if md_find_opt(text, "]", i + 1u64) is .Some(rb) {
+                if rb > i + 1u64 && rb + 1u64 < text.len && text.byte(rb + 1u64) == '(' {
+                    if md_find_opt(text, ")", rb + 2u64) is .Some(rp) {
+                        let label: str = text[i + 1u64..rb].clone()
+                        let url: str = text[rb + 2u64..rp].clone()
+                        let url_ok: bool = url.len > 0u64 && for k in 0..url.len {
+                            if md_is_space(url.byte(k)) { break false }
+                        } else { true }
+                        if url_ok {
+                            let nested: str = outer.clone()
+                            nested.push(MD_UNDERLINE)
+                            let label_out: str = MD_UNDERLINE.clone()
+                            label_out.push(md_inline_color_hooked(label, nested))
+                            label_out.push(MD_RESET)
+                            label_out.push(outer)
+                            out.push(label_out)
+                            if label != url {
+                                out.push(" ")
+                                out.push(MD_LINK_URL)
+                                out.push("($url)")
+                                out.push(MD_RESET)
+                                out.push(outer)
+                            }
+                            i = rp + 1u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        if (b == '*' || b == '_') && i + 1u64 < text.len && text.byte(i + 1u64) == b {
+            let marker: str = if b == '*' { "**" } else { "__" }
+            if i + 2u64 < text.len && !md_is_space(text.byte(i + 2u64)) {
+                if md_find_opt(text, marker, i + 2u64) is .Some(close) {
+                    if close > i + 2u64 {
+                        let inner: str = text[i + 2u64..close].clone()
+                        let last: u8 = inner.byte(inner.len - 1u64)
+                        let end_ok: bool = b == '*' || md_boundary(text, i, close + 2u64 - i)
+                        if !md_is_space(last) && end_ok {
+                            let nested: str = outer.clone()
+                            nested.push(MD_BOLD)
+                            let span: str = MD_BOLD.clone()
+                            span.push(md_inline_color_hooked(inner, nested))
+                            span.push(MD_RESET)
+                            span.push(outer)
+                            out.push(span)
+                            i = close + 2u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        if b == '~' && i + 1u64 < text.len && text.byte(i + 1u64) == '~' {
+            if i + 2u64 < text.len && !md_is_space(text.byte(i + 2u64)) {
+                if md_find_opt(text, "~~", i + 2u64) is .Some(close) {
+                    if close > i + 2u64 {
+                        let inner: str = text[i + 2u64..close].clone()
+                        if !md_is_space(inner.byte(inner.len - 1u64)) {
+                            let nested: str = outer.clone()
+                            nested.push(MD_STRIKE)
+                            let span: str = MD_STRIKE.clone()
+                            span.push(md_inline_color_hooked(inner, nested))
+                            span.push(MD_RESET)
+                            span.push(outer)
+                            out.push(span)
+                            i = close + 2u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        if b == '*' || b == '_' {
+            let next_ok: bool = i + 1u64 < text.len && !md_is_space(text.byte(i + 1u64))
+                && text.byte(i + 1u64) != '*' && text.byte(i + 1u64) != '_'
+            if next_ok {
+                let marker: str = if b == '*' { "*" } else { "_" }
+                if md_fence_at(text, i + 2u64, marker, b) is .Some(close) {
+                    if close > i + 1u64 {
+                        let inner: str = text[i + 1u64..close].clone()
+                        let last: u8 = inner.byte(inner.len - 1u64)
+                        let last_ok: bool = !md_is_space(last) && last != '\\'
+                        let end_ok: bool = b == '*' || md_boundary(text, i, close + 1u64 - i)
+                        if last_ok && end_ok {
+                            let nested: str = outer.clone()
+                            nested.push(MD_ITALIC)
+                            let span: str = MD_ITALIC.clone()
+                            span.push(md_inline_color_hooked(inner, nested))
+                            span.push(MD_RESET)
+                            span.push(outer)
+                            out.push(span)
+                            i = close + 1u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        let step: u64 = md_step(text, i)
+        out.push(text[i..i + step].clone())
+        i += step
+    }
+    out
+}
+
+
+priv fn md_no_hook(lang: str, source: str, width: u64) -> Option<Vec<str>> {
+    .None
+}
+
+/// Inline spans, nested: `code`, **bold**, *italic*, _italic_, ~~strike~~, [text](url), escapes.
+pub fn render_inline_with(text: str, outer: str, color: bool, hook: fn(str, str, u64) -> Option<Vec<str>>) -> str {
+    let colored: str = md_inline_color(text, outer, hook)
+    if color { colored } else { strip_ansi(colored) }
+}
+
+pub fn render_inline(text: str, outer: str = "", color: bool = true) -> str {
+    render_inline_with(text, outer, color, md_no_hook)
+}
+
+priv fn md_fence_opener(line: str) -> Option<MdFence> {
+    let i: u64 = 0u64
+    while i < line.len && md_is_space(line.byte(i)) {
+        i += 1u64
+    }
+    if i >= line.len { return .None }
+    let ch: u8 = line.byte(i)
+    if ch != '`' && ch != '~' { return .None }
+    let n: u64 = md_run_len(line, i, ch)
+    if n < 3u64 { return .None }
+    let marker: str = std.text.repeat(if ch == '`' { "`" } else { "~" }, n)
+    let at: u64 = i + n
+    while at < line.len && md_is_space(line.byte(at)) {
+        at += 1u64
+    }
+    let lang: str = ""
+    while at < line.len {
+        let c: u8 = line.byte(at)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '_' || c == '+' || c == '#' || c == '.' || c == '-'
+        if !ok { break }
+        lang.push(line[at..at + 1u64].clone())
+        at += 1u64
+    }
+    .Some(MdFence { marker: marker, lang: lang })
+}
+
+/// The marker (``` or ~~~...) when `line` opens a fence.
+pub fn fence_opener(line: str) -> Option<str> {
+    match md_fence_opener(line) {
+        .Some(f) => .Some(f.marker),
+        .None => .None,
+    }
+}
+
+pub fn is_closing(line: str, marker: str) -> bool {
+    let t: str = std.text.trim(line).clone()
+    if t.len < marker.len || t.len == 0u64 || marker.len == 0u64 {
+        return false
+    }
+    let ch: u8 = marker.byte(0u64)
+    if t.byte(0u64) != ch { return false }
+    let i: u64 = 0u64
+    while i < t.len {
+        if t.byte(i) != ch { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// What closes a display-math block `line` opens (`$$` or `\[`), else None.
+pub fn math_opener(line: str) -> Option<str> {
+    let t: str = std.text.trim(line).clone()
+    if t.starts_with("$$$$") {
+        if t.len > 4u64 && t.ends_with("$$$$") { return .None }
+        return .Some("$$$$")
+    }
+    if t.starts_with("\\[") {
+        if t.len > 4u64 && t.ends_with("\\]") { return .None }
+        return .Some("\\]")
+    }
+    .None
+}
+
+/// A whole display-math block starting at line `i` (closed by `$$`/`\]`), else None.
+pub fn math_block(lines: [str], i: u64) -> Option<MathBlock> {
+    if i >= lines.len() { return .None }
+    let t: str = std.text.trim(lines[i]).clone()
+    let open: str = if t.starts_with("$$$$") {
+        "$$$$"
+    } else if t.starts_with("\\[") {
+        "\\["
+    } else {
+        return .None
+    }
+    let close: str = if open == "$$$$" { "$$$$" } else { "\\]" }
+    if t.len > 4u64 && t.ends_with(close) {
+        let stop: u64 = t.len - 2u64
+        let inner: str = t[2u64..stop].clone()
+        return .Some(MathBlock { source: std.text.trim(inner).clone(), end: i })
+    }
+    let end: u64 = i + 1u64
+    while end < lines.len() {
+        let last: str = std.text.trim(lines[end]).clone()
+        if last.ends_with(close) && last.len >= close.len {
+            let body: str = t[2u64..t.len].clone()
+            for k in i + 1u64..end {
+                body.push("\n")
+                body.push(lines[k].clone())
+            }
+            body.push("\n")
+            let stop: u64 = last.len - close.len
+            body.push(last[0u64..stop].clone())
+            return .Some(MathBlock { source: std.text.trim(body).clone(), end: end })
+        }
+        end += 1u64
+    }
+    .None
+}
+
+priv fn md_heading_parse(line: str) -> Option<(u64, str)> {
+    let i: u64 = 0u64
+    while i < line.len && i < 3u64 && md_is_space(line.byte(i)) {
+        i += 1u64
+    }
+    if i >= line.len || line.byte(i) != '#' { return .None }
+    let level: u64 = md_run_len(line, i, '#')
+    if level == 0u64 || level > 6u64 { return .None }
+    let at: u64 = i + level
+    if at >= line.len || !md_is_space(line.byte(at)) { return .None }
+    let body: str = std.text.trim(line[at..line.len].clone()).clone()
+    let end: u64 = body.len
+    while end > 0u64 && body.byte(end - 1u64) == '#' {
+        end -= 1u64
+    }
+    let cleaned: str = std.text.trim_end(body[0..end].clone()).clone()
+    .Some((level, cleaned))
+}
+
+priv fn md_is_rule(line: str) -> bool {
+    let i: u64 = 0u64
+    let lead: u64 = 0u64
+    while i < line.len && md_is_space(line.byte(i)) {
+        i += 1u64
+        lead += 1u64
+    }
+    if lead > 3u64 || i >= line.len { return false }
+    let ch: u8 = line.byte(i)
+    if ch != '-' && ch != '*' && ch != '_' { return false }
+    let count: u64 = 0u64
+    while i < line.len {
+        let b: u8 = line.byte(i)
+        if md_is_space(b) {
+            i += 1u64
+            continue
+        }
+        if b != ch { return false }
+        count += 1u64
+        i += 1u64
+    }
+    count >= 3u64
+}
+
+priv fn md_quote_body(line: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < line.len && md_is_space(line.byte(i)) {
+        i += 1u64
+    }
+    if i >= line.len || line.byte(i) != '>' { return .None }
+    let at: u64 = i + 1u64
+    if at < line.len && md_is_space(line.byte(at)) {
+        at += 1u64
+    }
+    .Some(line[at..line.len].clone())
+}
+
+struct MdItem {
+    indent: u64,
+    marker: str,
+    task: u8,
+    body: str,
+}
+
+priv fn md_list_parse(line: str) -> Option<MdItem> {
+    let i: u64 = 0u64
+    while i < line.len && md_is_space(line.byte(i)) {
+        i += 1u64
+    }
+    if i >= line.len { return .None }
+    let indent: u64 = if i > 12u64 { 12u64 } else { i }
+    let b: u8 = line.byte(i)
+    let marker: str = ""
+    let at: u64 = i
+    if b == '-' || b == '*' || b == '+' {
+        marker = line[i..i + 1u64].clone()
+        at = i + 1u64
+    } else if b >= '0' && b <= '9' {
+        let j: u64 = i
+        let digits: u64 = 0u64
+        while j < line.len && line.byte(j) >= '0' && line.byte(j) <= '9' && digits < 9u64 {
+            j += 1u64
+            digits += 1u64
+        }
+        if j >= line.len || (line.byte(j) != '.' && line.byte(j) != ')') { return .None }
+        at = j + 1u64
+        marker = line[i..at].clone()
+    } else {
+        return .None
+    }
+    if at >= line.len || !md_is_space(line.byte(at)) { return .None }
+    let pos: u64 = at
+    while pos < line.len && md_is_space(line.byte(pos)) {
+        pos += 1u64
+    }
+    let task: u8 = 0u8
+    if pos + 2u64 < line.len && line.byte(pos) == '[' && line.byte(pos + 2u64) == ']' {
+        let t: u8 = line.byte(pos + 1u64)
+        if (t == ' ' || t == 'x' || t == 'X') && pos + 3u64 < line.len
+            && md_is_space(line.byte(pos + 3u64)) {
+            task = t
+            pos += 3u64
+            while pos < line.len && md_is_space(line.byte(pos)) {
+                pos += 1u64
+            }
+        }
+    }
+    .Some(MdItem { indent: indent, marker: marker, task: task, body: line[pos..line.len].clone() })
+}
+
+priv fn md_style(code: str, body: str, color: bool) -> str {
+    if !color {
+        return body.clone()
+    }
+    let out: str = code.clone()
+    out.push(body)
+    out.push(MD_RESET)
+    out
+}
+
+priv fn md_join_lines(lines: [str]) -> str {
+    let out: str = ""
+    for i in 0..lines.len() {
+        if i > 0u64 { out.push("\n") }
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+
+priv fn md_rows_of(line: str, width: u64) -> u64 {
+    let r: u64 = if line.len > 0u64 { (line.len + width - 1u64) / width } else { 1u64 }
+    if r < 1u64 { 1u64 } else { r }
+}
+
+priv fn md_cut_ok(lines: [str], in_fence: [bool], cut: u64) -> bool {
+    if cut >= in_fence.len || cut == 0u64 {
+        return false
+    }
+    if in_fence[cut] {
+        return false
+    }
+    if lines[cut - 1u64].contains("|") && lines[cut].contains("|") {
+        return false
+    }
+    true
+}
+
+priv fn md_rest_rows(lines: [str], from: u64, width: u64) -> u64 {
+    let sum: u64 = 0u64
+    for i in from..lines.len() {
+        sum += md_rows_of(lines[i], width)
+    }
+    sum
+}
+
+priv fn md_trim_trailing_newlines(s: str) -> str {
+    let end: u64 = s.len
+    while end > 0u64 && s.byte(end - 1u64) == '\n' {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+priv fn md_check_drawn(result: Option<Vec<str>>, width: u64) -> Option<Vec<str>> {
+    match result {
+        .None => .None,
+        .Some(rows) => {
+            for row in rows {
+                if visible_length(row) > width {
+                    return .None
+                }
+            }
+            .Some(rows.clone())
+        },
+    }
+}
+
+priv fn md_fence_draw(hook: fn(str, str, u64) -> Option<Vec<str>>, lang: str, source: str, width: u64) -> Option<Vec<str>> {
+    md_check_drawn(hook(lang, source, width), width)
+}
+
+priv fn md_root_tree_line(line: str) -> bool {
+    let t: str = std.text.trim(line).clone()
+    if t.len < 2u64 || !t.ends_with("/") { return false }
+    for i in 0..t.len {
+        if md_is_space(t.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn md_is_math_fence(lang: str) -> bool {
+    let low: str = ascii_lower(lang)
+    low == "math" || low == "latex" || low == "tex" || low == "katex"
+}
+
+priv fn md_is_tree_lang(lang: str) -> bool {
+    let low: str = ascii_lower(lang)
+    low == "" || low == "text" || low == "txt" || low == "plain" || low == "plaintext"
+        || low == "tree" || low == "sh" || low == "bash" || low == "shell" || low == "console"
+}
+
+priv fn render_markdown_impl(
+    text: str,
+    width: u64,
+    color: bool,
+    hook: fn(str, str, u64) -> Option<Vec<str>>,
+    mut cache: RenderCache,
+) -> Vec<str> {
+    let w: u64 = if width < 10u64 { 10u64 } else { width }
+    let lines: Vec<str> = std.text.split(text, "\n")
+    let all: [str] = lines.view_of()
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i]
+        if md_fence_opener(line) is .Some(fence) {
+            let end: u64 = {
+                let j: u64 = i + 1u64
+                while j < lines.len() && !is_closing(lines[j], fence.marker) {
+                    j += 1u64
+                }
+                j
+            }
+            let body: [str] = all[i + 1u64..end]
+            let source: str = md_join_lines(body)
+            let drawn_rows: Option<Vec<str>> = if color && end < lines.len() {
+                md_fence_draw(hook, fence.lang, source.clone(), w - 3u64)
+            } else {
+                .None
+            }
+            let rows: Vec<str> = match drawn_rows {
+                .Some(drawn) => {
+                    if md_is_math_fence(fence.lang) {
+                        formula_block_cached(drawn, FormulaOptions { width: w, code: source.clone() }, mut cache)
+                    } else {
+                        let opts: DrawnOptions = DrawnOptions { lang: fence.lang.clone(), width: w, code: source.clone() }
+                        drawn_block_cached(drawn, opts, mut cache)
+                    }
+                },
+                .None => {
+                    let opts: CodeOptions = CodeOptions {
+                        lang: fence.lang.clone(),
+                        width: w,
+                        color: color,
+                        fold: .Some(source.clone()),
+                    }
+                    code_block_cached(body, opts, mut cache)
+                },
+            }
+            for row in rows {
+                out.push(row.clone())
+            }
+            i = end + 1u64
+            continue
+        }
+        let math: Option<MathBlock> = math_block(all, i)
+        if math is .Some(m) {
+            let math_rows: Option<Vec<str>> = if color {
+                md_fence_draw(hook, "math", m.source.clone(), w - 4u64)
+            } else {
+                .None
+            }
+            if math_rows is .Some(drawn) {
+                for row in formula_block_cached(drawn, FormulaOptions { width: w, code: m.source.clone() }, mut cache) {
+                    out.push(row.clone())
+                }
+                i = m.end + 1u64
+                continue
+            }
+        }
+        if is_table_start(all, i) {
+            let end: u64 = {
+                let j: u64 = i + 2u64
+                while j < lines.len() && lines[j].contains("|") && !std.text.trim(lines[j]).is_empty() {
+                    j += 1u64
+                }
+                j
+            }
+            for row in render_table_with(all[i..end], w, color, hook) {
+                out.push(row.clone())
+            }
+            i = end
+            continue
+        }
+        let next_line: str = if i + 1u64 < lines.len() { lines[i + 1u64] } else { "" }
+        if is_tree_line(next_line) && (is_tree_line(line) || md_root_tree_line(line)) {
+            let end: u64 = {
+                let j: u64 = i + 1u64
+                while j < lines.len() && is_tree_line(lines[j]) {
+                    j += 1u64
+                }
+                j
+            }
+            for row in tree_rows(all[i..end], w, color) {
+                out.push(row.clone())
+            }
+            i = end
+            continue
+        }
+        i += 1u64
+        if md_heading_parse(line) is .Some(h) {
+            let level: u64 = h.0
+            let look: str = if level == 1u64 {
+                md_join_parts(MD_BOLD, MD_RED)
+            } else if level == 2u64 {
+                md_join_parts(MD_BOLD, MD_CREAM)
+            } else {
+                MD_BOLD.clone()
+            }
+            let body: str = render_inline_with(h.1, look.clone(), color, hook)
+            let rows: Vec<str> = wrap_words(body, w, "")
+            for row in rows {
+                if color {
+                    let out_row: str = look.clone()
+                    out_row.push(row)
+                    out_row.push(MD_RESET)
+                    out.push(out_row)
+                } else {
+                    out.push(row.clone())
+                }
+            }
+            continue
+        }
+        if md_is_rule(line) {
+            let bar: str = std.text.repeat("─", w)
+            if color {
+                let out_row: str = MD_DIM.clone()
+                out_row.push(bar)
+                out_row.push(MD_RESET)
+                out.push(out_row)
+            } else {
+                out.push(bar)
+            }
+            continue
+        }
+        if md_quote_body(line) is .Some(rest) {
+            let bar: str = if color {
+                let b: str = MD_QUOTE.clone()
+                b.push("│ ")
+                b.push(MD_RESET)
+                b
+            } else {
+                "│ "
+            }
+            let quote_outer: str = if color { md_join_parts(MD_ITALIC, MD_QUOTE) } else { "" }
+            let body: str = render_inline_with(rest, quote_outer.clone(), color, hook)
+            let combined: str = md_join_parts(bar.clone(), body)
+            let rows: Vec<str> = wrap_words(combined, w, bar)
+            let bar_quote: str = md_join_parts(bar.clone(), quote_outer.clone())
+            for row in rows {
+                if color {
+                    let replaced: str = md_replace_first(row, bar, bar_quote)
+                    let full: str = replaced
+                    full.push(MD_RESET)
+                    out.push(full)
+                } else {
+                    out.push(row.clone())
+                }
+            }
+            continue
+        }
+        if md_list_parse(line) is .Some(item) {
+            let indent: str = " ".repeat(item.indent)
+            let marker: str = if item.task != 0u8 {
+                let glyph: str = if item.task == 32u8 { "☐" } else { "☑" }
+                if item.task == 32u8 { md_style(MD_DIM, glyph, color) } else { md_style(MD_RED, glyph, color) }
+            } else if item.marker.len > 0u64 && item.marker.byte(0u64) >= '0' && item.marker.byte(0u64) <= '9' {
+                md_style(MD_CREAM, item.marker, color)
+            } else if item.marker.len > 0u64 {
+                md_style(MD_RED, "•", color)
+            } else {
+                ""
+            }
+            let prefix: str = md_join_parts(indent, md_join_parts(marker, " "))
+            let hang: str = " ".repeat(visible_length(prefix))
+            let body: str = render_inline_with(item.body, "", color, hook)
+            let combined: str = md_join_parts(prefix, body)
+            for row in wrap_words(combined, w, hang) {
+                out.push(row.clone())
+            }
+            continue
+        }
+        let body: str = render_inline_with(line, "", color, hook)
+        for row in wrap_words(body, w, "") {
+            out.push(row.clone())
+        }
+    }
+    out
+}
+
+
+priv fn render_markdown_hooked_impl(
+    text: str,
+    width: u64,
+    color: bool,
+    mut cache: RenderCache,
+) -> Vec<str> needs { FenceHooks } {
+    let w: u64 = if width < 10u64 { 10u64 } else { width }
+    let lines: Vec<str> = std.text.split(text, "\n")
+    let all: [str] = lines.view_of()
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i]
+        if md_fence_opener(line) is .Some(fence) {
+            let end: u64 = {
+                let j: u64 = i + 1u64
+                while j < lines.len() && !is_closing(lines[j], fence.marker) {
+                    j += 1u64
+                }
+                j
+            }
+            let body: [str] = all[i + 1u64..end]
+            let source: str = md_join_lines(body)
+            let drawn_rows: Option<Vec<str>> = if color && end < lines.len() {
+                md_check_drawn(FenceHooks.render(fence.lang, source, w - 3u64), w - 3u64)
+            } else {
+                .None
+            }
+            let rows: Vec<str> = match drawn_rows {
+                .Some(drawn) => {
+                    if md_is_math_fence(fence.lang) {
+                        formula_block_cached(drawn, FormulaOptions { width: w, code: source.clone() }, mut cache)
+                    } else {
+                        let opts: DrawnOptions = DrawnOptions { lang: fence.lang.clone(), width: w, code: source.clone() }
+                        drawn_block_cached(drawn, opts, mut cache)
+                    }
+                },
+                .None => {
+                    let opts: CodeOptions = CodeOptions {
+                        lang: fence.lang.clone(),
+                        width: w,
+                        color: color,
+                        fold: .Some(source.clone()),
+                    }
+                    code_block_cached(body, opts, mut cache)
+                },
+            }
+            for row in rows {
+                out.push(row.clone())
+            }
+            i = end + 1u64
+            continue
+        }
+        let math: Option<MathBlock> = math_block(all, i)
+        if math is .Some(m) {
+            let math_rows: Option<Vec<str>> = if color {
+                md_check_drawn(FenceHooks.render("math", m.source, w - 4u64), w - 4u64)
+            } else {
+                .None
+            }
+            if math_rows is .Some(drawn) {
+                for row in formula_block_cached(drawn, FormulaOptions { width: w, code: m.source.clone() }, mut cache) {
+                    out.push(row.clone())
+                }
+                i = m.end + 1u64
+                continue
+            }
+        }
+        if is_table_start(all, i) {
+            let end: u64 = {
+                let j: u64 = i + 2u64
+                while j < lines.len() && lines[j].contains("|") && !std.text.trim(lines[j]).is_empty() {
+                    j += 1u64
+                }
+                j
+            }
+            for row in render_table_hooked(all[i..end], w, color) {
+                out.push(row.clone())
+            }
+            i = end
+            continue
+        }
+        let next_line: str = if i + 1u64 < lines.len() { lines[i + 1u64] } else { "" }
+        if is_tree_line(next_line) && (is_tree_line(line) || md_root_tree_line(line)) {
+            let end: u64 = {
+                let j: u64 = i + 1u64
+                while j < lines.len() && is_tree_line(lines[j]) {
+                    j += 1u64
+                }
+                j
+            }
+            for row in tree_rows(all[i..end], w, color) {
+                out.push(row.clone())
+            }
+            i = end
+            continue
+        }
+        i += 1u64
+        if md_heading_parse(line) is .Some(h) {
+            let level: u64 = h.0
+            let look: str = if level == 1u64 {
+                md_join_parts(MD_BOLD, MD_RED)
+            } else if level == 2u64 {
+                md_join_parts(MD_BOLD, MD_CREAM)
+            } else {
+                MD_BOLD.clone()
+            }
+            let body: str = render_inline_hooked(h.1, look, color)
+            let rows: Vec<str> = wrap_words(body, w, "")
+            for row in rows {
+                if color {
+                    let out_row: str = look.clone()
+                    out_row.push(row)
+                    out_row.push(MD_RESET)
+                    out.push(out_row)
+                } else {
+                    out.push(row.clone())
+                }
+            }
+            continue
+        }
+        if md_is_rule(line) {
+            let bar: str = std.text.repeat("─", w)
+            if color {
+                let out_row: str = MD_DIM.clone()
+                out_row.push(bar)
+                out_row.push(MD_RESET)
+                out.push(out_row)
+            } else {
+                out.push(bar)
+            }
+            continue
+        }
+        if md_quote_body(line) is .Some(rest) {
+            let bar: str = if color {
+                let b: str = MD_QUOTE.clone()
+                b.push("│ ")
+                b.push(MD_RESET)
+                b
+            } else {
+                "│ "
+            }
+            let quote_outer: str = if color { md_join_parts(MD_ITALIC, MD_QUOTE) } else { "" }
+            let body: str = render_inline_hooked(rest, quote_outer, color)
+            let combined: str = md_join_parts(bar, body)
+            let rows: Vec<str> = wrap_words(combined, w, bar)
+            let bar_quote: str = md_join_parts(bar, quote_outer)
+            for row in rows {
+                if color {
+                    let replaced: str = md_replace_first(row, bar, bar_quote)
+                    let full: str = replaced
+                    full.push(MD_RESET)
+                    out.push(full)
+                } else {
+                    out.push(row.clone())
+                }
+            }
+            continue
+        }
+        if md_list_parse(line) is .Some(item) {
+            let indent: str = " ".repeat(item.indent)
+            let marker: str = if item.task != 0u8 {
+                let glyph: str = if item.task == 32u8 { "☐" } else { "☑" }
+                if item.task == 32u8 { md_style(MD_DIM, glyph, color) } else { md_style(MD_RED, glyph, color) }
+            } else if item.marker.len > 0u64 && item.marker.byte(0u64) >= '0' && item.marker.byte(0u64) <= '9' {
+                md_style(MD_CREAM, item.marker, color)
+            } else if item.marker.len > 0u64 {
+                md_style(MD_RED, "•", color)
+            } else {
+                ""
+            }
+            let prefix: str = md_join_parts(indent, md_join_parts(marker, " "))
+            let hang: str = " ".repeat(visible_length(prefix))
+            let body: str = render_inline_hooked(item.body, "", color)
+            let combined: str = md_join_parts(prefix, body)
+            for row in wrap_words(combined, w, hang) {
+                out.push(row.clone())
+            }
+            continue
+        }
+        let body: str = render_inline_hooked(line, "", color)
+        for row in wrap_words(body, w, "") {
+            out.push(row.clone())
+        }
+    }
+    out
+}
+
+/// Renders Markdown to terminal rows with a fence/math hook and explicit copy/fold cache.
+pub fn render_markdown_full(
+    text: str,
+    width: u64,
+    color: bool,
+    hook: fn(str, str, u64) -> Option<Vec<str>>,
+    mut cache: RenderCache,
+) -> Vec<str> {
+    render_markdown_impl(text, width, color, hook, mut cache)
+}
+
+pub fn render_markdown_with(text: str, width: u64, color: bool, hook: fn(str, str, u64) -> Option<Vec<str>>) -> Vec<str> {
+    let cache: RenderCache = RenderCache.new()
+    render_markdown_impl(text, width, color, hook, mut cache)
+}
+
+pub fn render_markdown_cached(text: str, width: u64, color: bool, mut cache: RenderCache) -> Vec<str> {
+    render_markdown_impl(text, width, color, md_no_hook, mut cache)
+}
+
+/// Inline spans with the service-driven fence/math hook (math-inline width 1000).
+pub fn render_inline_hooked(text: str, outer: str = "", color: bool = true) -> str needs { FenceHooks } {
+    let colored: str = md_inline_color_hooked(text, outer)
+    if color { colored } else { strip_ansi(colored) }
+}
+
+/// Renders Markdown to terminal rows with the service-driven fence/math hook.
+pub fn render_markdown_hooked(text: str, width: u64 = 80u64, color: bool = true) -> Vec<str> needs { FenceHooks } {
+    let cache: RenderCache = RenderCache.new()
+    render_markdown_hooked_impl(text, width, color, mut cache)
+}
+
+/// Convenience string join for `render_markdown_hooked` (no trailing newline).
+pub fn markdown_text_hooked(text: str, width: u64 = 80u64, color: bool = true) -> str needs { FenceHooks } {
+    let rows: Vec<str> = render_markdown_hooked(text, width, color)
+    md_join_lines(rows.view_of())
+}
+
+/// Renders Markdown text to terminal rows wrapped to `width` columns.
+pub fn render_markdown(text: str, width: u64 = 80u64, color: bool = true) -> Vec<str> {
+    let cache: RenderCache = RenderCache.new()
+    render_markdown_impl(text, width, color, md_no_hook, mut cache)
+}
+
+/// Convenience string join matching src/tui/markdown.ts renderMarkdown (no trailing newline).
+pub fn markdown_text(text: str, width: u64 = 80u64, color: bool = true) -> str {
+    let rows: Vec<str> = render_markdown(text, width, color)
+    md_join_lines(rows.view_of())
+}
+
+/// Streaming text that has grown past `limit`: splits at the last paragraph boundary, never
+/// inside a fence, math block or table. Returns undefined-like None while everything fits.
+pub fn split_stable(text: str, cols: u64 = 80u64, limit: u64 = STREAM_ROWS) -> Option<SplitStable> {
+    let c: u64 = if cols == 0u64 { 80u64 } else { cols }
+    let mid: u64 = if c > 2u64 { c - 2u64 } else { 1u64 }
+    let width: u64 = if mid < 1u64 { 1u64 } else { mid }
+    let lines: Vec<str> = std.text.split(text, "\n")
+    if lines.len() < 2u64 {
+        return .None
+    }
+    let total: u64 = {
+        let sum: u64 = 0u64
+        for line in lines {
+            sum += md_rows_of(line, width)
+        }
+        sum
+    }
+    if total <= limit {
+        return .None
+    }
+    let in_fence: Vec<bool> = Vec.new<bool>()
+    let marker: Option<str> = .None
+    for line in lines {
+        in_fence.push(marker is .Some(_))
+        if marker is .Some(mk) {
+            if mk == "$$$$" || mk == "\\]" {
+                if std.text.trim(line).ends_with(mk) {
+                    marker = .None
+                }
+            } else if is_closing(line, mk) {
+                marker = .None
+            }
+        } else {
+            match fence_opener(line) {
+                .Some(mk) => marker = .Some(mk),
+                .None => {
+                    match math_opener(line) {
+                        .Some(mk) => marker = .Some(mk),
+                        .None => (),
+                    }
+                },
+            }
+        }
+    }
+    if lines.len() > 1u64 {
+        let cut: u64 = lines.len() - 1u64
+        while cut >= 1u64 {
+            let prev_blank: bool = std.text.trim(lines[cut - 1u64]).is_empty()
+            if prev_blank && md_cut_ok(lines.view_of(), in_fence.view_of(), cut) {
+                if md_rest_rows(lines.view_of(), cut, width) > limit {
+                    break
+                }
+                let commit: str = md_trim_trailing_newlines(md_join_lines(lines.view_of()[0..cut]))
+                return .Some(SplitStable {
+                    commit: commit,
+                    rest: md_join_lines(lines.view_of()[cut..lines.len()]),
+                    gap: true,
+                })
+            }
+            if cut == 1u64 { break }
+            cut -= 1u64
+        }
+    }
+    let keep: u64 = (limit + 1u64) / 2u64
+    let cut: u64 = lines.len() - 1u64
+    let rows: u64 = md_rows_of(lines[cut], width)
+    while cut > 1u64 && rows + md_rows_of(lines[cut - 1u64], width) <= keep {
+        cut -= 1u64
+        rows += md_rows_of(lines[cut], width)
+    }
+    while cut >= 1u64 && !md_cut_ok(lines.view_of(), in_fence.view_of(), cut) {
+        cut -= 1u64
+    }
+    if cut < 1u64 {
+        return .None
+    }
+    let paragraph: bool = std.text.trim(lines[cut - 1u64]).is_empty()
+    let raw_commit: str = md_join_lines(lines.view_of()[0..cut])
+    let commit: str = if paragraph { md_trim_trailing_newlines(raw_commit) } else { raw_commit }
+    .Some(SplitStable {
+        commit: commit,
+        rest: md_join_lines(lines.view_of()[cut..lines.len()]),
+        gap: paragraph,
+    })
+}

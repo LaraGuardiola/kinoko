@@ -1,0 +1,79 @@
+/// Startup panel helpers: [Capabilities] replacement and panel layout.
+namespace tui
+
+fn cap_section(text: str) -> (Vec<str>, i64, u64) {
+    let lines: Vec<str> = text.split("\n")
+    let at: i64 = -1i64
+    for i in 0..lines.len() {
+        if lines[i].contains("[Capabilities]") { at = i.to_i64(); break }
+    }
+    let mut_end: u64 = lines.len()
+    if at >= 0i64 {
+        let start: u64 = at.to_u64() + 1u64
+        for i in start..lines.len() {
+            if lines[i].len == 0u64 { mut_end = i; break }
+        }
+    }
+    let sec_at: i64 = if at < 0i64 { -1i64 } else { 0i64 }
+    (lines, sec_at, mut_end)
+}
+
+pub fn with_capabilities(panel: str, fresh: str) -> str {
+    let old: (Vec<str>, i64, u64) = cap_section(panel)
+    let now: (Vec<str>, i64, u64) = cap_section(fresh)
+    if old.1 < 0i64 || now.1 < 0i64 { return panel.clone() }
+    let out_lines: Vec<str> = []
+    for i in 0..old.1.to_u64() { out_lines.push(old.0[i].clone()) }
+    for i in now.1.to_u64()..now.2 { out_lines.push(now.0[i].clone()) }
+    for i in old.2..old.0.len() { out_lines.push(old.0[i].clone()) }
+    std.text.join(out_lines, "\n")
+}
+
+pub struct StartupParts {
+    pub version: str
+    pub profile: str
+    pub tagline: str
+    pub face: str
+    pub context: Vec<str>
+    pub skills: Vec<str>
+    pub extensions: Vec<str>
+    pub integrations: str
+}
+
+fn names(items: Vec<str>, empty: str) -> str {
+    if items.len() == 0u64 { return empty.clone() }
+    std.text.join(items, ", ")
+}
+
+pub fn startup_panel(parts: StartupParts) -> str {
+    let art: Vec<str> = mushroom_art(parts.face.clone())
+    let mid: u64 = if art.len() >= 2u64 { art.len() / 2u64 - 1u64 } else { 0u64 }
+    let beside: Vec<str> = [
+        "${render.ANSI_AMANITA}kinoko${render.ANSI_RESET} ${render.ANSI_CREAM}v${parts.version}${render.ANSI_RESET}",
+        if parts.tagline.len > 0u64 { "${render.ANSI_DIM}${parts.tagline}${render.ANSI_RESET}" } else { "" },
+    ]
+    let lines: Vec<str> = []
+    for i in 0..art.len() {
+        let row: str = art[i].clone()
+        if i >= mid && i < mid + beside.len() && beside[i - mid] != "" {
+            lines.push(std.text.trim_end("${row}   ${beside[i - mid]}"))
+        } else {
+            lines.push(std.text.trim_end(row))
+        }
+    }
+    lines.push("")
+    lines.push("\u{1b}[38;5;214m[Capabilities]\u{1b}[0m")
+    lines.push("  Profile: ${if parts.profile != "" { "${render.ANSI_CREAM}${parts.profile}${render.ANSI_RESET}" } else { "none (/profile)" }}")
+    lines.push("  Context: ${names(parts.context, "none")}")
+    lines.push("  Skills: ${names(parts.skills, "none")}")
+    lines.push("  Extensions: ${names(parts.extensions, "none")}")
+    lines.push("  Integrations: ${if parts.integrations != "" { parts.integrations } else { "none (/integrations)" }}")
+    lines.push("")
+    lines.push("Kinoko can inspect and change this project. Ask it to work on a coding task.")
+    std.text.join(lines, "\n")
+}
+
+pub fn farewell(session_id: str, empty: bool, backend_memory: bool) -> str {
+    if empty || backend_memory { return "" }
+    "\n${render.ANSI_DIM}resume this session with${render.ANSI_RESET}  ${render.ANSI_CREAM}kinoko --session ${session_id}${render.ANSI_RESET}\n"
+}

@@ -1,0 +1,342 @@
+namespace store.session_tests;
+
+test "DB sessions: create, append, reload, model, head, compaction, search and routing" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { sql.sqlite.Memory } {
+            let _ = kinoko_db.apply_schema(1_700_000_000_000i64)?
+            let loc: store.session.SessionScope = mk_scope("/dbhome", "/work/demo", "initial-model")
+            let s: store.session.Session = store.session.Session.create_db(loc, "dbs1", 100i64)?
+            assert s.backend == store.session.SessionBackend.Db
+            assert s.path == "kdb://dbs1"
+            assert store.session.Session.is_empty(s)
+
+            let a: core.Message = store.session.Session.append_db(mut s, msg("m1", core.Role.User, "Use helix editor for Rust projects"), .Some(110i64))?
+            assert a.parent_id is .None
+            let b: core.Message = store.session.Session.append_db(mut s, msg("m2", core.Role.Assistant, "Helix is configured in languages.toml"), .Some(120i64))?
+            assert b.parent_id == .Some("m1")
+            assert store.session.Session.message_count(s) == 2u64
+
+            let loaded: store.session.Session = store.session.Session.load_db("dbs1")?
+            assert ids(store.session.Session.history(loaded)) == ["m1", "m2"]
+            assert store.session.Session.active_branch(loaded).len() == 2u64
+            assert loaded.head == .Some("m2")
+            assert loaded.meta.id == "dbs1" && loaded.meta.cwd == "/work/demo" && loaded.meta.model == "initial-model"
+
+            let _ = store.session.Session.set_model_db(mut loaded, core.SessionModel { model: "other", base_url: "http://localhost:8000/v1", context_window: .Some(32768u64) })? 
+            let _ = store.session.Session.set_head_db(mut loaded, "m1")?
+            let _ = store.session.Session.append_db(mut loaded, msg("m3", core.Role.Assistant, "alt answer"), .None)?
+            let _ = store.session.Session.mark_compaction_db(mut loaded, msg("sum1", core.Role.Assistant, "summary text"), "m1")?
+
+            let again: store.session.Session = store.session.Session.load_db("dbs1")?
+            assert store.session.Session.compactions(again) == 1u64
+            if store.session.Session.model(again) is .Some(m) {
+                assert m.model == "other" && m.context_window == .Some(32768u64)
+            } else { assert false }
+            assert ids(store.session.Session.view(again)).len() > 0u64
+
+            let found: Option<str> = store.session.find_db_session("/work/demo", "dbs")?
+            assert found == .Some("kdb://dbs1")
+            assert store.session.find_db_session("/other", "dbs1")? is .None
+            assert store.session.latest_db_session("/work/demo")? == .Some("kdb://dbs1")
+            let hits: Vec<kinoko_db.SessionSearchHit> = store.session.search_db_sessions("helix", .Some("/work/demo"), 10i64)?
+            assert hits.len() == 2u64
+            let none: Vec<kinoko_db.SessionSearchHit> = store.session.search_db_sessions("", .Some("/work/demo"), 10i64)?
+            assert none.len() == 0u64
+
+            let listed: Vec<kinoko_db.SessionRecord> = store.session.list_db_sessions(kinoko_db.ListSessionsOptions {
+                cwd: .Some("/work/demo"), project_id: .None, include_empty: false, limit: 10i64, offset: 0i64,
+            })?
+            assert listed.len() == 1u64
+
+            let opened: store.session.Session = store.session.Session.open_db(loc, "dbs1", 200i64)?
+            assert opened.meta.id == "dbs1"
+            let fresh: store.session.Session = store.session.Session.open_db(loc, "dbs2", 300i64)?
+            assert fresh.meta.id == "dbs2" && fresh.meta.created == 300i64
+            assert store.session.Session.delete_if_empty_db(mut fresh)?
+
+            let empty_db: store.session.Session = store.session.Session.create_db(loc, "dbs3", 400i64)?
+            assert store.session.Session.delete_if_empty_db(mut empty_db)?
+            let nonempty_db: store.session.Session = store.session.Session.create_db(loc, "dbs4", 500i64)?
+            let _ = store.session.Session.append_db(mut nonempty_db, msg("x1", core.Role.User, "keep"), .None)?
+            assert !store.session.Session.delete_if_empty_db(mut nonempty_db)?
+        }
+    }
+}
+
+test "DB migration of a JSONL session keeps messages, images, tool calls, compaction and model" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { sql.sqlite.Memory } {
+            let _ = kinoko_db.apply_schema(1_700_000_000_000i64)?
+            let s: store.session.Session = store.session.Session.create(mk_scope("/home", "/proj", "m"), "js1", 1000i64)?
+            let m1: core.Message = msg("m1", core.Role.User, "hello world")
+            let _ = store.session.Session.append(mut s, m1, .Some(10i64))?
+            let args: std.json.Value = core.jsonx.parse("{\"path\":\"a.txt\"}")?
+            let rich: core.Message = core.Message {
+                id: "m2",
+                role: core.Role.Assistant,
+                content: "see image",
+                thinking: .Some("think"),
+                tool_calls: [core.ToolCall { id: "c1", name: "read", args }],
+                images: [core.Image { mime: "image/png", data: "abc" }],
+                stop: .Some(core.StopReason.End),
+                usage: .Some(core.Usage { input: 1u64, output: 2u64 }),
+            }
+            let _ = store.session.Session.append(mut s, rich, .Some(20i64))?
+            let _ = store.session.Session.set_model(mut s, core.SessionModel { model: "next", base_url: "http://local", context_window: .Some(8080u64) })?
+            let _ = store.session.Session.mark_compaction(mut s, msg("sum", core.Role.Assistant, "compacted"), "m1")?
+            let _ = store.session.Session.set_head(mut s, "sum")?
+
+            let synced: store.session.SyncSessionResult = store.session.Session.sync_to_db(s)?
+            assert synced.session_id == "js1" && synced.created && synced.messages_synced == 3u64
+            let again: store.session.SyncSessionResult = store.session.Session.sync_to_db(s)?
+            assert !again.created && again.messages_synced == 0u64
+
+            let loaded: store.session.Session = store.session.Session.load_db("js1")?
+            assert store.session.Session.message_count(loaded) == 3u64
+            assert store.session.Session.compactions(loaded) == 1u64
+            assert loaded.head == .Some("sum")
+            let hist: Vec<core.Message> = store.session.Session.history(loaded)
+            assert hist.len() == 3u64
+            let rich_loaded: core.Message = hist[1]
+            assert rich_loaded.thinking == .Some("think")
+            assert rich_loaded.tool_calls.len() == 1u64 && rich_loaded.tool_calls[0].id == "c1"
+            assert rich_loaded.images.len() == 1u64 && rich_loaded.images[0].mime == "image/png"
+            assert rich_loaded.stop == .Some(core.StopReason.End)
+            if rich_loaded.usage is .Some(u) { assert u.input == 1u64 && u.output == 2u64 } else { assert false }
+            if store.session.Session.model(loaded) is .Some(m) {
+                assert m.model == "next" && m.context_window == .Some(8080u64)
+            } else { assert false }
+        }
+    }
+}
+
+test "DB route private-pq: create, append, compact, model, reload, find/latest, no JSONL" (seed: u64) {
+    let _ = seed
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store-dbroute-pq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home: str = std.r#test.TempDir.join(dir, "home")?
+        let cwd: str = std.r#test.TempDir.join(dir, "proj")?
+        std.sys.Fs.make_dir_all(home.clone())?
+        std.sys.Fs.make_dir_all(cwd.clone())?
+        let route: store.session.SessionRouteOptions = store.session.SessionRouteOptions {
+            store: .Auto, ephemeral: false,
+            db: store.session.SessionDbOptions { has_db: false, native_db: true, db_path: .None, db_mode: .None, env_db: true },
+        }
+        let loc: store.session.SessionScope = mk_scope(home.clone(), cwd.clone(), "m")
+        let s: store.session.Session = store.session.Session.create_db_route(loc.clone(), "route-pq-1", 1000i64, route.clone())?
+        assert s.backend == store.session.SessionBackend.Db
+        assert s.path == "kdb://route-pq-1"
+        let expected_kdb: str = std.path.join(std.path.join(home.clone(), ".kinoko"), "kinoko.kdb")
+        assert s.db_path == .Some(expected_kdb.clone())
+        assert s.db_mode == "private-pq"
+        let _ = store.session.Session.append(mut s, msg("m1", core.Role.User, "hello route"), .Some(10i64))?
+        let _ = store.session.Session.append(mut s, msg("m2", core.Role.Assistant, "world route"), .Some(20i64))?
+        let _ = store.session.Session.set_model(mut s, core.SessionModel { model: "next", base_url: "http://local", context_window: .Some(4096u64) })?
+        let _ = store.session.Session.mark_compaction(mut s, msg("sum1", core.Role.Assistant, "summary route"), "m1")?
+        let _ = store.session.Session.set_head(mut s, "m2")?
+        assert ids(store.session.Session.active_branch(s)) == ["m1", "m2"]
+        let _ = store.session.Session.set_head(mut s, "sum1")?
+
+        let loaded: store.session.Session = store.session.Session.load_db_route("route-pq", loc.clone(), route.clone())?
+        assert loaded.meta.id == "route-pq-1" && loaded.meta.cwd == cwd && loaded.meta.model == "m"
+        let loaded_ref: store.session.Session = store.session.Session.load_db_route("kdb://route-pq-1", loc.clone(), route.clone())?
+        assert loaded_ref.meta.id == "route-pq-1"
+        assert ids(store.session.Session.history(loaded)) == ["m1", "m2", "sum1"]
+        assert ids(store.session.Session.view(loaded)) == ["sum1", "m1", "m2"]
+        assert store.session.Session.compactions(loaded) == 1u64
+        if store.session.Session.model(loaded) is .Some(m) {
+            assert m.model == "next" && m.base_url == "http://local" && m.context_window == .Some(4096u64)
+        } else { assert false }
+
+        assert store.session.find_db_session_route(cwd.clone(), "route-pq", home.clone(), route.clone()) == .Some("kdb://route-pq-1")
+        assert store.session.find_db_session_route("/other/dir", "route-pq-1", home.clone(), route.clone()) is .None
+        assert store.session.latest_db_session_route(cwd.clone(), home.clone(), route.clone()) == .Some("kdb://route-pq-1")
+        assert std.sys.Fs.exists(expected_kdb)?
+        let raw: Vec<u8> = std.sys.Fs.read(expected_kdb)?
+        assert raw.len() > 1344u64 && raw[0..4] == b"KBDB"
+        assert std.bytes.find(raw.view_of(), 0u64, raw.len(), b"hello route") == raw.len()
+        assert !std.sys.Fs.exists(std.path.join(std.path.join(home.clone(), ".kinoko"), "sessions"))?
+    }
+}
+
+test "DB route plain and ephemeral modes" (seed: u64) {
+    let _ = seed
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store-dbroute-modes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home: str = std.r#test.TempDir.join(dir, "home")?
+        let cwd: str = std.r#test.TempDir.join(dir, "proj")?
+        std.sys.Fs.make_dir_all(home.clone())?
+        std.sys.Fs.make_dir_all(cwd.clone())?
+        let loc: store.session.SessionScope = mk_scope(home.clone(), cwd.clone(), "m")
+
+        // plain SQLite mode
+        let plain: store.session.SessionRouteOptions = store.session.SessionRouteOptions {
+            store: .Auto, ephemeral: false,
+            db: store.session.SessionDbOptions { has_db: false, native_db: true, db_path: .None, db_mode: .Some("plain"), env_db: false },
+        }
+        let s: store.session.Session = store.session.Session.create_db_route(loc.clone(), "route-plain-1", 100i64, plain.clone())?
+        assert s.db_mode == "plain"
+        let _ = store.session.Session.append(mut s, msg("pm1", core.Role.User, "plain text"), .None)?
+        let _ = store.session.Session.mark_compaction(mut s, msg("psum", core.Role.Assistant, "plain summary"), "pm1")?
+        let loaded: store.session.Session = store.session.Session.load_db_route("route-plain", loc.clone(), plain.clone())?
+        assert ids(store.session.Session.view(loaded)) == ["psum", "pm1"]
+        let path: str = loaded.db_path ?? ""
+        let raw: Vec<u8> = std.sys.Fs.read(path)?
+        assert raw.len() > 16u64 && raw[0..15] == b"SQLite format 3"
+        assert std.bytes.find(raw.view_of(), 0u64, raw.len(), b"plain text") != raw.len()
+
+        // ephemeral DB mode works as an in-memory session and leaves no file
+        let eph_home: str = std.r#test.TempDir.join(dir, "home-eph")?
+        let eph_cwd: str = std.r#test.TempDir.join(dir, "proj-eph")?
+        std.sys.Fs.make_dir_all(eph_home.clone())?
+        std.sys.Fs.make_dir_all(eph_cwd.clone())?
+        let eph_loc: store.session.SessionScope = mk_scope(eph_home.clone(), eph_cwd.clone(), "m")
+        let eph: store.session.SessionRouteOptions = store.session.SessionRouteOptions {
+            store: .Auto, ephemeral: true,
+            db: store.session.SessionDbOptions { has_db: false, native_db: true, db_path: .None, db_mode: .None, env_db: false },
+        }
+        assert store.session.route_backend(eph.clone()) == store.session.SessionBackend.Db
+        let es: store.session.Session = store.session.Session.create_db_route(eph_loc.clone(), "route-eph-1", 200i64, eph.clone())?
+        assert es.backend == store.session.SessionBackend.Db && es.db_mode == "ephemeral"
+        let _ = store.session.Session.append(mut es, msg("em1", core.Role.User, "ephemeral one"), .None)?
+        let _ = store.session.Session.append(mut es, msg("em2", core.Role.Assistant, "ephemeral two"), .None)?
+        let _ = store.session.Session.set_model(mut es, core.SessionModel { model: "em", base_url: "http://x", context_window: .None })?
+        let _ = store.session.Session.mark_compaction(mut es, msg("esum", core.Role.Assistant, "ephemeral summary"), "em1")?
+        assert ids(store.session.Session.view(es)) == ["esum", "em1", "em2"]
+        assert store.session.Session.model(es) is .Some(_)
+        assert !std.sys.Fs.exists(std.path.join(std.path.join(eph_home.clone(), ".kinoko"), "kinoko.kdb"))?
+        assert store.session.find_db_session_route(eph_cwd.clone(), "route-eph-1", eph_home.clone(), eph.clone()) is .None
+        let load_failed: bool = try {
+            let _ = store.session.Session.load_db_route("route-eph-1", eph_loc.clone(), eph.clone())?
+            false
+        } catch {
+            store.session.SessionError.SessionNotFound { .. } => true,
+            store.session.SessionError.BadId { .. }
+                | store.session.SessionError.BadMessage { .. }
+                | store.session.SessionError.NotASession { .. }
+                | store.session.SessionError.MissingMessage { .. }
+                | store.session.SessionError.AlreadyExists { .. }
+                | store.session.SessionError.DbUnavailable { .. } => false,
+        }
+        assert load_failed
+        let empty_eph: store.session.Session = store.session.Session.create_db_route(eph_loc.clone(), "route-eph-2", 201i64, eph.clone())?
+        assert store.session.Session.delete_if_empty(mut empty_eph)?
+    }
+}
+
+test "DB route passphrase: wrong passphrase fails, right one reloads" (seed: u64) {
+    let _ = seed
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store-dbroute-pass")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home: str = std.r#test.TempDir.join(dir, "home")?
+        let cwd: str = std.r#test.TempDir.join(dir, "proj")?
+        std.sys.Fs.make_dir_all(home.clone())?
+        std.sys.Fs.make_dir_all(cwd.clone())?
+        let loc: store.session.SessionScope = mk_scope(home.clone(), cwd.clone(), "m")
+        let route: store.session.SessionRouteOptions = store.session.SessionRouteOptions {
+            store: .Auto, ephemeral: false,
+            db: store.session.SessionDbOptions { has_db: false, native_db: true, db_path: .None, db_mode: .Some("passphrase"), env_db: false, db_passphrase: .Some("correct horse") },
+        }
+        let s: store.session.Session = store.session.Session.create_db_route(loc.clone(), "route-pass-1", 300i64, route.clone())?
+        let _ = store.session.Session.append(mut s, msg("um1", core.Role.User, "secret route"), .None)?
+        let wrong: store.session.SessionRouteOptions = store.session.SessionRouteOptions {
+            store: .Auto, ephemeral: false,
+            db: store.session.SessionDbOptions { has_db: false, native_db: true, db_path: .None, db_mode: .Some("passphrase"), env_db: false, db_passphrase: .Some("wrong horse") },
+        }
+        let wrong_failed: bool = try {
+            let _ = store.session.Session.load_db_route("route-pass-1", loc.clone(), wrong)?
+            false
+        } catch {
+            store.session.SessionError.DbUnavailable { .. } => true,
+            store.session.SessionError.BadId { .. }
+                | store.session.SessionError.BadMessage { .. }
+                | store.session.SessionError.NotASession { .. }
+                | store.session.SessionError.SessionNotFound { .. }
+                | store.session.SessionError.MissingMessage { .. }
+                | store.session.SessionError.AlreadyExists { .. } => false,
+        }
+        assert wrong_failed
+        let loaded: store.session.Session = store.session.Session.load_db_route("route-pass-1", loc.clone(), route.clone())?
+        assert ids(store.session.Session.history(loaded)) == ["um1"]
+    }
+}
+
+test "DB route lazy JSONL migration: imports this project's legacy logs, skips corrupt/other project, idempotent" (seed: u64) {
+    let _ = seed
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store-dbroute-migrate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home: str = std.r#test.TempDir.join(dir, "home")?
+        let cwd: str = std.r#test.TempDir.join(dir, "proj")?
+        let other_cwd: str = std.r#test.TempDir.join(dir, "other-proj")?
+        std.sys.Fs.make_dir_all(home.clone())?
+        std.sys.Fs.make_dir_all(cwd.clone())?
+        std.sys.Fs.make_dir_all(other_cwd.clone())?
+        let loc: store.session.SessionScope = mk_scope(home.clone(), cwd.clone(), "m")
+
+        let legacy: store.session.Session = store.session.Session.create(loc.clone(), "legacy1", 1000i64)?
+        let _ = store.session.Session.append(mut legacy, msg("m1", core.Role.User, "legacy hello"), .Some(10i64))?
+        let _ = store.session.Session.append(mut legacy, msg("m2", core.Role.Assistant, "legacy reply"), .Some(20i64))?
+        let _ = store.session.Session.set_model(mut legacy, core.SessionModel { model: "legacy-model", base_url: "http://legacy", context_window: .Some(8192u64) })?
+        let _ = store.session.Session.mark_compaction(mut legacy, msg("lsum", core.Role.Assistant, "legacy summary"), "m1")?
+
+        let partial: store.session.Session = store.session.Session.create(loc.clone(), "partial1", 800i64)?
+        let _ = store.session.Session.append(mut partial, msg("p1", core.Role.User, "partial body"), .Some(5i64))?
+        let partial_text: str = std.sys.Fs.read_text(partial.path.clone())?
+        std.sys.Fs.write_atomic(partial.path.clone(), "${partial_text}{\"type\":\"message\",\"message\":{\"id\":\"torn")?
+
+        let other: store.session.Session = store.session.Session.create(mk_scope(home.clone(), other_cwd.clone(), "m"), "other1", 900i64)?
+        let _ = store.session.Session.append(mut other, msg("o1", core.Role.User, "other project"), .None)?
+
+        let bad_path: str = std.path.join(store.session.session_dir(cwd.clone(), home.clone()), "bad.jsonl")
+        std.sys.Fs.write_atomic(bad_path, "{not json\n")?
+
+        let route: store.session.SessionRouteOptions = store.session.SessionRouteOptions {
+            store: .Auto, ephemeral: false,
+            db: store.session.SessionDbOptions { has_db: false, native_db: true, db_path: .None, db_mode: .None, env_db: true },
+        }
+        let imported: Vec<str> = store.session.migrate_project_jsonl_route(home.clone(), cwd.clone(), route.clone())
+        assert imported.len() == 2u64
+        assert imported.contains("legacy1") && imported.contains("partial1")
+        assert !imported.contains("other1") && !imported.contains("bad")
+
+        let loaded: store.session.Session = store.session.Session.load_db_route("legacy1", loc.clone(), route.clone())?
+        assert ids(store.session.Session.history(loaded)) == ["m1", "m2", "lsum"]
+        assert ids(store.session.Session.view(loaded)) == ["lsum", "m1", "m2"]
+        assert store.session.Session.compactions(loaded) == 1u64
+        assert loaded.head == .Some("lsum")
+        if store.session.Session.model(loaded) is .Some(m) {
+            assert m.model == "legacy-model" && m.base_url == "http://legacy" && m.context_window == .Some(8192u64)
+        } else { assert false }
+        let partial_loaded: store.session.Session = store.session.Session.load_db_route("partial1", loc.clone(), route.clone())?
+        assert ids(store.session.Session.history(partial_loaded)) == ["p1"]
+        assert store.session.find_db_session_route(cwd.clone(), "legacy1", home.clone(), route.clone()) == .Some("kdb://legacy1")
+        assert store.session.find_db_session_route(other_cwd.clone(), "other1", home.clone(), route.clone()) is .None
+        assert store.session.find_db_session_route(cwd.clone(), "bad", home.clone(), route.clone()) is .None
+        let other_missing: bool = try {
+            let _ = store.session.Session.load_db_route("other1", mk_scope(home.clone(), other_cwd.clone(), "m"), route.clone())?
+            false
+        } catch {
+            store.session.SessionError.SessionNotFound { .. } => true,
+            store.session.SessionError.BadId { .. }
+                | store.session.SessionError.BadMessage { .. }
+                | store.session.SessionError.NotASession { .. }
+                | store.session.SessionError.MissingMessage { .. }
+                | store.session.SessionError.AlreadyExists { .. }
+                | store.session.SessionError.DbUnavailable { .. } => false,
+        }
+        assert other_missing
+
+        let again: Vec<str> = store.session.migrate_project_jsonl_route(home.clone(), cwd.clone(), route.clone())
+        assert again.len() == 0u64
+        let loaded_again: store.session.Session = store.session.Session.load_db_route("legacy1", loc.clone(), route.clone())?
+        assert ids(store.session.Session.history(loaded_again)) == ["m1", "m2", "lsum"]
+        assert store.session.latest_db_session_route(cwd.clone(), home.clone(), route.clone()) is .Some(_)
+        assert std.sys.Fs.exists(legacy.path)? && std.sys.Fs.exists(partial.path)?
+    }
+}

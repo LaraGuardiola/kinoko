@@ -1,0 +1,302 @@
+/// How a tool call looks: yellow head, output or diff/code panel on a soft band.
+namespace tui
+
+pub const COMPACT_ROWS: u64 = 3u64
+pub const EDIT_ROWS: u64 = 12u64
+pub const WRITE_ROWS: u64 = 12u64
+
+pub fn tool_head(name: str, args: str, dot: str) -> str {
+    let suffix: str = if args == "" { "" } else { " ${render.ANSI_WHITE}${args}" }
+    "${dot}●${render.ANSI_RESET} ${render.ANSI_TOOL}${name}${render.ANSI_RESET}${suffix}${render.ANSI_RESET}"
+}
+
+pub fn pulse_level(now_ms: u64) -> f64 {
+    let step: u64 = (now_ms % 1200u64) / 100u64
+    match step {
+        0u64 => 0.0,
+        1u64 => 0.0669873,
+        2u64 => 0.25,
+        3u64 => 0.5,
+        4u64 => 0.75,
+        5u64 => 0.9330127,
+        6u64 => 1.0,
+        7u64 => 0.9330127,
+        8u64 => 0.75,
+        9u64 => 0.5,
+        10u64 => 0.25,
+        11u64 => 0.0669873,
+        _ => 0.0,
+    }
+}
+
+fn round_i64_t(x: f64) -> i64 {
+    if x >= 0.0 { (x + 0.5).to_i64() } else { (x - 0.5).to_i64() }
+}
+
+pub fn pulse_dot(level: f64) -> str {
+    let r: u64 = round_i64_t(70.0 + (255.0 - 70.0) * level).to_u64()
+    let g: u64 = round_i64_t(58.0 + (215.0 - 58.0) * level).to_u64()
+    let b: u64 = round_i64_t(22.0 + (95.0 - 22.0) * level).to_u64()
+    "\u{1b}[38;2;${r};${g};${b}m"
+}
+
+pub fn one_line(text: str, max: u64) -> str {
+    let out: str = std.text.with_capacity(text.len)
+    let space: bool = false
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            space = true
+            i += 1u64
+        } else {
+            if space && out.len > 0u64 { out.push(" ") }
+            space = false
+            let d: std.text.Decoded = std.text.decode_char(text, i)
+            let step: u64 = if d.len == 0u64 { 1u64 } else { d.len }
+            out.push(text[i..i + step])
+            i += step
+        }
+    }
+    let trimmed: str = std.text.trim(out)
+    if trimmed.len > max {
+        let keep: u64 = if max > 3u64 { max - 3u64 } else { 0u64 }
+        let at: u64 = std.text.floor_char_boundary(trimmed.clone(), keep)
+        "${trimmed[0..at]}..."
+    } else { trimmed }
+}
+
+fn plan_summary(args: std.json.Value) -> str {
+    match todos_of(args) {
+        .None => "",
+        .Some(todos) => {
+            let done: u64 = 0u64
+            let mut_now: Option<str> = .None
+            let mut_any: Option<str> = .None
+            for t in todos {
+                if t.status is .Done { done += 1u64 }
+                else {
+                    if mut_any is .None { mut_any = .Some(t.text.clone()) }
+                    if t.status is .InProgress && mut_now is .None { mut_now = .Some(t.text.clone()) }
+                }
+            }
+            let out: str = "${done}/${todos.len()} · "
+            match mut_now {
+                .Some(text) => { out.push(text.clone()) }
+                .None => match mut_any {
+                    .Some(text) => { out.push(text.clone()) }
+                    .None => out.push("all done"),
+                },
+            }
+            out
+        },
+    }
+}
+
+pub fn tool_summary(name: str, args: std.json.Value, fallback: bool) -> str {
+    let mut_main: str = ""
+    if name == "read" || name == "write" || name == "edit" {
+        mut_main = core.jsonx.object_get_str(args.clone(), "path") ?? ""
+    } else if name == "bash" {
+        let c: str = core.jsonx.object_get_str(args.clone(), "command") ?? ""
+        let cc: str = core.jsonx.object_get_str(args.clone(), "cmd") ?? ""
+        mut_main = if c != "" { c } else { cc }
+    } else if name == "search" {
+        let pat: str = core.jsonx.object_get_str(args.clone(), "pattern") ?? ""
+        let path: str = core.jsonx.object_get_str(args.clone(), "path") ?? ""
+        if pat != "" && path != "" { mut_main = "${pat} in ${path}" }
+        else if pat != "" { mut_main = pat }
+        else { mut_main = path }
+    } else if name == "web_search" {
+        mut_main = core.jsonx.object_get_str(args.clone(), "query") ?? ""
+    } else if name == "web_fetch" {
+        mut_main = core.jsonx.object_get_str(args.clone(), "url") ?? ""
+    } else if name == TODO_TOOL {
+        mut_main = plan_summary(args.clone())
+    }
+    if mut_main == "" && !fallback { return "" }
+    let body: str = if mut_main == "" { core.jsonx.stringify(args) } else { mut_main }
+    one_line(body, 100u64)
+}
+
+pub fn tool_failed(output: str) -> bool {
+    if output.starts_with("ERROR:") { return true }
+    let trimmed: str = std.text.trim_end(output)
+    if trimmed.ends_with("]") && trimmed.len > 0u64 {
+        let open: i64 = -1i64
+        for i in 0..trimmed.len {
+            if trimmed.byte(i) == 91u8 { open = i.to_i64() }
+        }
+        if open >= 0i64 {
+            let at: u64 = open.to_u64()
+            if at > 0u64 && trimmed.byte(at - 1u64) == 10u8 {
+                let inner: str = trimmed[at + 1u64..trimmed.len - 1u64].clone()
+                if inner.starts_with("exit code ") || inner.starts_with("timed out after ") { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn lang_of_path(path: str) -> str {
+    let base: str = path.clone()
+    let sep: i64 = -1i64
+    for i in 0..path.len {
+        let b: u8 = path.byte(i)
+        if b == 47u8 || b == 92u8 { sep = i.to_i64() }
+    }
+    if sep >= 0i64 { base = path[(sep + 1i64).to_u64()..path.len].clone() }
+    let low: str = std.text.ascii_lower_str(base.clone())
+    if low == "dockerfile" { return "dockerfile" }
+    let dot: i64 = -1i64
+    for i in 0..base.len { if base.byte(i) == 46u8 { dot = i.to_i64() } }
+    if dot > 0i64 { low[(dot + 1i64).to_u64()..low.len].clone() } else { "" }
+}
+
+fn printable(row: str) -> str {
+    // CR: keep what follows the last CR (progress bars), then strip control chars/escapes.
+    let chosen: str = row.clone()
+    let last_cr: u64 = 0u64
+    let has_cr: bool = false
+    for i in 0..row.len {
+        if row.byte(i) == 13u8 && i + 1u64 < row.len {
+            last_cr = i + 1u64
+            has_cr = true
+        }
+    }
+    if has_cr { chosen = row[last_cr..row.len].clone() }
+    let out: str = std.text.with_capacity(chosen.len)
+    let i: u64 = 0u64
+    while i < chosen.len {
+        let b: u8 = chosen.byte(i)
+        if b == 27u8 && i + 1u64 < chosen.len && chosen.byte(i + 1u64) == 91u8 {
+            let mut_end: u64 = i + 2u64
+            while mut_end < chosen.len {
+                let c: u8 = chosen.byte(mut_end)
+                if c >= 64u8 && c <= 126u8 { mut_end += 1u64; break }
+                mut_end += 1u64
+            }
+            let seq: str = chosen[i..mut_end].clone()
+            if seq.ends_with("m") { out.push(seq) }
+            i = mut_end
+        } else if b == 9u8 {
+            out.push("  ")
+            i += 1u64
+        } else if b < 32u8 || b == 127u8 {
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(chosen, i)
+            let step: u64 = if d.len == 0u64 { 1u64 } else { d.len }
+            out.push(chosen[i..i + step])
+            i += step
+        }
+    }
+    out
+}
+
+fn band(rows: Vec<str>, bg: str, inner: u64) -> str {
+    let out: str = ""
+    for i in 0..rows.len() {
+        if i > 0u64 { out.push("\n") }
+        let row: str = rows[i].clone()
+        let with_bg: str = std.text.replace(row, render.ANSI_RESET, "${render.ANSI_RESET}${bg}")
+        let len: u64 = render.visible_length(row)
+        let pad: u64 = if inner > len { inner - len } else { 0u64 }
+        out.push("${bg} ${with_bg}")
+        for _p in 0..pad { out.push(" ") }
+        out.push(" ${render.ANSI_RESET}")
+    }
+    out
+}
+
+pub fn tool_block(tool: ToolView, full: bool, width: u64) -> str {
+    let head: str = tool_head(tool.name.clone(), tool.args.clone(), render.ANSI_TOOL_DOT)
+    if tool.aborted { return "${head} ${render.ANSI_DIM}aborted${render.ANSI_RESET}" }
+    if tool.diff is .Some(diff) { return edit_block(tool.clone(), diff.clone(), full, width) }
+    if tool.code is .Some(code) { return write_block(tool.clone(), code.clone(), full, width) }
+    let all: Vec<str> = strip_trailing_blank(tool.output.clone()).split("\n")
+    let shown: Vec<str> = if full { all.clone() } else { all.slice(0u64, std.num.min<u64>(COMPACT_ROWS, all.len())) }
+    let inner: u64 = if width > 4u64 { width - 4u64 } else { 3u64 }
+    let inner: u64 = if inner < 3u64 { 3u64 } else { inner }
+    let rows: Vec<str> = [""]
+    for r in render.wrap_ansi(head, inner) { rows.push(r.clone()) }
+    for row in shown {
+        for r in render.wrap_ansi(printable(row), inner - 2u64) { rows.push("  ${r}") }
+    }
+    if all.len() > shown.len() {
+        rows.push("  ${render.ANSI_DIM}… ${all.len() - shown.len()} more lines (click to expand)${render.ANSI_RESET}")
+    }
+    rows.push("")
+    let bg: str = if tool_failed(tool.output.clone()) { render.ANSI_BG_ERR } else { render.ANSI_BG_OK }
+    band(rows, bg, inner)
+}
+
+fn strip_trailing_blank(text: str) -> str {
+    let s: str = text.clone()
+    while s.len > 0u64 && s.byte(s.len - 1u64) == 10u8 { s = s[0..s.len - 1u64].clone() }
+    s
+}
+
+fn edit_block(tool: ToolView, diff: str, full: bool, width: u64) -> str {
+    let all: Vec<str> = diff.split("\n")
+    let shown: Vec<str> = if full { all.clone() } else { all.slice(0u64, std.num.min<u64>(EDIT_ROWS, all.len())) }
+    let st: render.DiffStat = render.diff_stat(diff.clone())
+    let stat: str = "${render.SYNTAX_ADDED}+${st.added}${render.ANSI_RESET} ${render.SYNTAX_REMOVED}−${st.removed}${render.ANSI_RESET}"
+    let head: str = "${tool_head(tool.name.clone(), tool.args.clone(), render.ANSI_TOOL_DOT)} ${stat}"
+    let opts: render.CodeOptions = render.CodeOptions {
+        lang: "diff",
+        width: if width > 14u64 { width - 2u64 } else { 12u64 },
+        color: true,
+        split: width >= render.SPLIT_DIFF_MIN,
+        line_numbers: true,
+        fold: .None,
+    }
+    let panel: Vec<str> = render.code_block(shown.view_of(), opts)
+    let out: str = ""
+    for r in render.wrap_ansi(head, if width > 2u64 { width - 2u64 } else { 1u64 }) { out.push(r.clone()); out.push("\n") }
+    for r in panel { out.push(r.clone()); out.push("\n") }
+    if all.len() > shown.len() {
+        out.push("${render.ANSI_DIM}… ${all.len() - shown.len()} more lines (click to expand)${render.ANSI_RESET}")
+    } else {
+        if out.ends_with("\n") { out = out[0..out.len - 1u64].clone() }
+    }
+    out
+}
+
+fn write_block(tool: ToolView, code: str, full: bool, width: u64) -> str {
+    let clean: str = strip_trailing_blank(std.text.replace(code, "\r\n", "\n"))
+    let all: Vec<str> = clean.split("\n")
+    let shown: Vec<str> = if full { all.clone() } else { all.slice(0u64, std.num.min<u64>(WRITE_ROWS, all.len())) }
+    let head: str = "${tool_head(tool.name.clone(), tool.args.clone(), render.ANSI_TOOL_DOT)} ${render.SYNTAX_ADDED}+${all.len()}${render.ANSI_RESET}"
+    let opts: render.CodeOptions = render.CodeOptions {
+        lang: lang_of_path(tool.args.clone()),
+        width: if width > 14u64 { width - 2u64 } else { 12u64 },
+        color: true,
+        split: false,
+        line_numbers: true,
+        fold: .None,
+    }
+    let panel: Vec<str> = render.code_block(shown.view_of(), opts)
+    let out: str = ""
+    for r in render.wrap_ansi(head, if width > 2u64 { width - 2u64 } else { 1u64 }) { out.push(r.clone()); out.push("\n") }
+    for r in panel { out.push(r.clone()); out.push("\n") }
+    if all.len() > shown.len() {
+        out.push("${render.ANSI_DIM}… ${all.len() - shown.len()} more lines (click to expand)${render.ANSI_RESET}")
+    } else {
+        if out.ends_with("\n") { out = out[0..out.len - 1u64].clone() }
+    }
+    out
+}
+
+pub fn error_block(detail: str, width: u64) -> str {
+    let inner: u64 = if width > 4u64 { width - 4u64 } else { 3u64 }
+    let inner: u64 = if inner < 3u64 { 3u64 } else { inner }
+    let head: str = "${render.ANSI_AMANITA}●${render.ANSI_RESET} ${render.ANSI_BOLD}Stopped${render.ANSI_RESET}"
+    let rows: Vec<str> = [""]
+    for r in render.wrap_ansi(head, inner) { rows.push(r.clone()) }
+    for row in detail.split("\n") {
+        for r in render.wrap_ansi(row.clone(), inner - 2u64) { rows.push("  ${r}") }
+    }
+    rows.push("")
+    band(rows, render.ANSI_BG_ERR, inner)
+}

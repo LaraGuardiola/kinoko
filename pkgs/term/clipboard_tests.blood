@@ -1,0 +1,28 @@
+namespace kterm;
+
+test "OSC 52 carries UTF-8 text in base64" {
+    assert osc52("añade ⧉") == "\u{1b}]52;c;YcOxYWRlIOKniQ==\u{07}"
+    assert osc52("x") == "\u{1b}]52;c;eA==\u{07}"
+}
+
+test "copy plan: OSC52 always, wl-copy on Wayland, xclip on X11, neither without either" {
+    let way: CopyPlan = copy_plan("x", true, false)
+    assert way.osc52 == osc52("x")
+    assert way.tool_args.len() == 1u64 && way.tool_args[0] == "wl-copy"
+    let x11: CopyPlan = copy_plan("x", false, true)
+    assert x11.tool_args.len() == 3u64 && x11.tool_args[0] == "xclip"
+    assert x11.tool_args[1] == "-selection" && x11.tool_args[2] == "clipboard"
+    let none: CopyPlan = copy_plan("x", false, false)
+    assert none.tool_args.len() == 0u64 && none.osc52 == osc52("x")
+}
+
+test "copy_text_with runs the selected tool and reports whether it took text" {
+    let wrong: str = "y"
+    let r: CopyResult = copy_text_with("x", true, false, { args, input =>
+        args.len() == 1u64 && args[0] == "wl-copy" && input == "x"
+    })
+    assert r.took && r.osc52 == osc52("x")
+    let r2: CopyResult = copy_text_with("x", false, false, { _args, _input => false })
+    assert !r2.took && r2.osc52 == osc52("x")
+    let _ = wrong
+}

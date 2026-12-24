@@ -1,0 +1,2528 @@
+/// Concrete root wiring for the Kinoko TUI: `TuiHost.Kinoko` (Agent + store + catalogs +
+/// extensions + shell + clipboard + metrics + files + capabilities), `TuiHub.Kinoko` (the Unix
+/// socket link to `kinoko serve`, polled from `TuiHost.poll_events`), `ExtUiHost.Kinoko`
+/// (extension actions queued to the host worker) and `CommandActions.Tui` (slash commands from
+/// the phone / RPC).
+///
+/// Main builds a `HostConfig` with its live agent/jobs handles and session data, then calls
+/// `host_run_tui` (which creates the state with `host_state_new`, provides the layers, runs a
+/// worker task in a scope alongside `tui.run_tui`, stops/joins the worker and releases the state).
+/// A caller that runs its own scope can instead call `host_state_new`, provide the layers with
+/// `host_state_share`, fork `host_worker_loop`, then call `host_worker_stop` and
+/// `host_state_release`.
+namespace kinoko;
+
+pub struct HostConfig {
+    pub agent: std.sync.Shared<std.sync.Mutex<agent.AgentState>>
+    pub jobs: std.sync.Shared<std.sync.Mutex<agent.JobsState>>
+    pub session: Option<store.session.Session>
+    pub cwd: str
+    pub home: str
+    pub model: str
+    pub endpoint: str
+    pub context_window: u64
+    pub budgets: bool = false
+    pub thinking_name: Option<str> = .None
+    pub profile: Option<store.Profile> = .None
+    pub extensions: Option<Catalog> = .None
+    pub skills: Option<Catalog> = .None
+    pub loaded_extensions: Vec<str> = []
+    pub context: Vec<agent.ContextFile> = []
+    pub skills_entries: Vec<agent.SkillEntry> = []
+    pub version: str = "0.7.1"
+    pub route: store.session.SessionRouteOptions = store.session.SessionRouteOptions {}
+    pub no_model: bool = false
+    pub configured: Option<core.SavedModel> = .None
+    pub saved: Vec<core.SavedModel> = []
+    pub resumed: bool = false
+    pub link_hub: bool = true
+    pub link_socket: str = ""
+}
+
+pub fn host_config_new(
+    move agent_handle: std.sync.Shared<std.sync.Mutex<agent.AgentState>>,
+    move jobs_handle: std.sync.Shared<std.sync.Mutex<agent.JobsState>>,
+    session: Option<store.session.Session>,
+    cwd: str,
+    home: str,
+    model: str,
+    endpoint: str,
+    context_window: u64,
+) -> HostConfig {
+    HostConfig {
+        agent: move agent_handle,
+        jobs: move jobs_handle,
+        session: session.clone(),
+        cwd: cwd.clone(),
+        home: home.clone(),
+        model: model.clone(),
+        endpoint: endpoint.clone(),
+        context_window,
+    }
+}
+
+pub enum HostWork {
+    Prompt { text: str, images: Vec<core.Image> }
+    Compact
+    ExtSend { text: str, as_mode: str }
+    CatalogLoad { kind: tui.CatalogKind }
+}
+
+pub struct HostState {
+    pub agent: std.sync.Shared<std.sync.Mutex<agent.AgentState>>
+    pub jobs: std.sync.Shared<std.sync.Mutex<agent.JobsState>>
+    pub session: Option<store.session.Session>
+    pub cwd: str
+    pub home: str
+    pub model: str
+    pub endpoint: str
+    pub context_window: u64
+    pub budgets: bool
+    pub thinking_name: Option<str>
+    pub profile: Option<store.Profile>
+    pub extensions: Option<Catalog>
+    pub skills: Option<Catalog>
+    pub loaded_extensions: Vec<str>
+    pub context: Vec<agent.ContextFile>
+    pub skills_entries: Vec<agent.SkillEntry>
+    pub version: str
+    pub route: store.session.SessionRouteOptions
+    pub no_model: bool
+    pub configured: Option<core.SavedModel>
+    pub saved: Vec<core.SavedModel>
+    pub resumed: bool
+    pub link_hub: bool
+    pub link_socket: str
+    pub work: Vec<HostWork> = []
+    pub worker_stop: bool = false
+    pub ext_status: Option<str> = .None
+    pub link_fd: Option<i32> = .None
+    pub link_buffer: str = ""
+    pub link_wanted: bool = false
+    pub link_next_try_ms: u64 = 0u64
+    pub link_connected: bool = false
+    pub backend_current: Option<tui.BackendStats> = .None
+    pub backend_endpoint: str = ""
+    pub backend_prev_total: Option<f64> = .None
+    pub backend_prev_at: Option<u64> = .None
+    pub backend_last_rate: Option<f64> = .None
+    pub jobs_running_last: u64 = 0u64
+    pub catalog_result: Option<tui.CatalogListing> = .None
+    pub ext_queue_seq: u64 = 0u64
+}
+
+pub fn host_state_new(move cfg: HostConfig) -> std.sync.Shared<std.sync.Mutex<HostState>> {
+    let socket: str = if cfg.link_socket.len > 0u64 {
+        cfg.link_socket.clone()
+    } else if cfg.home.len > 0u64 {
+        std.path.join(std.path.join(cfg.home.clone(), ".kinoko"), "serve.sock")
+    } else { "" }
+    let st: HostState = HostState {
+        agent: move cfg.agent,
+        jobs: move cfg.jobs,
+        session: cfg.session,
+        cwd: cfg.cwd,
+        home: cfg.home,
+        model: cfg.model,
+        endpoint: cfg.endpoint,
+        context_window: cfg.context_window,
+        budgets: cfg.budgets,
+        thinking_name: cfg.thinking_name,
+        profile: cfg.profile,
+        extensions: cfg.extensions,
+        skills: cfg.skills,
+        loaded_extensions: cfg.loaded_extensions,
+        context: cfg.context,
+        skills_entries: cfg.skills_entries,
+        version: cfg.version,
+        route: cfg.route,
+        no_model: cfg.no_model,
+        configured: cfg.configured,
+        saved: cfg.saved,
+        resumed: cfg.resumed,
+        link_hub: cfg.link_hub,
+        link_socket: socket,
+        work: [],
+        worker_stop: false,
+        ext_status: .None,
+        link_fd: .None,
+        link_buffer: "",
+        link_wanted: cfg.link_hub,
+        link_next_try_ms: 0u64,
+        link_connected: false,
+        backend_current: .None,
+        backend_endpoint: "",
+        backend_prev_total: .None,
+        backend_prev_at: .None,
+        backend_last_rate: .None,
+        jobs_running_last: 0u64,
+        catalog_result: .None,
+        ext_queue_seq: 0u64,
+    }
+    std.sync.Shared.new_mutex<HostState>(st)
+}
+
+pub fn host_state_share(state: std.sync.Shared<std.sync.Mutex<HostState>>) -> std.sync.Shared<std.sync.Mutex<HostState>> {
+    std.sync.Shared.share(state)
+}
+
+pub fn host_state_release(move state: std.sync.Shared<std.sync.Mutex<HostState>>) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with<HostState>(move state, |move st: HostState| {
+        match st.link_fd {
+            .Some(raw) => {
+                let fd: std.os.Fd = std.os.from_raw(raw)
+                let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+            },
+            .None => (),
+        }
+        match move st.session {
+            .Some(sess) => store.session.Session.close(sess),
+            .None => (),
+        }
+        std.sync.Shared.release_mutex(move st.agent)
+        std.sync.Shared.release_mutex(move st.jobs)
+    })
+}
+
+priv fn host_layer_drop(move state: std.sync.Shared<std.sync.Mutex<HostState>>) needs { std.sys.Net } {
+    host_state_release(move state)
+}
+
+pub fn host_worker_stop(state: std.sync.Shared<std.sync.Mutex<HostState>>) {
+    std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+        st.worker_stop = true
+    })
+}
+
+pub fn host_worker_abort_and_stop(state: std.sync.Shared<std.sync.Mutex<HostState>>) {
+    std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+        st.worker_stop = true
+        agent.abort(st.agent)
+    })
+}
+
+priv fn host_push_work(mut st: HostState, work: HostWork) {
+    st.work.push(work.clone())
+}
+
+priv fn host_pop_work(mut st: HostState) -> Option<HostWork> {
+    if st.work.len() == 0u64 { return .None }
+    let item: HostWork = st.work[0u64].clone()
+    let removed: bool = try { let _ = st.work.remove(0u64)?; true } catch { NotFound { .. } => false }
+    if removed { .Some(item) } else { .None }
+}
+
+priv fn host_agent_share(state: std.sync.Shared<std.sync.Mutex<HostState>>) -> std.sync.Shared<std.sync.Mutex<agent.AgentState>> {
+    std.sync.Shared.with_mutex<HostState, std.sync.Shared<std.sync.Mutex<agent.AgentState>>>(state, |mut st: HostState| -> std.sync.Shared<std.sync.Mutex<agent.AgentState>> {
+        std.sync.Shared.share(st.agent)
+    })
+}
+
+priv fn host_now_ms() -> u64 needs { std.sys.Clock } {
+    let ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    if ms < 0i64 { 0u64 } else { ms.to_u64() }
+}
+
+priv fn host_basename(path: str) -> str {
+    let start: u64 = 0u64
+    for i in 0..path.len {
+        let b: u8 = path.byte(i)
+        if b == 47u8 || b == 92u8 { start = i + 1u64 }
+    }
+    path[start..path.len].clone()
+}
+
+priv fn host_thinking_name_for(effort: Option<str>, budget: Option<i64>) -> str {
+    match effort {
+        .None => "high",
+        .Some(e) => {
+            if e == "off" { "off" }
+            else if e == "low" { "low" }
+            else if e == "medium" { "medium" }
+            else {
+                match budget {
+                    .Some(b) => if b == 0i64 { "extreme" } else { "high" },
+                    .None => "high",
+                }
+            }
+        },
+    }
+}
+
+priv fn host_save_thinking_name(st: HostState, name: str) needs { std.sys.Fs } {
+    if st.home.len == 0u64 { return }
+    let _ = try { store.config.save_thinking(st.home.clone(), name)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn host_apply_thinking(mut st: HostState, effort: Option<str>, budget: Option<i64>) needs { std.sys.Fs } {
+    let name: str = host_thinking_name_for(effort.clone(), budget)
+    agent.set_thinking(st.agent, effort, budget)
+    st.thinking_name = .Some(name.clone())
+    host_save_thinking_name(st, name)
+}
+
+priv fn host_ext_queue_path(home: str, cwd: str) -> str {
+    if home.len == 0u64 { return "" }
+    std.path.join(std.path.join(home.clone(), ".kinoko"), "ext-ui-queue-${std.hash.fnv1a(cwd.clone())}.jsonl")
+}
+
+priv fn host_ext_queue_apply(mut st: HostState, line: str) needs { ExtHost } {
+    let parsed: Option<std.json.Value> = core.jsonx.parse_opt(line)
+    let .Some(v) = parsed else { return }
+    let op: str = core.jsonx.object_get_str(v, "op") ?? ""
+    if op == "send" {
+        let text: str = core.jsonx.object_get_str(v, "text") ?? ""
+        let as_mode: str = core.jsonx.object_get_str(v, "as") ?? "prompt"
+        if !st.no_model && std.text.trim(text.clone()).len > 0u64 {
+            host_push_work(mut st, HostWork.ExtSend { text: text.clone(), as_mode: as_mode.clone() })
+        }
+    } else if op == "status" {
+        match core.jsonx.object_get(v, "text") {
+            .Some(tv) => match tv.as_str() {
+                .Some(s) => st.ext_status = .Some(s.clone()),
+                .None => st.ext_status = .None,
+            },
+            .None => st.ext_status = .None,
+        }
+    } else if op == "log" {
+        let text: str = core.jsonx.object_get_str(v, "text") ?? ""
+        if text.len > 0u64 { ExtHost.log(text) }
+    }
+}
+
+priv fn host_poll_ext_queue(mut st: HostState) needs { std.sys.Fs, ExtHost } {
+    let path: str = host_ext_queue_path(st.home.clone(), st.cwd.clone())
+    if path.len == 0u64 { return }
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return }
+    let seq: u64 = st.ext_queue_seq
+    st.ext_queue_seq = seq + 1u64
+    let moved: str = "${path}.drain-${seq}"
+    let grabbed: bool = try { std.sys.Fs.rename(path, moved.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if !grabbed { return }
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(moved.clone())?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let _ = try { std.sys.Fs.remove(moved)?; true } catch { std.sys.IoError { .. } => false }
+    let .Some(raw) = raw_opt else { return }
+    for line in std.text.split(raw, "\n") {
+        let t: str = std.text.trim(line.clone())
+        if t.len > 0u64 { host_ext_queue_apply(mut st, t) }
+    }
+}
+
+pub fn host_worker_loop(move state: std.sync.Shared<std.sync.Mutex<HostState>>) needs {
+    agent.Provider,
+    agent.ToolHost,
+    agent.Extensions,
+    agent.Events,
+    agent.UsageHook,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.tasks.Tasks,
+} {
+    loop {
+        let (stop, work_opt): (bool, Option<HostWork>) = std.sync.Shared.with_mutex<HostState, (bool, Option<HostWork>)>(
+            state,
+            |mut st: HostState| -> (bool, Option<HostWork>) {
+                if st.worker_stop { return (true, .None) }
+                let w: Option<HostWork> = host_pop_work(mut st)
+                (false, w)
+            },
+        )
+        if stop { break }
+        match work_opt {
+            .None => {
+                let _ = try { std.tasks.sleep(std.time.millis(5i64))?; true } catch { std.tasks.Cancelled { .. } => false }
+            },
+            .Some(work) => {
+                let a: std.sync.Shared<std.sync.Mutex<agent.AgentState>> = host_agent_share(state)
+                match work {
+                    .Prompt { text, images } => {
+                        let res: Result<core.RunResult, agent.AgentError> = try {
+                            Result.Ok(agent.prompt(a, text.clone(), images.clone())?)
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        match res {
+                            .Ok(_) => (),
+                            .Err(err) => match err {
+                                agent.AgentError.AlreadyRunning => {
+                                    agent.steer(a, text, images)
+                                },
+                                _ => (),
+                            },
+                        }
+                    },
+                    .Compact => {
+                        let _ = agent.compact_now(a)
+                    },
+                    .ExtSend { text, as_mode } => {
+                        if agent.agent_state(a) is agent.AgentRunState.Running {
+                            agent.steer(a, text, [])
+                            if as_mode == "steer_now" { let _ = agent.send_now(a) }
+                        } else {
+                            let _ = try { agent.prompt(a, text, [])?; true } catch {
+                                agent.AgentError.AlreadyRunning => false,
+                                agent.AgentError.Session { .. } => false,
+                                agent.AgentError.MissingClient => false,
+                            }
+                        }
+                    },
+                    .CatalogLoad { kind } => {
+                        host_worker_catalog_load(state, kind)
+                    },
+                }
+                std.sync.Shared.release_mutex(move a)
+            },
+        }
+    }
+    host_state_release(move state)
+}
+
+// ---- catalog snapshots (local first, then the repository) ----
+
+priv fn tui_catalog_entries(entries: Vec<CatalogEntry>) -> Vec<tui.CatalogEntry> {
+    let out: Vec<tui.CatalogEntry> = Vec.with_capacity(entries.len())
+    for e in entries {
+        let enabled: bool = match e.enabled { .Some(b) => b, .None => e.installed }
+        let shared: bool = match e.shared { .Some(b) => b, .None => false }
+        let here: bool = match e.here { .Some(b) => b, .None => true }
+        let platforms: Vec<str> = match e.platforms { .Some(p) => p.clone(), .None => [] }
+        out.push(tui.CatalogEntry {
+            name: e.name.clone(),
+            description: e.description.clone(),
+            installed: e.installed,
+            enabled,
+            shared,
+            here,
+            platforms,
+        })
+    }
+    out
+}
+
+priv fn host_catalog_for(st: HostState, kind: tui.CatalogKind) -> Option<Catalog> {
+    if kind is .Skills { st.skills.clone() } else { st.extensions.clone() }
+}
+
+priv fn host_publish_catalog(
+    state: std.sync.Shared<std.sync.Mutex<HostState>>,
+    kind: tui.CatalogKind,
+    repo: str,
+    entries: Vec<tui.CatalogEntry>,
+    error: str,
+    loading: bool,
+) {
+    std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+        st.catalog_result = .Some(tui.CatalogListing {
+            kind,
+            repo: repo.clone(),
+            entries: entries.clone(),
+            error: error.clone(),
+            loading,
+        })
+    })
+}
+
+priv fn host_worker_catalog_load(state: std.sync.Shared<std.sync.Mutex<HostState>>, kind: tui.CatalogKind) needs { std.sys.Fs, std.sys.Process } {
+    let cat_opt: Option<Catalog> = std.sync.Shared.with_mutex<HostState, Option<Catalog>>(state, |mut st: HostState| -> Option<Catalog> {
+        host_catalog_for(st, kind)
+    })
+    let .Some(cat) = cat_opt else {
+        host_publish_catalog(state, kind, "", [], "no catalog here", false)
+        return
+    }
+    let repo: str = cat.repo.clone()
+    let local: Vec<CatalogEntry> = Catalog.local(cat)
+    host_publish_catalog(state, kind, repo.clone(), tui_catalog_entries(local), "", true)
+    let listed: Result<Vec<CatalogEntry>, str> = Catalog.list(cat)
+    match listed {
+        .Ok(entries) => host_publish_catalog(state, kind, repo, tui_catalog_entries(entries), "", false),
+        .Err(error) => host_publish_catalog(state, kind, repo, [], error, false),
+    }
+}
+
+// ---- startup data, capabilities and TuiOptions ----
+
+priv fn host_context_names(files: Vec<agent.ContextFile>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in files { out.push(host_basename(f.path)) }
+    out
+}
+
+priv fn host_skill_names(skills: Vec<agent.SkillEntry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in skills { out.push(s.name.clone()) }
+    out
+}
+
+priv fn host_profile_line(home: str, all: Option<store.Profile>) -> (str, str, str) needs { std.sys.Fs } {
+    let p: Option<store.Profile> = match all {
+        .Some(v) => .Some(v.clone()),
+        .None => store.profiles.active_profile(home),
+    }
+    match p {
+        .None => ("", "", ""),
+        .Some(prof) => {
+            let line: str = if prof.approvals == .Some("auto") {
+                "${prof.title} · nothing asked".clone()
+            } else { prof.title.clone() }
+            (line, prof.description.clone(), prof.name.clone())
+        },
+    }
+}
+
+pub fn host_startup_parts(st: HostState) -> tui.StartupParts needs { std.sys.Fs } {
+    let (profile_line, tagline, face): (str, str, str) = host_profile_line(st.home.clone(), st.profile.clone())
+    let integ: integrations.settings.Integrations = integrations.settings.read_integrations(st.home.clone())
+    tui.StartupParts {
+        version: st.version.clone(),
+        profile: profile_line,
+        tagline,
+        face,
+        context: host_context_names(st.context.clone()),
+        skills: host_skill_names(st.skills_entries.clone()),
+        extensions: st.loaded_extensions.clone(),
+        integrations: integrations.settings.integrations_summary(integ),
+    }
+}
+
+pub fn host_capabilities_text(mut st: HostState) -> str needs { std.sys.Fs, std.sys.Env } {
+    let fresh: Vec<agent.SkillEntry> = agent.discover_skills(st.cwd.clone(), if st.home.len > 0u64 { .Some(st.home.clone()) } else { .None })
+    st.skills_entries = fresh
+    let parts: tui.StartupParts = host_startup_parts(st)
+    tui.startup_panel(parts)
+}
+
+pub fn host_intro_text(st: HostState) -> str needs { std.sys.Fs } {
+    tui.startup_panel(host_startup_parts(st))
+}
+
+pub fn host_tui_options(st: HostState) -> tui.TuiOptions needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let parts: tui.StartupParts = host_startup_parts(st)
+    let snaps: (Option<str>, Option<i64>, str) = std.sync.Shared.with_mutex<agent.AgentState, (Option<str>, Option<i64>, str)>(
+        st.agent,
+        |mut ast: agent.AgentState| -> (Option<str>, Option<i64>, str) {
+            (ast.effort.clone(), ast.budget, ast.model.clone())
+        },
+    )
+    let thinking_label: str = store.config.thinking_label(snaps.0, snaps.1)
+    let history: Vec<str> = if st.home.len > 0u64 { store.history.load_prompt_history(st.home.clone()) } else { [] }
+    let (session_id, session_path): (str, str) = match st.session {
+        .Some(s) => (store.session.Session.id(s), store.session.Session.path(s)),
+        .None => ("", ""),
+    }
+    let place: str = kterm.place_line(st.cwd.clone(), st.home.clone())
+    let fixed_base: str = match st.configured {
+        .Some(c) => c.base_url.clone(),
+        .None => "",
+    }
+    let fixed_model: str = match st.configured {
+        .Some(c) => c.model.clone(),
+        .None => "",
+    }
+    tui.TuiOptions {
+        cwd: st.cwd.clone(),
+        home: st.home.clone(),
+        model: if snaps.2.len > 0u64 { snaps.2 } else { st.model.clone() },
+        endpoint: st.endpoint.clone(),
+        context_window: st.context_window,
+        thinking_label,
+        thinking_name: st.thinking_name.clone(),
+        budgets: st.budgets,
+        no_model: st.no_model,
+        history,
+        session_id,
+        session_path,
+        place,
+        version: st.version.clone(),
+        profile: parts.profile,
+        tagline: parts.tagline,
+        face: parts.face,
+        context: parts.context,
+        skills: parts.skills,
+        extensions: parts.extensions,
+        integrations: parts.integrations,
+        viewport_rows: .None,
+        viewport_cols: .None,
+        can_add_model: true,
+        fixed_base,
+        fixed_model,
+        can_default: st.configured is .Some(_),
+        resumed: st.resumed,
+        link_hub: st.link_hub,
+        saved: st.saved.clone(),
+    }
+}
+
+// ---- HTTP: models discovery, backend metrics and Telegram ----
+
+priv fn host_http_get(url: str, api_key: str, timeout_ms: u64) -> Option<(u16, str)> needs { http.Client } {
+    let req0: http.ClientRequest = http.ClientRequest.get(url)
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: timeout_ms,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    }
+    let req1: http.ClientRequest = req0.with_timeout(timeout)
+    let req: http.ClientRequest = if api_key.len > 0u64 {
+        try { req1.clone().with_header("Authorization", "Bearer ${api_key}")? } catch {
+            http.InvalidHeader.EmptyName => req1,
+            http.InvalidHeader.BadNameByte { .. } => req1,
+            http.InvalidHeader.BadValueByte { .. } => req1,
+            http.InvalidHeader.EmptyBearerToken => req1,
+        }
+    } else { req1 }
+    let resp: http.ClientResponse = try { http.Client.execute(req)? } catch {
+        http.ClientError.Request { .. } => return .None,
+        http.ClientError.Response { .. } => return .None,
+    }
+    let text: str = try { resp.text()? } catch {
+        http.ClientError.Request { .. } => return .None,
+        http.ClientError.Response { .. } => return .None,
+    }
+    .Some((resp.status, text))
+}
+
+priv fn host_trim_trailing_slash(text: str) -> str {
+    let s: str = text.trim()
+    while s.len > 0u64 && s.ends_with("/") { s = s[0u64..s.len - 1u64].clone() }
+    s
+}
+
+priv fn host_positive_u64(m: std.json.Value, path: str) -> Option<u64> {
+    match core.jsonx.lookup(m, path) {
+        .Some(v) => {
+            if v.as_u64() is .Some(n) && n > 0u64 { return .Some(n) }
+            if v.as_f64() is .Some(f) && f > 0.0 { return .Some(f.to_u64()) }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn host_model_window(m: std.json.Value) -> Option<u64> {
+    if host_positive_u64(m, "meta.n_ctx") is .Some(v) { return .Some(v) }
+    if host_positive_u64(m, "max_model_len") is .Some(v) { return .Some(v) }
+    if host_positive_u64(m, "context_length") is .Some(v) { return .Some(v) }
+    if host_positive_u64(m, "max_context_length") is .Some(v) { return .Some(v) }
+    if host_positive_u64(m, "limit.context") is .Some(v) { return .Some(v) }
+    .None
+}
+
+priv fn host_discover_models(base_url: str, api_key: str) -> tui.DiscoverOutcome needs { http.Client } {
+    let root: str = host_trim_trailing_slash(base_url)
+    let url: str = "${root}/models"
+    let got: Option<(u16, str)> = host_http_get(url, api_key, 10_000u64)
+    let .Some((status, text)) = got else {
+        return tui.DiscoverOutcome { reachable: false, served: [] }
+    }
+    if status < 200u16 || status > 299u16 {
+        return tui.DiscoverOutcome { reachable: true, served: [] }
+    }
+    let parsed: Option<std.json.Value> = core.jsonx.parse_opt(text)
+    let .Some(root_val) = parsed else {
+        return tui.DiscoverOutcome { reachable: false, served: [] }
+    }
+    let entries: Vec<std.json.Value> = match core.jsonx.object_get(root_val, "data") {
+        .Some(d) => core.jsonx.array_elems(d) ?? [],
+        .None => [],
+    }
+    let served: Vec<tui.Served> = []
+    for m in entries {
+        match core.jsonx.object_get_str(m, "id") {
+            .Some(id) => served.push(tui.Served { id, context_window: host_model_window(m) }),
+            .None => (),
+        }
+    }
+    tui.DiscoverOutcome { reachable: true, served }
+}
+
+priv fn host_is_local_url(url: str) -> bool {
+    let s: str = std.text.lower(url.clone())
+    if s.starts_with("https://") { s = s[8u64..s.len].clone() }
+    else if s.starts_with("http://") { s = s[7u64..s.len].clone() }
+    let end: u64 = s.len
+    for i in 0..s.len {
+        let b: u8 = s.byte(i)
+        if b == 47u8 || b == 58u8 || b == 63u8 { end = i; break }
+    }
+    let host: str = s[0u64..end].clone()
+    if host == "localhost" || host == "::1" || host == "[::1]" || host == "0.0.0.0" { return true }
+    if host.starts_with("127.") || host.ends_with(".local") { return true }
+    if host.starts_with("10.") || host.starts_with("192.168.") { return true }
+    if host.starts_with("172.") {
+        let parts: Vec<str> = host.split(".")
+        if parts.len() >= 2u64 {
+            let second: u64 = std.num.parse_u64(parts[1].clone()) ?? 0u64
+            if second >= 16u64 && second <= 31u64 { return true }
+        }
+    }
+    false
+}
+
+priv fn host_http_root(base_url: str) -> str {
+    let root: str = host_trim_trailing_slash(base_url)
+    if root.ends_with("/v1") { root[0u64..root.len - 3u64].clone() } else { root }
+}
+
+priv fn host_metric_sample(st: HostState) -> Option<tui.BackendStats> needs { http.Client, std.sys.Clock } {
+    if !host_is_local_url(st.endpoint.clone()) { return .None }
+    let root: str = host_http_root(st.endpoint.clone())
+    let got: Option<(u16, str)> = host_http_get("${root}/metrics", "", 400u64)
+    let .Some((status, text)) = got else { return .None }
+    if status < 200u16 || status > 299u16 { return .None }
+    let trimmed: str = std.text.trim(text.clone())
+    let now: u64 = host_now_ms()
+    if trimmed.starts_with("{") {
+        return tui.parse_strata_json(text)
+    }
+    tui.parse_prometheus(text, now)
+}
+
+priv fn host_refresh_backend(mut st: HostState) -> Option<tui.BackendStats> needs { http.Client, std.sys.Clock } {
+    if st.backend_endpoint != st.endpoint {
+        st.backend_endpoint = st.endpoint.clone()
+        st.backend_prev_total = .None
+        st.backend_prev_at = .None
+        st.backend_last_rate = .None
+        st.backend_current = .None
+    }
+    let sample_opt: Option<tui.BackendStats> = host_metric_sample(st)
+    let .Some(sample) = sample_opt else {
+        st.backend_prev_total = .None
+        st.backend_prev_at = .None
+        st.backend_last_rate = .None
+        st.backend_current = .None
+        return .None
+    }
+    let next: tui.BackendStats = match (sample.total, sample.at) {
+        (.Some(total), .Some(at)) => {
+            let mut_next: tui.BackendStats = match (st.backend_prev_total, st.backend_prev_at) {
+                (.Some(pt), .Some(pa)) => {
+                    if total < pt { st.backend_last_rate = .None }
+                    match tui.delta_speed(pt, pa, total, at) {
+                        .Some(rate) => {
+                            st.backend_last_rate = .Some(rate)
+                            tui.BackendStats { tok_s: .Some(rate), live: true, total: .Some(total), at: .Some(at) }
+                        },
+                        .None => match st.backend_last_rate {
+                            .Some(rate) => tui.BackendStats { tok_s: .Some(rate), live: false },
+                            .None => tui.BackendStats { tok_s: sample.tok_s, live: false },
+                        },
+                    }
+                },
+                _ => tui.BackendStats { tok_s: sample.tok_s, live: false },
+            }
+            st.backend_prev_total = .Some(total)
+            st.backend_prev_at = .Some(at)
+            mut_next
+        },
+        _ => {
+            st.backend_prev_total = .None
+            st.backend_prev_at = .None
+            sample
+        },
+    }
+    st.backend_current = .Some(next)
+    .Some(next)
+}
+
+// ---- files and place ----
+
+priv fn host_resolve_dir(dir: str, cwd: str, home: str) -> str needs { std.sys.Fs } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if dir.len == 0u64 || dir == "." || dir == "./" { return cwd.clone() }
+    if dir.starts_with("~/") && home.len > 0u64 {
+        return std.path.join_in(flavor, home.clone(), dir[2u64..dir.len].clone())
+    }
+    if std.path.is_abs_in(flavor, dir) { return dir.clone() }
+    std.path.join_in(flavor, cwd.clone(), dir)
+}
+
+priv fn host_list_files(dir: str, cwd: str, home: str) -> Vec<tui.FileEntry> needs { std.sys.Fs } {
+    let full: str = host_resolve_dir(dir, cwd, home)
+    tui.list_dir(full.clone())
+}
+
+// ---- clipboard, images and shell ----
+
+priv fn host_paste_image() -> kterm.ImageResult needs { std.sys.Process, std.sys.Env } {
+    let wayland: bool = va_len(std.sys.Env.var("WAYLAND_DISPLAY")) > 0u64
+    let x11: bool = va_len(std.sys.Env.var("DISPLAY")) > 0u64
+    kterm.clipboard_image(wayland, x11)
+}
+
+priv fn va_len(v: Option<str>) -> u64 {
+    match v { .Some(s) => s.len, .None => 0u64 }
+}
+
+priv fn host_copy_text(text: str) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let wayland: bool = va_len(std.sys.Env.var("WAYLAND_DISPLAY")) > 0u64
+    let x11: bool = va_len(std.sys.Env.var("DISPLAY")) > 0u64
+    let res: kterm.CopyResult = kterm.copy_text(text, wayland, x11)
+    let _ = try { std.sys.Stdio.write_out(res.osc52)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = res.took
+}
+
+priv fn host_hand_over(st: HostState, command: str) -> i32 needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let argv: Vec<str> = user_shell_argv(command.clone())
+    if argv.len() == 0u64 { return -1i32 }
+    let cmd: std.sys.Command = std.sys.command(argv[0u64].clone())
+    for i in 1u64..argv.len() { std.sys.arg(mut cmd, argv[i].clone()) }
+    if st.cwd.len > 0u64 { std.sys.in_dir(mut cmd, st.cwd.clone()) }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+        Result.Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let child: std.sys.IoChild = match spawned {
+        .Ok(c) => c,
+        .Err(_) => return -1i32,
+    }
+    let exit_opt: Option<std.sys.Exit> = try {
+        .Some(std.sys.IoChild.wait(move child)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match exit_opt {
+        .None => -1i32,
+        .Some(exit) => match exit {
+            .Code { code } => code.to_i32(),
+            .Signal { number } => 128i32 + number.to_i32(),
+            .Unknown => 1i32,
+        },
+    }
+}
+
+// ---- link to kinoko serve (Unix socket JSONL) ----
+
+fn link_close(mut st: HostState) needs { std.sys.Net } {
+    match st.link_fd {
+        .Some(raw) => {
+            let fd: std.os.Fd = std.os.from_raw(raw)
+            let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+        },
+        .None => (),
+    }
+    st.link_fd = .None
+    st.link_buffer = ""
+    st.link_connected = false
+}
+
+priv fn host_raw_send(raw: i32, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let ok: bool = try { std.sys.Net.send(fd, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+priv fn host_raw_recv(raw: i32, mut buf: std.bytes.Bytes, max: u64) -> std.Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let res: std.Result<u64, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.recv_upto(fd, mut buf, max)?)
+    } catch {
+        e => Result.Err { error: e }
+    }
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+fn link_write(mut st: HostState, line: str) -> bool needs { std.sys.Net } {
+    let .Some(raw) = st.link_fd else { return false }
+    let wire: str = "${line}\n"
+    let ok: bool = host_raw_send(raw, wire)
+    if !ok { link_close(mut st) }
+    ok
+}
+
+fn link_try_connect(mut st: HostState) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    if !st.link_wanted || st.link_fd is .Some(_) { return st.link_fd is .Some(_) }
+    if st.link_socket.len == 0u64 { return false }
+    let now: u64 = host_now_ms()
+    if now < st.link_next_try_ms { return false }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Unix.connect(st.link_socket.clone())?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let fd: std.os.Fd = match fd_res {
+        .Ok(v) => v,
+        .Err(_) => { st.link_next_try_ms = now + 3000u64; return false },
+    }
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    let running: bool = agent.agent_state(st.agent) is agent.AgentRunState.Running
+    let sid: str = match st.session {
+        .Some(s) => store.session.Session.id(s),
+        .None => "",
+    }
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("type", core.jsonx.str_value("hello"))
+    o.push("origin", core.jsonx.str_value("terminal"))
+    o.push("pid", core.jsonx.u64_value(std.sys.Process.pid().to_u64()))
+    o.push("cwd", core.jsonx.str_value(st.cwd.clone()))
+    o.push("model", core.jsonx.str_value(agent.agent_model(st.agent)))
+    o.push("session", core.jsonx.str_value(sid))
+    o.push("running", core.jsonx.bool_value(running))
+    let hello: str = "${core.jsonx.stringify(o.finish())}\n"
+    let raw: i32 = std.os.into_raw(move fd)
+    if !host_raw_send(raw, hello) {
+        let f: std.os.Fd = std.os.from_raw(raw)
+        let _ = try { std.sys.Net.close(move f)?; true } catch { std.sys.IoError { .. } => false }
+        st.link_next_try_ms = now + 3000u64
+        return false
+    }
+    st.link_fd = .Some(raw)
+    st.link_connected = true
+    st.link_buffer = ""
+    st.link_next_try_ms = 0u64
+    true
+}
+
+priv fn host_json_reply_ok(id: Option<str>, text: str) -> str {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("type", core.jsonx.str_value("ok"))
+    match id { .Some(v) => o.push("id", core.jsonx.str_value(v)), .None => () }
+    o.push("text", core.jsonx.str_value(text))
+    core.jsonx.stringify(o.finish())
+}
+
+priv fn host_json_reply_error(id: Option<str>, detail: str) -> str {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("type", core.jsonx.str_value("error"))
+    match id { .Some(v) => o.push("id", core.jsonx.str_value(v)), .None => () }
+    o.push("detail", core.jsonx.str_value(detail))
+    core.jsonx.stringify(o.finish())
+}
+
+priv fn host_link_state_json(st: HostState) -> std.json.Value {
+    let running: bool = agent.agent_state(st.agent) is agent.AgentRunState.Running
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("running", core.jsonx.bool_value(running))
+    o.push("model", core.jsonx.str_value(agent.agent_model(st.agent)))
+    o.push("messages", core.jsonx.u64_value(agent.agent_messages(st.agent).len()))
+    match st.session {
+        .Some(s) => o.push("session", core.jsonx.str_value(store.session.Session.id(s))),
+        .None => (),
+    }
+    o.push("cwd", core.jsonx.str_value(st.cwd.clone()))
+    o.finish()
+}
+
+priv fn host_link_messages_json(st: HostState) -> std.json.Value {
+    let arr: std.json.Value = core.jsonx.array()
+    for m in agent.agent_messages(st.agent) {
+        let _ = core.jsonx.push_item(mut arr, core.message_to_json(m))
+    }
+    arr
+}
+
+priv fn host_link_parse_images(v: Option<std.json.Value>) -> Vec<core.Image> {
+    let out: Vec<core.Image> = []
+    let .Some(value) = v else { return out }
+    for item in (core.jsonx.array_elems(value) ?? []) {
+        if core.image_from_json(item) is .Some(img) { out.push(img) }
+    }
+    out
+}
+
+// ---- catalog, extensions, skills and profiles ----
+
+priv fn host_extension_path(st: HostState, name: str) -> str needs { std.sys.Fs } {
+    let ext_dir: str = std.path.join(std.path.join(st.home.clone(), ".kinoko"), "ext")
+    let folder: str = std.path.join(ext_dir.clone(), name.clone())
+    let idx: str = std.path.join(folder.clone(), "index.blood")
+    if try { std.sys.Fs.exists(idx.clone())? } catch { std.sys.IoError { .. } => false } { return idx }
+    let legacy: str = std.path.join(ext_dir, "${name}.blood")
+    if try { std.sys.Fs.exists(legacy.clone())? } catch { std.sys.IoError { .. } => false } { return legacy }
+    let main_file: str = std.path.join(folder, "main.blood")
+    main_file
+}
+
+priv fn host_skill_path(home: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let own: str = std.path.join(std.path.join(std.path.join(home.clone(), ".kinoko"), "skills"), name.clone())
+    let own_file: str = std.path.join(own, "SKILL.md")
+    if try { std.sys.Fs.exists(own_file.clone())? } catch { std.sys.IoError { .. } => false } { return .Some(own_file) }
+    let shared: str = std.path.join(std.path.join(std.path.join(home.clone(), ".agents"), "skills"), name.clone())
+    let shared_file: str = std.path.join(shared, "SKILL.md")
+    if try { std.sys.Fs.exists(shared_file.clone())? } catch { std.sys.IoError { .. } => false } { return .Some(shared_file) }
+    .None
+}
+
+priv fn host_tool_names_joined() -> str needs { ExtHost } {
+    std.text.join(ExtHost.tool_names(), ",")
+}
+
+priv fn host_apply_extension(mut st: HostState, name: str, on: bool) -> str needs {
+    ExtHost,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+} {
+    let before: str = host_tool_names_joined()
+    let how: str = if on {
+        let path: str = host_extension_path(st, name.clone())
+        match kinoko.load_one(path) {
+            .Some(err) => return "not applied: ${err}",
+            .None => {
+                if !st.loaded_extensions.contains(name.clone()) { st.loaded_extensions.push(name.clone()) }
+                "loaded"
+            },
+        }
+    } else {
+        let _ = ExtHost.unload(name.clone())
+        let next: Vec<str> = []
+        for x in st.loaded_extensions.clone() { if x != name { next.push(x.clone()) } }
+        st.loaded_extensions = next
+        "unloaded"
+    }
+    let tools_after: Vec<core.ToolSpec> = []
+    let mut_tools: Vec<core.ToolSpec> = []
+    for t in ExtHost.tools() { mut_tools.push(t.clone()) }
+    let mut_tools2: Vec<core.ToolSpec> = []
+    for t in ktools.default_specs() { mut_tools2.push(t.clone()) }
+    for t in mut_tools { mut_tools2.push(t.clone()) }
+    let _ = tools_after
+    agent.set_tools(st.agent, mut_tools2)
+    let after: str = host_tool_names_joined()
+    if after != before { "${how}; its tools change the prompt, so the next request reads it all again" } else { how }
+}
+
+priv fn host_apply_skill(mut st: HostState, name: str, on: bool, removed: bool) -> str needs {
+    std.sys.Fs,
+    std.sys.Env,
+} {
+    if on {
+        match host_skill_path(st.home.clone(), name.clone()) {
+            .Some(path) => {
+                let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch {
+                    std.sys.IoError { .. } => .None,
+                    std.Malformed { .. } => .None,
+                }
+                let .Some(text) = text_opt else { return "could not read the skill file" }
+                let fm: agent.Frontmatter = agent.frontmatter(text)
+                let meta_name: str = fm.name ?? name.clone()
+                let meta_desc: str = fm.description ?? ""
+                agent.note(st.agent, agent.skill_available_note(path, meta_name, meta_desc))
+            },
+            .None => agent.note(st.agent, agent.skill_available_note("", name.clone(), "")),
+        }
+        let fresh: Vec<agent.SkillEntry> = agent.discover_skills(st.cwd.clone(), if st.home.len > 0u64 { .Some(st.home.clone()) } else { .None })
+        st.skills_entries = fresh
+        "the model hears of it with your next message"
+    } else {
+        agent.note(st.agent, agent.skill_gone_note(name, removed))
+        let fresh: Vec<agent.SkillEntry> = agent.discover_skills(st.cwd.clone(), if st.home.len > 0u64 { .Some(st.home.clone()) } else { .None })
+        st.skills_entries = fresh
+        "the model hears of it with your next message"
+    }
+}
+
+priv fn host_catalog_apply(mut st: HostState, kind: tui.CatalogKind, name: str, action: str) -> str needs {
+    ExtHost,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+} {
+    let is_skills: bool = kind is .Skills
+    let cat_opt: Option<Catalog> = if is_skills { st.skills.clone() } else { st.extensions.clone() }
+    let .Some(cat) = cat_opt else {
+        return if is_skills { "no command /skills here" } else { "no command /extensions here" }
+    }
+    let outcome: CatalogOutcome = if action == "remove" {
+        Catalog.remove(cat, name.clone())
+    } else if action == "enable" {
+        Catalog.enable(cat, name.clone(), true)
+    } else if action == "disable" {
+        Catalog.enable(cat, name.clone(), false)
+    } else if action == "update" {
+        Catalog.install(cat, name.clone())
+    } else {
+        Catalog.install(cat, name.clone())
+    }
+    if !outcome.ok { return outcome.note }
+    let how: str = if is_skills {
+        let on: bool = action != "remove" && action != "disable"
+        host_apply_skill(mut st, name.clone(), on, action == "remove")
+    } else {
+        let on: bool = action != "remove" && action != "disable"
+        host_apply_extension(mut st, name.clone(), on)
+    }
+    if how.len > 0u64 { "${outcome.note}: ${how}" } else { outcome.note }
+}
+
+priv fn host_catalog_entries(cat: Catalog) -> Vec<CatalogEntry> needs { std.sys.Fs, std.sys.Process } {
+    match Catalog.list(cat.clone()) {
+        .Ok(list) => list,
+        .Err(_) => Catalog.local(cat),
+    }
+}
+
+priv fn host_profile_entry(e: CatalogEntry) -> store.profiles.ProfileEntry {
+    store.profiles.ProfileEntry {
+        name: e.name.clone(),
+        here: e.here != .Some(false),
+        installed: e.installed,
+        enabled: e.enabled != .Some(false),
+        shared: e.shared == .Some(true),
+    }
+}
+
+priv fn host_apply_profile_impl(mut st: HostState, name: str) -> str needs {
+    ExtHost,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+} {
+    let all: Vec<store.Profile> = store.profiles.read_profiles(st.home.clone())
+    let found: Option<store.Profile> = .None
+    let low: str = std.text.lower(name.clone())
+    for p in all.clone() {
+        if p.name == name || std.text.lower(p.title.clone()) == low { found = .Some(p.clone()) }
+    }
+    let .Some(profile) = found else { return "no profile ${name}" }
+    let ext_entries: Vec<CatalogEntry> = match st.extensions {
+        .Some(c) => host_catalog_entries(c),
+        .None => [],
+    }
+    let skill_entries: Vec<CatalogEntry> = match st.skills {
+        .Some(c) => host_catalog_entries(c),
+        .None => [],
+    }
+    let ext_plan_entries: Vec<store.profiles.ProfileEntry> = []
+    for e in ext_entries { ext_plan_entries.push(host_profile_entry(e)) }
+    let skill_plan_entries: Vec<store.profiles.ProfileEntry> = []
+    for e in skill_entries { skill_plan_entries.push(host_profile_entry(e)) }
+    let plan: store.profiles.ProfilePlan = store.profiles.plan_profile(profile.clone(), ext_plan_entries, skill_plan_entries)
+    for step in plan.steps.clone() {
+        let kind: tui.CatalogKind = if step.kind is .Skills { .Skills } else { .Extensions }
+        let _ = host_catalog_apply(mut st, kind, step.name.clone(), step.change.clone())
+    }
+    let _ = try { store.profiles.apply_profile_data(st.home.clone(), profile.clone())?; true } catch { std.sys.IoError { .. } => false }
+    match profile.thinking {
+        .Some(tn) => {
+            let tp: Option<ThinkingProfile> = .None
+            for p in thinking_profiles() { if p.name == tn { tp = .Some(p.clone()) } }
+            match tp {
+                .Some(t) => host_apply_thinking(mut st, t.effort, .Some(t.budget)),
+                .None => host_apply_thinking(mut st, .Some(tn.clone()), .None),
+            }
+        },
+        .None => (),
+    }
+    agent.set_auto_approve(st.agent, profile.approvals == .Some("auto"))
+    st.profile = .Some(profile.clone())
+    store.profiles.apply_profile_note(profile, plan)
+}
+
+// ---- sessions ----
+
+priv fn host_refresh_skills(mut st: HostState) needs { std.sys.Fs, std.sys.Env } {
+    let fresh: Vec<agent.SkillEntry> = agent.discover_skills(st.cwd.clone(), if st.home.len > 0u64 { .Some(st.home.clone()) } else { .None })
+    st.skills_entries = fresh.clone()
+    std.sync.Shared.with_mutex<agent.AgentState, ()>(st.agent, |mut ast: agent.AgentState| {
+        ast.skills = fresh.clone()
+    })
+}
+
+priv fn host_fail_session(st: HostState, note: str) -> tui.HostSession {
+    let (id, path): (str, str) = match st.session {
+        .Some(s) => (store.session.Session.id(s), store.session.Session.path(s)),
+        .None => ("", ""),
+    }
+    tui.HostSession { session_id: id, session_path: path, intro: note.clone(), messages: agent.agent_messages(st.agent) }
+}
+
+priv fn host_new_session_impl(mut st: HostState) -> tui.HostSession needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    ktools.TrackerStore,
+} {
+    if agent.agent_state(st.agent) is agent.AgentRunState.Running {
+        return host_fail_session(st, "a run is going: Esc it first, then /new")
+    }
+    let model: str = agent.agent_model(st.agent)
+    let created: Result<store.session.Session, str> = root_session_create(st.home.clone(), st.cwd.clone(), model.clone(), st.route.clone())
+    let new_sess: store.session.Session = match created {
+        .Ok(s) => s,
+        .Err(why) => return host_fail_session(st, why),
+    }
+    let new_id: str = store.session.Session.id(new_sess.clone())
+    let new_path: str = store.session.Session.path(new_sess.clone())
+    let had_messages: bool = false
+    let old_id: str = ""
+    let old: Option<store.session.Session> = std.mem.take(mut st.session)
+    match old {
+        .Some(last) => {
+            let last_empty: bool = store.session.Session.is_empty(last)
+            if last_empty {
+                let _ = try { store.session.Session.delete_if_empty(mut last.clone())?; true } catch {
+                    std.sys.IoError { .. } => false,
+                    store.session.SessionError.BadId { .. } => false,
+                    store.session.SessionError.BadMessage { .. } => false,
+                    store.session.SessionError.NotASession { .. } => false,
+                    store.session.SessionError.SessionNotFound { .. } => false,
+                    store.session.SessionError.MissingMessage { .. } => false,
+                    store.session.SessionError.AlreadyExists { .. } => false,
+                    store.session.SessionError.DbUnavailable { .. } => false,
+                }
+            } else {
+                let _ = last_empty
+            }
+            store.session.Session.close(last)
+        },
+        .None => (),
+    }
+    ktools.tracker_reset()
+    let restarted: Result<(), agent.AgentError> = try {
+        agent.restart(st.agent, .Some(new_sess.clone()))?;
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    match restarted {
+        .Ok(_) => (),
+        .Err(_) => return host_fail_session(st, "could not start the new session"),
+    }
+    st.session = .Some(new_sess)
+    st.model = model
+    host_refresh_skills(mut st)
+    let mut_intro: str = host_intro_text(st)
+    let _ = had_messages
+    let _ = old_id
+    tui.HostSession { session_id: new_id, session_path: new_path, intro: mut_intro, messages: [] }
+}
+
+priv fn host_load_session_impl(mut st: HostState, path: str) -> tui.HostSession needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    ktools.TrackerStore,
+} {
+    if agent.agent_state(st.agent) is agent.AgentRunState.Running {
+        return host_fail_session(st, "a run is going: Esc it first, then resume")
+    }
+    let loaded_opt: Option<store.session.Session> = match root_session_load(path.clone(), st.home.clone(), st.cwd.clone(), st.route.clone()) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+    let .Some(loaded) = loaded_opt else { return host_fail_session(st, "could not open session ${path}") }
+    let id: str = store.session.Session.id(loaded.clone())
+    let spath: str = store.session.Session.path(loaded.clone())
+    let old: Option<store.session.Session> = std.mem.take(mut st.session)
+    match old {
+        .Some(last) => {
+            if store.session.Session.is_empty(last) {
+                let _ = try { store.session.Session.delete_if_empty(mut last.clone())?; true } catch {
+                    std.sys.IoError { .. } => false,
+                    store.session.SessionError.BadId { .. } => false,
+                    store.session.SessionError.BadMessage { .. } => false,
+                    store.session.SessionError.NotASession { .. } => false,
+                    store.session.SessionError.SessionNotFound { .. } => false,
+                    store.session.SessionError.MissingMessage { .. } => false,
+                    store.session.SessionError.AlreadyExists { .. } => false,
+                    store.session.SessionError.DbUnavailable { .. } => false,
+                }
+            }
+            store.session.Session.close(last)
+        },
+        .None => (),
+    }
+    ktools.tracker_reset()
+    let restarted: Result<(), agent.AgentError> = try {
+        agent.restart(st.agent, .Some(loaded.clone()))?;
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err)
+    }
+    match restarted {
+        .Ok(_) => (),
+        .Err(_) => return host_fail_session(st, "could not resume session ${path}"),
+    }
+    let _ = ktools.restore_tracker(agent.agent_messages(st.agent), st.cwd.clone())
+    st.session = .Some(loaded)
+    host_refresh_skills(mut st)
+    let intro: str = host_intro_text(st)
+    let messages: Vec<core.Message> = agent.agent_messages(st.agent)
+    tui.HostSession { session_id: id, session_path: spath, intro, messages }
+}
+
+priv fn host_fork_impl(mut st: HostState) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ktools.TrackerStore } {
+    let cur_opt: Option<store.session.Session> = std.mem.take(mut st.session)
+    let .Some(mut_sess) = cur_opt else { return "fork: no session to fork" }
+    let branch: Vec<core.Message> = store.session.Session.active_branch(mut_sess)
+    if branch.len() == 0u64 {
+        st.session = .Some(mut_sess)
+        return "fork: the session is empty"
+    }
+    let head: core.Message = branch[branch.len() - 1u64]
+    let target: core.Message = if branch.len() >= 2u64 { branch[branch.len() - 2u64] } else { head }
+    if target.id == head.id {
+        st.session = .Some(mut_sess)
+        return "fork: already at the oldest message of this branch"
+    }
+    let moved: bool = try {
+        store.session.Session.set_head(mut mut_sess, target.id.clone())?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        store.session.SessionError.BadId { .. } => false,
+        store.session.SessionError.BadMessage { .. } => false,
+        store.session.SessionError.NotASession { .. } => false,
+        store.session.SessionError.SessionNotFound { .. } => false,
+        store.session.SessionError.MissingMessage { .. } => false,
+        store.session.SessionError.AlreadyExists { .. } => false,
+        store.session.SessionError.DbUnavailable { .. } => false,
+    }
+    if !moved {
+        st.session = .Some(mut_sess)
+        return "fork: could not move the session head"
+    }
+    let _ = try { agent.restart(st.agent, .Some(mut_sess.clone()))?; true } catch {
+        agent.AgentError.AlreadyRunning => false,
+        agent.AgentError.Session { .. } => false,
+        agent.AgentError.MissingClient => false,
+    }
+    ktools.tracker_reset()
+    let _ = ktools.restore_tracker(agent.agent_messages(st.agent), st.cwd.clone())
+    let len_after: u64 = if branch.len() > 0u64 { branch.len() - 1u64 } else { 0u64 }
+    let note: str = "fork: head moved from ${core.role_name(head.role)} to ${core.role_name(target.role)} (${branch.len()} -> ${len_after} messages)"
+    st.session = .Some(mut_sess)
+    note
+}
+
+// ---- GitHub-backed side changes ----
+
+priv fn host_side_changes(st: HostState) -> Option<tui.TreeState> needs { std.sys.Process, std.sys.Fs } {
+    tui.git_changes(st.cwd.clone())
+}
+
+// ---- Telegram settings helpers ----
+
+priv fn host_telegram_token(st: HostState, token: str) -> str needs { http.Client, std.sys.Fs } {
+    let tg: integrations.telegram.Telegram = integrations.telegram.Telegram.new(token.clone(), integrations.telegram.API_BASE)
+    let me_res: Result<integrations.telegram.TgUser, integrations.telegram.TelegramError> = try {
+        Result.Ok(tg.get_me(5_000u64)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match me_res {
+        .Err(e) => e.message.clone(),
+        .Ok(me) => {
+            let bot: str = me.username ?? ""
+            let saved: bool = try {
+                let _ = integrations.settings.set_telegram(st.home.clone(), |cur: Option<integrations.settings.TelegramSettings>| -> Option<integrations.settings.TelegramSettings> {
+                    let _ = cur
+                    Option.Some(integrations.settings.TelegramSettings {
+                        token: token.clone(),
+                        bot: bot.clone(),
+                        chat: .None,
+                        name: .None,
+                        notify: true,
+                        prompts: true,
+                        approvals: true,
+                        on: true,
+                    })
+                })?;
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if saved {
+                "Telegram: token saved${if bot.len > 0u64 { " (@${bot})" } else { "" }}"
+            } else {
+                "Telegram: could not save the token"
+            }
+        },
+    }
+}
+
+priv fn host_telegram_toggle(st: HostState, key: str, on: bool) needs { std.sys.Fs } {
+    let _ = try {
+        let _ = integrations.settings.set_telegram(st.home.clone(), |cur: Option<integrations.settings.TelegramSettings>| -> Option<integrations.settings.TelegramSettings> {
+            match cur {
+                .None => .None,
+                .Some(t) => {
+                    let mut_t: integrations.settings.TelegramSettings = t.clone()
+                    if key == "on" { mut_t.on = on }
+                    else if key == "notify" { mut_t.notify = on }
+                    else if key == "prompts" { mut_t.prompts = on }
+                    else if key == "approvals" { mut_t.approvals = on }
+                    Option.Some(mut_t)
+                },
+            }
+        })?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn host_telegram_disconnect(st: HostState) needs { std.sys.Fs } {
+    let _ = try {
+        let _ = integrations.settings.set_telegram(st.home.clone(), |cur: Option<integrations.settings.TelegramSettings>| -> Option<integrations.settings.TelegramSettings> {
+            let _ = cur
+            Option.None
+        })?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+// ---- hub link line handling ----
+
+priv fn host_link_result_text(text: str) -> std.json.Value {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("text", core.jsonx.str_value(text))
+    o.finish()
+}
+
+priv fn host_link_result(text: str, clear: bool, reset: bool) -> std.json.Value {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    if text.len > 0u64 { o.push("text", core.jsonx.str_value(text)) }
+    if clear { o.push("clear", core.jsonx.bool_value(true)) }
+    if reset { o.push("reset", core.jsonx.bool_value(true)) }
+    o.finish()
+}
+
+priv fn host_command_info_json(name: str, description: str, kind: str) -> std.json.Value {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("name", core.jsonx.str_value(name))
+    o.push("description", core.jsonx.str_value(description))
+    o.push("kind", core.jsonx.str_value(kind))
+    o.finish()
+}
+
+priv fn host_commands_basic_json(st: HostState) -> std.json.Value {
+    let arr: std.json.Value = core.jsonx.array()
+    let _ = st
+    let _ = core.jsonx.push_item(mut arr, host_command_info_json("new", "Start a new session: empty context, same model", "run"))
+    let _ = core.jsonx.push_item(mut arr, host_command_info_json("compact", "Summarize the history now", "run"))
+    let _ = core.jsonx.push_item(mut arr, host_command_info_json("thinking", "How much the model thinks", "list"))
+    let _ = core.jsonx.push_item(mut arr, host_command_info_json("models", "Pick the model for the next requests", "list"))
+    let _ = core.jsonx.push_item(mut arr, host_command_info_json("extensions", "Switch extensions on or off, install, update, remove", "list"))
+    let _ = core.jsonx.push_item(mut arr, host_command_info_json("skills", "Switch skills on or off, install, update, remove", "list"))
+    let _ = core.jsonx.push_item(mut arr, host_command_info_json("profile", "Switch profile: what is on, how much it thinks, what it asks", "list"))
+    let _ = core.jsonx.push_item(mut arr, host_command_info_json("jobs", "The shells running in the background: what each is doing", "list"))
+    let _ = core.jsonx.push_item(mut arr, host_command_info_json("session", "This session: id, messages, tokens", "run"))
+    let _ = core.jsonx.push_item(mut arr, host_command_info_json("clear", "Clear the view (the context stays)", "run"))
+    let _ = core.jsonx.push_item(mut arr, host_command_info_json("fork", "Move the session head back one message", "run"))
+    let _ = core.jsonx.push_item(mut arr, host_command_info_json("help", "The commands", "run"))
+    arr
+}
+
+priv fn host_link_models_result(st: HostState, text: Option<str>) -> std.json.Value needs { agent.Provider } {
+    let cur: str = agent.agent_model(st.agent)
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("title", core.jsonx.str_value("Models"))
+    match text { .Some(t) => o.push("text", core.jsonx.str_value(t)), .None => () }
+    let arr: std.json.Value = core.jsonx.array()
+    let seen: Vec<str> = []
+    for m in st.saved.clone() {
+        let desc: str = match m.label { .Some(l) => l.clone(), .None => m.base_url.clone() }
+        seen.push(m.model.clone())
+        let _ = core.jsonx.push_item(mut arr, command_item_to_json(CommandItem { name: m.model.clone(), description: desc, current: .Some(m.model == cur) }))
+    }
+    let ids: Vec<str> = agent.models(st.agent, 10_000u64)
+    for id in ids {
+        let dup: bool = false
+        for s0 in seen.clone() { if s0 == id { dup = true } }
+        if !dup {
+            let _ = core.jsonx.push_item(mut arr, command_item_to_json(CommandItem { name: id.clone(), description: "", current: .Some(id.clone() == cur) }))
+        }
+    }
+    o.push("items", arr)
+    o.finish()
+}
+
+priv fn host_link_thinking_result(st: HostState, text: Option<str>) -> std.json.Value {
+    let cur: Option<str> = st.thinking_name.clone()
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("title", core.jsonx.str_value("Thinking"))
+    match text { .Some(t) => o.push("text", core.jsonx.str_value(t)), .None => () }
+    let arr: std.json.Value = core.jsonx.array()
+    for p in thinking_profiles() {
+        let is_cur: bool = match cur {
+            .Some(c) => c == p.name,
+            .None => false,
+        }
+        let _ = core.jsonx.push_item(mut arr, command_item_to_json(CommandItem { name: p.name.clone(), description: p.description.clone(), current: .Some(is_cur) }))
+    }
+    o.push("items", arr)
+    o.finish()
+}
+
+priv fn host_link_command(mut st: HostState, name: str, arg: str) -> Result<std.json.Value, str> needs {
+    ExtHost,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Unix,
+    http.Client,
+    agent.Provider,
+    agent.ToolHost,
+    agent.Extensions,
+    agent.Events,
+    agent.UsageHook,
+    std.tasks.Tasks,
+    ktools.TrackerStore,
+} {
+    if name == "new" {
+        let info: tui.HostSession = host_new_session_impl(mut st)
+        if info.session_id.len == 0u64 || info.intro.starts_with("a run is going") || info.intro.starts_with("could not") {
+            return .Err(info.intro)
+        }
+        return .Ok(host_link_result("new session: the model starts with no history", false, true))
+    }
+    if name == "compact" {
+        if agent.agent_messages(st.agent).len() < 2u64 { return .Ok(host_link_result("nothing to compact yet", false, false)) }
+        host_push_work(mut st, HostWork.Compact)
+        return .Ok(host_link_result("compacted: the history is a summary now", false, false))
+    }
+    if name == "fork" {
+        let note: str = host_fork_impl(mut st)
+        if note.starts_with("fork: no ") || note.starts_with("fork: the ") || note.starts_with("fork: already") || note.starts_with("fork: could not") {
+            return .Err(note)
+        }
+        return .Ok(host_link_result(note, false, true))
+    }
+    if name == "thinking" {
+        let typed: str = arg.trim()
+        if typed.len > 0u64 {
+            let found: Option<ThinkingProfile> = .None
+            for p in thinking_profiles() { if p.name == typed { found = .Some(p.clone()) } }
+            let .Some(tp) = found else { return .Err("no thinking profile ${typed}") }
+            host_apply_thinking(mut st, tp.effort, .Some(tp.budget))
+            return .Ok(host_link_result_text("thinking: ${std.text.upper(tp.name)} from the next request".clone()))
+        }
+        let cur: Option<str> = st.thinking_name.clone()
+        let label: str = cur ?? ""
+        return .Ok(host_link_thinking_result(st, if label.len > 0u64 { .Some(label) } else { .None }))
+    }
+    if name == "models" {
+        let typed: str = arg.trim()
+        if typed.len > 0u64 {
+            let .Some(entry) = host_link_model_by_name(st, typed.clone()) else {
+                return .Err("no model ${typed}")
+            }
+            host_use_model_impl(mut st, entry)
+            return .Ok(host_link_result_text("model: ${typed} from the next request".clone()))
+        }
+        return .Ok(host_link_models_result(st, .None))
+    }
+    if name == "clear" {
+        return .Ok(host_link_result("cleared: the context stays", true, false))
+    }
+    if name == "profile" {
+        let typed: str = arg.trim()
+        if typed.len > 0u64 {
+            let note: str = host_apply_profile_impl(mut st, typed.clone())
+            if note.starts_with("no profile") { return .Err(note) }
+            return .Ok(host_link_result_text(note))
+        }
+        return .Ok(host_link_result_text("profiles: /profile <name>"))
+    }
+    if name == "extensions" || name == "skills" {
+        let kind: tui.CatalogKind = if name == "skills" { .Skills } else { .Extensions }
+        let words: Vec<str> = arg.trim().split_whitespace()
+        if words.len() == 2u64 {
+            let verb: str = words[0u64].clone()
+            let entry_name: str = words[1u64].clone()
+            let action: str = if verb == "on" { "enable" }
+                else if verb == "off" { "disable" }
+                else if verb == "remove" { "remove" }
+                else { "install" }
+            let note: str = host_catalog_apply(mut st, kind, entry_name, action)
+            if note.starts_with("no command") || note.starts_with("no extension") || note.starts_with("no skill") || note.starts_with("not applied") {
+                return .Err(note)
+            }
+            return .Ok(host_link_result_text(note))
+        }
+        return .Ok(host_link_result_text(if name == "skills" { "skills: /skills <on|off|install|remove> <name>" } else { "extensions: /extensions <on|off|install|remove> <name>" }))
+    }
+    if name == "session" {
+        let sid: str = match st.session { .Some(s) => store.session.Session.id(s), .None => "" }
+        let text: str = "id ${sid}\nmessages ${agent.agent_messages(st.agent).len()}\nmodel ${agent.agent_model(st.agent)}"
+        return .Ok(host_link_result_text(text))
+    }
+    if name == "jobs" {
+        let jobs_h = std.sync.Shared.share(st.jobs)
+        let list: Vec<agent.Job> = agent.jobs_list(jobs_h)
+        std.sync.Shared.release_mutex(move jobs_h)
+        let lines: Vec<str> = []
+        for j in list { lines.push("#${j.id} ${j.command}") }
+        let text: str = if lines.len() > 0u64 { std.text.join(lines, "\n") } else { "no shells yet: the model starts one with bash background: true" }
+        return .Ok(host_link_result_text(text))
+    }
+    if name == "help" {
+        return .Ok(host_link_result_text("Use the phone app or the TUI menu: /help lists keys and commands"))
+    }
+    match ExtHost.run_command(name.clone(), arg.clone()) {
+        .Some(answer) => return .Ok(host_link_result_text(answer)),
+        .None => .Err("no command /${name} here"),
+    }
+}
+
+priv fn host_link_handle_line(mut st: HostState, line: str) needs {
+    ExtHost,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Unix,
+    http.Client,
+    agent.Provider,
+    agent.ToolHost,
+    agent.Extensions,
+    agent.Events,
+    agent.UsageHook,
+    std.tasks.Tasks,
+    ktools.TrackerStore,
+} {
+    let parsed: Option<std.json.Value> = core.jsonx.parse_opt(line.clone())
+    let .Some(msg) = parsed else {
+        let _ = link_write(mut st, host_json_reply_error(.None, "not JSON"))
+        return
+    }
+    let id: Option<str> = core.jsonx.object_get_str(msg.clone(), "id")
+    let kind: str = core.jsonx.object_get_str(msg.clone(), "type") ?? ""
+    if kind == "prompt" {
+        if agent.agent_state(st.agent) is agent.AgentRunState.Running {
+            let _ = link_write(mut st, host_json_reply_error(id, "a run is in progress: use steer or follow_up"))
+            return
+        }
+        let text: str = std.text.trim(core.jsonx.object_get_str(msg.clone(), "text") ?? "")
+        if text.len == 0u64 {
+            let _ = link_write(mut st, host_json_reply_error(id, "prompt needs text"))
+            return
+        }
+        let images: Vec<core.Image> = host_link_parse_images(core.jsonx.object_get(msg, "images"))
+        let _ = link_write(mut st, host_json_reply_ok(id, "started"))
+        host_push_work(mut st, HostWork.Prompt { text, images })
+        return
+    }
+    if kind == "steer" || kind == "follow_up" {
+        if !(agent.agent_state(st.agent) is agent.AgentRunState.Running) {
+            let _ = link_write(mut st, host_json_reply_error(id, "no run in progress"))
+            return
+        }
+        let text: str = std.text.trim(core.jsonx.object_get_str(msg.clone(), "text") ?? "")
+        if text.len == 0u64 {
+            let _ = link_write(mut st, host_json_reply_error(id, if kind == "steer" { "steer needs text" } else { "follow_up needs text" }))
+            return
+        }
+        let images: Vec<core.Image> = host_link_parse_images(core.jsonx.object_get(msg, "images"))
+        if kind == "steer" {
+            agent.steer(st.agent, text, images)
+            let _ = link_write(mut st, host_json_reply_ok(id, "steering"))
+        } else {
+            agent.follow_up(st.agent, text, images)
+            let _ = link_write(mut st, host_json_reply_ok(id, "follow up queued"))
+        }
+        return
+    }
+    if kind == "abort" {
+        agent.abort(st.agent)
+        let _ = link_write(mut st, host_json_reply_ok(id, "aborting"))
+        return
+    }
+    if kind == "get_state" {
+        let o: std.json.ObjectBuilder = core.jsonx.builder()
+        o.push("type", core.jsonx.str_value("ok"))
+        match id { .Some(v) => o.push("id", core.jsonx.str_value(v)), .None => () }
+        o.push("state", host_link_state_json(st))
+        let _ = link_write(mut st, core.jsonx.stringify(o.finish()))
+        return
+    }
+    if kind == "get_messages" {
+        let o: std.json.ObjectBuilder = core.jsonx.builder()
+        o.push("type", core.jsonx.str_value("ok"))
+        match id { .Some(v) => o.push("id", core.jsonx.str_value(v)), .None => () }
+        o.push("messages", host_link_messages_json(st))
+        let _ = link_write(mut st, core.jsonx.stringify(o.finish()))
+        return
+    }
+    if kind == "approve" {
+        let req_opt: Option<str> = core.jsonx.object_get_str(msg.clone(), "request")
+        let allow_opt: Option<bool> = core.jsonx.object_get_bool(msg.clone(), "allow")
+        let .Some(request) = req_opt else {
+            let _ = link_write(mut st, host_json_reply_error(id, "approve needs request and allow"))
+            return
+        }
+        let .Some(allow) = allow_opt else {
+            let _ = link_write(mut st, host_json_reply_error(id, "approve needs request and allow"))
+            return
+        }
+        let by_raw: str = core.jsonx.object_get_str(msg.clone(), "by") ?? ""
+        let by: core.ApprovalBy = if by_raw == "telegram" { .Telegram } else if by_raw == "tui" { .Tui } else { .App }
+        let remember: bool = core.jsonx.object_get_bool(msg, "remember") ?? false
+        let settled: bool = agent.approve(st.agent, request, allow, agent.ApproveOptions { by: .Some(by), remember })
+        if settled {
+            let _ = link_write(mut st, host_json_reply_ok(id, if allow { "allowed" } else { "denied" }))
+        } else {
+            let _ = link_write(mut st, host_json_reply_error(id, "not waiting: already answered"))
+        }
+        return
+    }
+    if kind == "inspect" {
+        let raw: str = core.jsonx.object_get_str(msg, "what") ?? ""
+        let what: agent.Inspectable = if raw == "request" { .Request } else if raw == "system" { .System } else if raw == "tools" { .Tools } else {
+            let _ = link_write(mut st, host_json_reply_error(id, "inspect needs what: request, system or tools"))
+            return
+        }
+        match agent.inspect(st.agent, what) {
+            .Some(data) => {
+                let o: std.json.ObjectBuilder = core.jsonx.builder()
+                o.push("type", core.jsonx.str_value("ok"))
+                match id { .Some(v) => o.push("id", core.jsonx.str_value(v)), .None => () }
+                o.push("data", data)
+                let _ = link_write(mut st, core.jsonx.stringify(o.finish()))
+            },
+            .None => { let _ = link_write(mut st, host_json_reply_error(id, "nothing sent to the model yet")) },
+        }
+        return
+    }
+    if kind == "get_commands" {
+        let o: std.json.ObjectBuilder = core.jsonx.builder()
+        o.push("type", core.jsonx.str_value("ok"))
+        match id { .Some(v) => o.push("id", core.jsonx.str_value(v)), .None => () }
+        o.push("commands", host_commands_basic_json(st))
+        let _ = link_write(mut st, core.jsonx.stringify(o.finish()))
+        return
+    }
+    if kind == "command" {
+        let cname: str = core.jsonx.object_get_str(msg.clone(), "name") ?? ""
+        let carg: str = core.jsonx.object_get_str(msg, "arg") ?? ""
+        if agent.agent_state(st.agent) is agent.AgentRunState.Running && cname == "new" {
+            let _ = link_write(mut st, host_json_reply_error(id, "a run is going: stop it first, then /new"))
+            return
+        }
+        match host_link_command(mut st, cname.clone(), carg.clone()) {
+            .Ok(result) => {
+                let o: std.json.ObjectBuilder = core.jsonx.builder()
+                o.push("type", core.jsonx.str_value("ok"))
+                match id { .Some(v) => o.push("id", core.jsonx.str_value(v)), .None => () }
+                o.push("result", result)
+                let _ = link_write(mut st, core.jsonx.stringify(o.finish()))
+            },
+            .Err(detail) => { let _ = link_write(mut st, host_json_reply_error(id, detail)) },
+        }
+        return
+    }
+    let _ = link_write(mut st, host_json_reply_error(id, "unknown command: ${kind}"))
+}
+
+priv fn host_link_poll(mut st: HostState) needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    http.Client,
+    agent.Provider,
+    agent.ToolHost,
+    agent.Extensions,
+    agent.Events,
+    agent.UsageHook,
+    std.tasks.Tasks,
+    ExtHost,
+    ktools.TrackerStore,
+    std.sys.Random,
+} {
+    if !st.link_hub { return }
+    if st.link_fd is .None {
+        let _ = link_try_connect(mut st)
+        if st.link_fd is .None { return }
+    }
+    let .Some(raw) = st.link_fd else { return }
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let got: std.Result<u64, std.sys.IoError> = host_raw_recv(raw, mut chunk, 65_536u64)
+    match got {
+        .Err(err) => match err.kind {
+            std.sys.IoKind.WouldBlock => return,
+            _ => { link_close(mut st); return },
+        },
+        .Ok(n) => {
+            if n == 0u64 {
+                link_close(mut st)
+                return
+            }
+        },
+    }
+    let text: str = std.text.from_utf8_lossy(chunk.view_of())
+    st.link_buffer.push(text)
+    let keep: bool = true
+    while keep {
+        let nl: Option<u64> = try { .Some(st.link_buffer.find("\n")?) } catch { NotFound { .. } => .None }
+        match nl {
+            .None => break,
+            .Some(at) => {
+                let line: str = std.text.trim(st.link_buffer[0u64..at].clone())
+                st.link_buffer = st.link_buffer[at + 1u64..st.link_buffer.len].clone()
+                if line.len > 0u64 { host_link_handle_line(mut st, line) }
+                if st.link_fd is .None { break }
+            },
+        }
+    }
+    let _ = keep
+}
+
+// ---- layers ----
+
+pub layer TuiHost.Kinoko(move state: std.sync.Shared<std.sync.Mutex<HostState>>): tui.TuiHost needs {
+    agent.Provider,
+    agent.ToolHost,
+    agent.Extensions,
+    agent.Events,
+    agent.UsageHook,
+    ExtHost,
+    http.Client,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Unix,
+    std.tasks.Tasks,
+    ktools.TrackerStore,
+} {
+    defer host_layer_drop(move state)
+    fn now_ms() -> u64 { host_now_ms() }
+
+    fn poll_events() -> Vec<core.AgentEvent> {
+        std.sync.Shared.with_mutex<HostState, Vec<core.AgentEvent>>(state, |mut st: HostState| -> Vec<core.AgentEvent> {
+            let jobs_h = std.sync.Shared.share(st.jobs)
+            let ended: Vec<agent.Job> = agent.jobs_poll(jobs_h)
+            let running: u64 = agent.jobs_running(jobs_h)
+            if running != st.jobs_running_last {
+                st.jobs_running_last = running
+                agent.announce(st.agent, core.AgentEvent.Jobs { running })
+            }
+            for job in ended {
+                let tail: Vec<str> = agent.jobs_tail(jobs_h, job.id, 15u64)
+                let body: str = agent.end_note(job.clone(), tail)
+                if agent.agent_state(st.agent) is agent.AgentRunState.Running {
+                    agent.steer(st.agent, body, [])
+                } else if job.state is agent.JobState.Killed {
+                    agent.note(st.agent, std.text.replace(body, "[kinoko] ", ""))
+                } else {
+                    host_push_work(mut st, HostWork.Prompt { text: body, images: [] })
+                }
+            }
+            std.sync.Shared.release_mutex(move jobs_h)
+            host_poll_ext_queue(mut st)
+            host_link_poll(mut st)
+            let events: Vec<core.AgentEvent> = agent.take_events(st.agent)
+            if st.link_fd is .Some(_) {
+                for ev in events.clone() {
+                    let o: std.json.ObjectBuilder = core.jsonx.builder()
+                    o.push("type", core.jsonx.str_value("event"))
+                    o.push("event", core.agent_event_to_json(ev))
+                    let _ = link_write(mut st, core.jsonx.stringify(o.finish()))
+                }
+            }
+            events
+        })
+    }
+
+    fn running() -> bool {
+        let r: bool = std.sync.Shared.with_mutex<HostState, bool>(state, |mut st: HostState| -> bool {
+            agent.agent_state(st.agent) is agent.AgentRunState.Running
+        })
+        r
+    }
+
+    fn prompt(text: str, images: Vec<core.Image>) {
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            host_push_work(mut st, HostWork.Prompt { text: text.clone(), images: images.clone() })
+        })
+    }
+
+    fn steer(text: str, images: Vec<core.Image>) {
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            agent.steer(st.agent, text.clone(), images.clone())
+        })
+    }
+
+    fn follow_up(text: str, images: Vec<core.Image>) {
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            agent.follow_up(st.agent, text.clone(), images.clone())
+        })
+    }
+
+    fn abort() {
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            agent.abort(st.agent)
+        })
+    }
+
+    fn send_now() {
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            let _ = agent.send_now(st.agent)
+        })
+    }
+
+    fn unqueue(last_only: bool) -> Vec<str> {
+        std.sync.Shared.with_mutex<HostState, Vec<str>>(state, |mut st: HostState| -> Vec<str> {
+            agent.unqueue(st.agent, if last_only { agent.UnqueueWhich.Last } else { agent.UnqueueWhich.All })
+        })
+    }
+
+    fn approve(id: str, allow: bool, remember: bool) {
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            let _ = agent.approve(st.agent, id.clone(), allow, agent.ApproveOptions { by: .Some(core.ApprovalBy.Tui), remember })
+        })
+    }
+
+    fn compact_now() -> bool {
+        std.sync.Shared.with_mutex<HostState, bool>(state, |mut st: HostState| -> bool {
+            if agent.agent_state(st.agent) is agent.AgentRunState.Running { return false }
+            if agent.agent_messages(st.agent).len() < 2u64 { return false }
+            host_push_work(mut st, HostWork.Compact)
+            true
+        })
+    }
+
+    fn set_thinking(effort: Option<str>, budget: Option<i64>) {
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            host_apply_thinking(mut st, effort.clone(), budget)
+        })
+    }
+
+    fn use_model(entry: core.SavedModel) {
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            host_use_model_impl(mut st, entry.clone())
+        })
+    }
+
+    fn save_model(entry: core.SavedModel) -> Vec<core.SavedModel> {
+        std.sync.Shared.with_mutex<HostState, Vec<core.SavedModel>>(state, |mut st: HostState| -> Vec<core.SavedModel> {
+            host_save_model_impl(mut st, entry.clone())
+        })
+    }
+
+    fn remove_model(entry: core.SavedModel) -> Vec<core.SavedModel> {
+        std.sync.Shared.with_mutex<HostState, Vec<core.SavedModel>>(state, |mut st: HostState| -> Vec<core.SavedModel> {
+            host_remove_model_impl(mut st, entry.clone())
+        })
+    }
+
+    fn default_model(entry: core.SavedModel) -> Vec<core.SavedModel> {
+        std.sync.Shared.with_mutex<HostState, Vec<core.SavedModel>>(state, |mut st: HostState| -> Vec<core.SavedModel> {
+            host_default_model_impl(mut st, entry.clone())
+        })
+    }
+
+    fn discover(base_url: str, api_key: str) -> tui.DiscoverOutcome {
+        host_discover_models(base_url, api_key)
+    }
+
+    fn models() -> Vec<str> {
+        std.sync.Shared.with_mutex<HostState, Vec<str>>(state, |mut st: HostState| -> Vec<str> {
+            agent.models(st.agent, 10_000u64)
+        })
+    }
+
+    fn messages() -> Vec<core.Message> {
+        std.sync.Shared.with_mutex<HostState, Vec<core.Message>>(state, |mut st: HostState| -> Vec<core.Message> {
+            agent.agent_messages(st.agent)
+        })
+    }
+
+    fn fork() -> str {
+        std.sync.Shared.with_mutex<HostState, str>(state, |mut st: HostState| -> str {
+            host_fork_impl(mut st)
+        })
+    }
+
+    fn new_session() -> tui.HostSession {
+        std.sync.Shared.with_mutex<HostState, tui.HostSession>(state, |mut st: HostState| -> tui.HostSession {
+            host_new_session_impl(mut st)
+        })
+    }
+
+    fn load_session(path: str) -> tui.HostSession {
+        std.sync.Shared.with_mutex<HostState, tui.HostSession>(state, |mut st: HostState| -> tui.HostSession {
+            host_load_session_impl(mut st, path.clone())
+        })
+    }
+
+    fn hand_over(command: str) -> i32 {
+        let code: i32 = std.sync.Shared.with_mutex<HostState, i32>(state, |mut st: HostState| -> i32 {
+            host_hand_over(st, command.clone())
+        })
+        code
+    }
+
+    fn run_extension(name: str, args: str) -> str {
+        match ExtHost.run_command(name.clone(), args.clone()) {
+            .Some(answer) => answer,
+            .None => "/${name} failed",
+        }
+    }
+
+    fn catalog_change(kind: tui.CatalogKind, name: str, action: str) -> str {
+        std.sync.Shared.with_mutex<HostState, str>(state, |mut st: HostState| -> str {
+            host_catalog_apply(mut st, kind, name.clone(), action.clone())
+        })
+    }
+
+    fn catalog_load(kind: tui.CatalogKind) {
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            host_push_work(mut st, HostWork.CatalogLoad { kind })
+        })
+    }
+
+    fn catalog_take() -> Option<tui.CatalogListing> {
+        std.sync.Shared.with_mutex<HostState, Option<tui.CatalogListing>>(state, |mut st: HostState| -> Option<tui.CatalogListing> {
+            let out: Option<tui.CatalogListing> = st.catalog_result.clone()
+            st.catalog_result = .None
+            out
+        })
+    }
+
+    fn integrations_state() -> tui.IntegrationsState {
+        std.sync.Shared.with_mutex<HostState, tui.IntegrationsState>(state, |mut st: HostState| -> tui.IntegrationsState {
+            let all: integrations.settings.Integrations = integrations.settings.read_integrations(st.home.clone())
+            match all.telegram {
+                .Some(t) => tui.IntegrationsState {
+                    telegram_paired: t.chat is .Some(_),
+                    telegram_on: t.on,
+                    telegram_notify: t.notify,
+                    telegram_prompts: t.prompts,
+                    telegram_approvals: t.approvals,
+                },
+                .None => tui.IntegrationsState {},
+            }
+        })
+    }
+
+    fn apply_profile(name: str) -> str {
+        std.sync.Shared.with_mutex<HostState, str>(state, |mut st: HostState| -> str {
+            host_apply_profile_impl(mut st, name.clone())
+        })
+    }
+
+    fn save_history(text: str) {
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            if st.home.len == 0u64 { return }
+            let _ = try { store.history.add_to_prompt_history(st.home.clone(), text.clone())?; true } catch { std.sys.IoError { .. } => false }
+        })
+    }
+
+    fn copy(text: str) {
+        host_copy_text(text)
+    }
+
+    fn update_place() -> str {
+        std.sync.Shared.with_mutex<HostState, str>(state, |mut st: HostState| -> str {
+            kterm.place_line(st.cwd.clone(), st.home.clone())
+        })
+    }
+
+    fn side_changes() -> Option<tui.TreeState> {
+        std.sync.Shared.with_mutex<HostState, Option<tui.TreeState>>(state, |mut st: HostState| -> Option<tui.TreeState> {
+            host_side_changes(st)
+        })
+    }
+
+    fn stop_job(id: u64) {
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            let _ = agent.jobs_kill(st.jobs, id)
+        })
+    }
+
+    fn extension_key(key: str) {
+        let _ = ExtHost.press_key(key.clone())
+    }
+
+    fn extension_interrupt() {
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            agent.interrupt(st.agent)
+        })
+    }
+
+    fn paste_image() -> kterm.ImageResult {
+        host_paste_image()
+    }
+
+    fn telegram_token(token: str) -> str {
+        std.sync.Shared.with_mutex<HostState, str>(state, |mut st: HostState| -> str {
+            host_telegram_token(st, token.clone())
+        })
+    }
+
+    fn telegram_toggle(key: str, on: bool) {
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            host_telegram_toggle(st, key.clone(), on)
+        })
+    }
+
+    fn telegram_disconnect() {
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            host_telegram_disconnect(st)
+        })
+    }
+
+    fn backend_stats() -> Option<tui.BackendStats> {
+        std.sync.Shared.with_mutex<HostState, Option<tui.BackendStats>>(state, |mut st: HostState| -> Option<tui.BackendStats> {
+            host_refresh_backend(mut st)
+        })
+    }
+
+    fn list_files(dir: str) -> Vec<tui.FileEntry> {
+        std.sync.Shared.with_mutex<HostState, Vec<tui.FileEntry>>(state, |mut st: HostState| -> Vec<tui.FileEntry> {
+            host_list_files(dir.clone(), st.cwd.clone(), st.home.clone())
+        })
+    }
+
+    fn capabilities() -> str {
+        std.sync.Shared.with_mutex<HostState, str>(state, |mut st: HostState| -> str {
+            host_capabilities_text(mut st)
+        })
+    }
+
+    fn extension_status() -> str {
+        std.sync.Shared.with_mutex<HostState, str>(state, |mut st: HostState| -> str {
+            st.ext_status.clone() ?? ""
+        })
+    }
+
+    fn extension_commands() -> Vec<tui.ExtCommand> {
+        let out: Vec<tui.ExtCommand> = []
+        for c in ExtHost.command_list() {
+            out.push(tui.ExtCommand { name: c.name.clone(), description: if c.description.len > 0u64 { c.description.clone() } else { "an extension's command" } })
+        }
+        out
+    }
+
+    fn farewell() -> str {
+        std.sync.Shared.with_mutex<HostState, str>(state, |mut st: HostState| -> str {
+            let sess_opt: Option<store.session.Session> = std.mem.take(mut st.session)
+            match sess_opt {
+                .None => "",
+                .Some(sess) => {
+                    if store.session.Session.is_empty(sess.clone()) {
+                        let _ = try { store.session.Session.delete_if_empty(mut sess.clone())?; true } catch {
+                            std.sys.IoError { .. } => false,
+                            store.session.SessionError.BadId { .. } => false,
+                            store.session.SessionError.BadMessage { .. } => false,
+                            store.session.SessionError.NotASession { .. } => false,
+                            store.session.SessionError.SessionNotFound { .. } => false,
+                            store.session.SessionError.MissingMessage { .. } => false,
+                            store.session.SessionError.AlreadyExists { .. } => false,
+                            store.session.SessionError.DbUnavailable { .. } => false,
+                        }
+                        store.session.Session.close(sess)
+                        return ""
+                    }
+                    let id: str = store.session.Session.id(sess.clone())
+                    let backend_memory: bool = sess.backend is store.session.SessionBackend.Memory
+                    store.session.Session.close(sess)
+                    if backend_memory { return "" }
+                    tui.farewell(id.clone(), false, false)
+                },
+            }
+        })
+    }
+}
+
+pub layer TuiHub.Kinoko(move state: std.sync.Shared<std.sync.Mutex<HostState>>): tui.TuiHub needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+} {
+    defer host_layer_drop(move state)
+    fn link(info: tui.HubLinkInfo) -> bool {
+        std.sync.Shared.with_mutex<HostState, bool>(state, |mut st: HostState| -> bool {
+            st.link_hub = true
+            st.link_wanted = true
+            if st.link_socket.len == 0u64 && info.socket.len > 0u64 { st.link_socket = info.socket.clone() }
+            link_try_connect(mut st)
+        })
+    }
+}
+
+pub layer ExtUiHost.Kinoko(move state: std.sync.Shared<std.sync.Mutex<HostState>>): ExtUiHost needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    defer host_layer_drop(move state)
+    fn send(text: str, as_mode: str) -> bool {
+        std.sync.Shared.with_mutex<HostState, bool>(state, |mut st: HostState| -> bool {
+            if st.no_model || std.text.trim(text.clone()).len == 0u64 { return false }
+            host_push_work(mut st, HostWork.ExtSend { text: text.clone(), as_mode: as_mode.clone() })
+            true
+        })
+    }
+    fn status(text: Option<str>) {
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            st.ext_status = text.clone()
+        })
+    }
+    fn background(command: str, cwd: str) -> Option<core.BackgroundJob> {
+        std.sync.Shared.with_mutex<HostState, Option<core.BackgroundJob>>(state, |mut st: HostState| -> Option<core.BackgroundJob> {
+            let jobs_h = std.sync.Shared.share(st.jobs)
+            let dir: str = if cwd.len > 0u64 { cwd.clone() } else { st.cwd.clone() }
+            let job: agent.Job = agent.jobs_start(jobs_h, command.clone(), dir)
+            std.sync.Shared.release_mutex(move jobs_h)
+            Option.Some(core.BackgroundJob { id: job.id, pid: job.pid, log: job.log })
+        })
+    }
+}
+
+// ---- saved model helpers ----
+
+priv fn host_model_same(a: core.SavedModel, b: core.SavedModel) -> bool {
+    a.base_url == b.base_url && a.model == b.model
+}
+
+priv fn host_agent_provider_snapshot(st: HostState) -> core.ProviderOptions {
+    std.sync.Shared.with_mutex<agent.AgentState, core.ProviderOptions>(st.agent, |mut ast: agent.AgentState| -> core.ProviderOptions {
+        ast.provider.clone()
+    })
+}
+
+priv fn host_link_model_by_name(st: HostState, name: str) -> Option<core.SavedModel> {
+    for m in st.saved.clone() {
+        if m.model == name { return .Some(m.clone()) }
+    }
+    match st.configured {
+        .Some(c) => if c.model == name { return .Some(c.clone()) },
+        .None => (),
+    }
+    let prov: core.ProviderOptions = host_agent_provider_snapshot(st)
+    if agent.agent_model(st.agent) == name || prov.base_url == st.endpoint {
+        return .Some(core.SavedModel {
+            model: name.clone(),
+            base_url: if st.endpoint.len > 0u64 { st.endpoint.clone() } else { prov.base_url.clone() },
+            api_key: prov.api_key.clone(),
+            provider: .None,
+            context_window: if st.context_window > 0u64 { .Some(st.context_window) } else { .None },
+            label: .None,
+            created: 0i64,
+            rotated_at: .None,
+        })
+    }
+    .None
+}
+
+priv fn host_use_model_impl(mut st: HostState, entry: core.SavedModel) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, agent.Events, agent.Extensions } {
+    let cur: core.ProviderOptions = host_agent_provider_snapshot(st)
+    let next: core.ProviderOptions = core.ProviderOptions {
+        base_url: entry.base_url.clone(),
+        api_key: entry.api_key.clone(),
+        reasoning_effort: cur.reasoning_effort.clone(),
+        max_output_tokens: cur.max_output_tokens,
+        thinking_budget: cur.thinking_budget,
+        thinking_replay: cur.thinking_replay,
+    }
+    agent.set_model(st.agent, entry.model.clone())
+    agent.set_provider(st.agent, next, entry.context_window)
+    match entry.context_window {
+        .Some(w) => if w > 0u64 { st.context_window = w },
+        .None => (),
+    }
+    st.model = entry.model.clone()
+    st.endpoint = entry.base_url.clone()
+    st.no_model = false
+    st.backend_endpoint = ""
+    st.backend_current = .None
+    st.backend_prev_total = .None
+    st.backend_prev_at = .None
+    st.backend_last_rate = .None
+    let sm: core.SessionModel = core.SessionModel { model: entry.model.clone(), base_url: entry.base_url.clone(), context_window: entry.context_window }
+    match st.session {
+        .Some(s) => {
+            let _ = try {
+                store.session.Session.set_model(mut s.clone(), sm)?;
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+                store.session.SessionError.BadId { .. } => false,
+                store.session.SessionError.BadMessage { .. } => false,
+                store.session.SessionError.NotASession { .. } => false,
+                store.session.SessionError.SessionNotFound { .. } => false,
+                store.session.SessionError.MissingMessage { .. } => false,
+                store.session.SessionError.AlreadyExists { .. } => false,
+                store.session.SessionError.DbUnavailable { .. } => false,
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn host_saved_with_configured(st: HostState, rest: Vec<core.SavedModel>) -> Vec<core.SavedModel> {
+    let out: Vec<core.SavedModel> = []
+    match st.configured {
+        .Some(c) => {
+            if !st.no_model {
+                let dup: bool = for m in rest { host_model_same(m, c) } else { false }
+                if !dup { out.push(c.clone()) }
+            }
+        },
+        .None => (),
+    }
+    out.append_cloned(rest)
+    out
+}
+
+priv fn host_save_model_impl(mut st: HostState, entry: core.SavedModel) -> Vec<core.SavedModel> needs { std.sys.Fs } {
+    let saved: Vec<core.SavedModel> = try {
+        store.config.save_model(st.home.clone(), entry.clone())?
+    } catch {
+        std.sys.IoError { .. } => st.saved.clone(),
+    }
+    let merged: Vec<core.SavedModel> = host_saved_with_configured(st, saved)
+    st.saved = merged.clone()
+    merged
+}
+
+priv fn host_remove_model_impl(mut st: HostState, entry: core.SavedModel) -> Vec<core.SavedModel> needs { std.sys.Fs } {
+    let saved: Vec<core.SavedModel> = try {
+        store.config.remove_model(st.home.clone(), entry.clone())?
+    } catch {
+        std.sys.IoError { .. } => st.saved.clone(),
+    }
+    let merged: Vec<core.SavedModel> = host_saved_with_configured(st, saved)
+    st.saved = merged.clone()
+    merged
+}
+
+priv fn host_default_model_impl(mut st: HostState, entry: core.SavedModel) -> Vec<core.SavedModel> needs { std.sys.Fs } {
+    let saved0: Vec<core.SavedModel> = try {
+        store.config.save_model(st.home.clone(), entry.clone())?
+    } catch {
+        std.sys.IoError { .. } => st.saved.clone(),
+    }
+    let _ = try { store.config.set_default_model(st.home.clone(), entry.clone())?; true } catch { std.sys.IoError { .. } => false }
+    st.configured = .Some(entry.clone())
+    st.no_model = false
+    let merged: Vec<core.SavedModel> = host_saved_with_configured(st, saved0)
+    st.saved = merged.clone()
+    merged
+}
+
+// ---- CommandActions for phone / rpc slash commands ----
+
+pub layer CommandActions.Tui(move state: std.sync.Shared<std.sync.Mutex<HostState>>): CommandActions needs {
+    agent.Provider,
+    agent.ToolHost,
+    agent.Extensions,
+    agent.Events,
+    agent.UsageHook,
+    ExtHost,
+    http.Client,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Unix,
+    std.tasks.Tasks,
+    ktools.TrackerStore,
+} {
+    defer host_layer_drop(move state)
+    fn new_session() -> Result<(), str> {
+        std.sync.Shared.with_mutex<HostState, Result<(), str>>(state, |mut st: HostState| -> Result<(), str> {
+            let info: tui.HostSession = host_new_session_impl(mut st)
+            if info.session_id.len == 0u64 || info.intro.starts_with("a run is going") || info.intro.starts_with("could not") {
+                return .Err(info.intro)
+            }
+            .Ok(())
+        })
+    }
+
+    fn apply(kind: store.Toggleable, name: str, change: CatalogChange) -> Result<str, str> {
+        std.sync.Shared.with_mutex<HostState, Result<str, str>>(state, |mut st: HostState| -> Result<str, str> {
+            if kind is store.Toggleable.Skills {
+                let on: bool = change is CatalogChange.Enable || change is CatalogChange.Install
+                let removed: bool = change is CatalogChange.Remove
+                let note: str = host_apply_skill(mut st, name.clone(), on, removed)
+                return .Ok(note)
+            }
+            let on: bool = change is CatalogChange.Enable || change is CatalogChange.Install
+            let note: str = host_apply_extension(mut st, name.clone(), on)
+            if note.starts_with("not applied:") { return .Err(note) }
+            .Ok(note)
+        })
+    }
+
+    fn thinking_current() -> Option<str> {
+        std.sync.Shared.with_mutex<HostState, Option<str>>(state, |mut st: HostState| -> Option<str> {
+            st.thinking_name.clone()
+        })
+    }
+
+    fn thinking_set(name: str) -> str {
+        std.sync.Shared.with_mutex<HostState, str>(state, |mut st: HostState| -> str {
+            let typed: str = std.text.trim(name.clone())
+            let found: Option<ThinkingProfile> = .None
+            for p in thinking_profiles() { if p.name == typed { found = .Some(p.clone()) } }
+            match found {
+                .None => "no thinking profile ${typed}",
+                .Some(tp) => {
+                    host_apply_thinking(mut st, tp.effort.clone(), .Some(tp.budget))
+                    "thinking: ${std.text.upper(tp.name)} from the next request".clone()
+                },
+            }
+        })
+    }
+
+    fn models_list(timeout_ms: u64) -> Vec<CommandItem> {
+        std.sync.Shared.with_mutex<HostState, Vec<CommandItem>>(state, |mut st: HostState| -> Vec<CommandItem> {
+            let cur: str = agent.agent_model(st.agent)
+            let items: Vec<CommandItem> = []
+            for m in st.saved.clone() {
+                let desc: str = match m.label { .Some(l) => l.clone(), .None => m.base_url.clone() }
+                items.push(CommandItem { name: m.model.clone(), description: desc.clone(), current: .Some(m.model == cur) })
+            }
+            let ids: Vec<str> = agent.models(st.agent, timeout_ms)
+            for id in ids {
+                let seen: bool = false
+                for it in items.clone() { if it.name == id { seen = true } }
+                if !seen {
+                    items.push(CommandItem { name: id.clone(), description: "", current: .Some(id.clone() == cur) })
+                }
+            }
+            items
+        })
+    }
+
+    fn models_set(name: str) -> str {
+        std.sync.Shared.with_mutex<HostState, str>(state, |mut st: HostState| -> str {
+            let typed: str = std.text.trim(name.clone())
+            match host_link_model_by_name(st, typed.clone()) {
+                .Some(entry) => host_use_model_impl(mut st, entry.clone()),
+                .None => (),
+            }
+            "model: ${typed} from the next request".clone()
+        })
+    }
+
+    fn clear() {}
+
+    fn fork() -> Result<str, str> {
+        std.sync.Shared.with_mutex<HostState, Result<str, str>>(state, |mut st: HostState| -> Result<str, str> {
+            let note: str = host_fork_impl(mut st)
+            if note.starts_with("fork: no ") || note.starts_with("fork: the ") || note.starts_with("fork: already") || note.starts_with("fork: could not") {
+                return .Err(note)
+            }
+            .Ok(note)
+        })
+    }
+
+    fn session_info() -> str {
+        std.sync.Shared.with_mutex<HostState, str>(state, |mut st: HostState| -> str {
+            let sid: str = match st.session { .Some(s) => store.session.Session.id(s), .None => "" }
+            "id ${sid}\nmessages ${agent.agent_messages(st.agent).len()}\nmodel ${agent.agent_model(st.agent)}".clone()
+        })
+    }
+
+    fn told(note: str) {
+        let _ = note
+    }
+}
+
+// ---- run the interactive TUI with the worker scope ----
+
+pub fn host_run_tui_state(move state: std.sync.Shared<std.sync.Mutex<HostState>>) -> u8 needs {
+    agent.Provider,
+    agent.ToolHost,
+    agent.Extensions,
+    agent.Events,
+    agent.UsageHook,
+    ExtHost,
+    http.Client,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Tty,
+    std.sys.Poll,
+    std.sys.Net,
+    std.sys.Unix,
+    std.tasks.Tasks,
+    ktools.TrackerStore,
+} {
+    let opts: tui.TuiOptions = std.sync.Shared.with_mutex<HostState, tui.TuiOptions>(state, |mut st: HostState| -> tui.TuiOptions {
+        host_tui_options(st)
+    })
+    let rc: u8 = scope {
+        let task = fork {
+            let owned: std.sync.Shared<std.sync.Mutex<HostState>> = host_state_share(state)
+            host_worker_loop(move owned)
+        }
+        let result: u8 = provide {
+            tui.TuiHost = TuiHost.Kinoko(move host_state_share(state)),
+            tui.TuiHub = TuiHub.Kinoko(move host_state_share(state)),
+            ExtUiHost = ExtUiHost.Kinoko(move host_state_share(state)),
+            render.FenceHooks = FenceHooks.Kinoko,
+        } {
+            tui.run_tui(move opts)
+        }
+        host_worker_stop(state)
+        let _: () = std.tasks.Task.join_ok(move task)
+        result
+    }
+    host_state_release(move state)
+    rc
+}
+
+pub fn host_run_tui(move cfg: HostConfig) -> u8 needs {
+    agent.Provider,
+    agent.ToolHost,
+    agent.Extensions,
+    agent.Events,
+    agent.UsageHook,
+    ExtHost,
+    http.Client,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Tty,
+    std.sys.Poll,
+    std.sys.Net,
+    std.sys.Unix,
+    std.tasks.Tasks,
+    ktools.TrackerStore,
+} {
+    let state: std.sync.Shared<std.sync.Mutex<HostState>> = host_state_new(move cfg)
+    host_run_tui_state(move state)
+}

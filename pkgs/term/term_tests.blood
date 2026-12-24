@@ -1,0 +1,192 @@
+namespace kterm;
+
+priv fn parse_one(s: str) -> Vec<Key> {
+    let p: KeyParser = KeyParser.new()
+    p.push(s)
+}
+
+priv fn clone_key(k: Key) -> Key {
+    Key { name: k.name, char: k.char.clone(), size: k.size, at: k.at, attributes: k.attributes.clone(), mouse: k.mouse, alt: k.alt, ctrl: k.ctrl }
+}
+
+priv fn parse_chunks(a: str, b: str) -> Vec<Key> {
+    let p: KeyParser = KeyParser.new()
+    let out: Vec<Key> = p.push(a)
+    let more: Vec<Key> = p.push(b)
+    for i in 0..more.len() { out.push(clone_key(more[i])) }
+    out
+}
+
+priv fn parse_three(a: str, b: str, c: str) -> Vec<Key> {
+    let p: KeyParser = KeyParser.new()
+    let out: Vec<Key> = []
+    let one: Vec<Key> = p.push(a)
+    for i in 0..one.len() { out.push(clone_key(one[i])) }
+    let two: Vec<Key> = p.push(b)
+    for i in 0..two.len() { out.push(clone_key(two[i])) }
+    let three: Vec<Key> = p.push(c)
+    for i in 0..three.len() { out.push(clone_key(three[i])) }
+    out
+}
+
+priv fn sigs(keys: Vec<Key>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..keys.len() { out.push(keys[i].describe()) }
+    out
+}
+
+priv fn sig1(s: str) -> str {
+    let ks: Vec<Key> = parse_one(s)
+    if ks.len() != 1u64 { let bad: str = "count="; std.text.push_u64(mut bad, ks.len()); return bad }
+    ks[0].describe()
+}
+
+test "plain characters, one key each" {
+    let got: Vec<str> = sigs(parse_one("hi"))
+    assert got.len() == 2u64 && got[0] == "char:h" && got[1] == "char:i"
+}
+
+test "mouse events in SGR form: press, release, wheel, hover" {
+    let got: Vec<str> = sigs(parse_one("\u{1b}[<0;12;30M\u{1b}[<0;12;30m"))
+    assert got.len() == 2u64
+    assert got[0] == "mouse:mouse:12,30,0,press"
+    assert got[1] == "mouse:mouse:12,30,0,release"
+    assert sig1("\u{1b}[<64;1;2M") == "mouse:mouse:1,2,0,press,wheel=up"
+    assert sig1("\u{1b}[<65;1;2M") == "mouse:mouse:1,2,1,press,wheel=down"
+    assert sig1("\u{1b}[<35;7;9M") == "mouse:mouse:7,9,3,release,move"
+}
+
+test "control keys map to KeyName ctrl-* and enter/tab/backspace" {
+    let s: str = "\r\t\u{7f}\u{3}\u{4}\u{1}\u{5}\u{b}\u{15}\u{17}\u{10}\u{e}"
+    let got: Vec<str> = sigs(parse_one(s))
+    assert got.len() == 12u64
+    assert got[0] == "enter" && got[1] == "tab" && got[2] == "backspace"
+    assert got[3] == "ctrl-c" && got[4] == "ctrl-d" && got[5] == "ctrl-a" && got[6] == "ctrl-e"
+    assert got[7] == "ctrl-k" && got[8] == "ctrl-u" && got[9] == "ctrl-w" && got[10] == "ctrl-p" && got[11] == "ctrl-n"
+}
+
+test "more C0 controls: ctrl-l/t/o/v/space" {
+    assert sig1("\u{c}") == "ctrl-l"
+    assert sig1("\u{14}") == "ctrl-t"
+    assert sig1("\u{f}") == "ctrl-o"
+    assert sig1("\u{16}") == "ctrl-v"
+    assert sig1("\u{0}") == "ctrl-space"
+}
+
+test "arrows, home, end, delete and page keys in CSI and SS3 form" {
+    let got: Vec<str> = sigs(parse_one("\u{1b}[A\u{1b}[B\u{1b}[C\u{1b}[D\u{1b}OA\u{1b}OB\u{1b}[H\u{1b}[F\u{1b}[3~\u{1b}[5~\u{1b}[6~"))
+    assert got.len() == 11u64
+    assert got[0] == "up" && got[1] == "down" && got[2] == "right" && got[3] == "left"
+    assert got[4] == "up" && got[5] == "down"
+    assert got[6] == "home" && got[7] == "end" && got[8] == "delete" && got[9] == "pageup" && got[10] == "pagedown"
+    assert sig1("\u{1b}[1~") == "home" && sig1("\u{1b}[4~") == "end"
+}
+
+test "modified arrows keep their modifier" {
+    assert sig1("\u{1b}[1;3A") == "up:alt"
+    assert sig1("\u{1b}[1;5D") == "left:ctrl"
+    assert sig1("\u{1b}[1;2A") == "up"
+}
+
+test "sequences split across chunks are one key" {
+    let got: Vec<str> = sigs(parse_chunks("\u{1b}[", "A"))
+    assert got.len() == 1u64 && got[0] == "up"
+    let del: Vec<str> = sigs(parse_three("\u{1b}", "[3", "~"))
+    assert del.len() == 1u64 && del[0] == "delete"
+    let three: Vec<str> = sigs(parse_chunks("a\u{1b}[", "Bx"))
+    assert three.len() == 3u64 && three[0] == "char:a" && three[1] == "down" && three[2] == "char:x"
+}
+
+test "ESC+Enter and ctrl+j are shift-enter; CR is enter" {
+    assert sig1("\u{1b}\r") == "shift-enter"
+    assert sig1("\u{1b}\n") == "shift-enter"
+    assert sig1("\n") == "shift-enter"
+    assert sig1("\r") == "enter"
+}
+
+test "keypad Enter and keypad keys type main-block twins; F13 unknown" {
+    assert sig1("\u{1b}[57414u") == "enter"
+    assert sig1("\u{1b}[57414;2u") == "shift-enter"
+    assert sig1("\u{1b}[57414;3u") == "enter:alt"
+    assert sig1("\u{1b}OM") == "enter"
+    let got: Vec<str> = sigs(parse_one("\u{1b}[57400u\u{1b}[57409u"))
+    assert got.len() == 2u64 && got[0] == "char:1" && got[1] == "char:."
+    assert sig1("\u{1b}[57376u") == "unknown"
+}
+
+test "Ctrl+Space legacy NUL and kitty CSI 32;5u" {
+    assert sig1("\u{0}") == "ctrl-space"
+    assert sig1("\u{1b}[32;5u") == "ctrl-space"
+}
+
+test "kitty keyboard protocol keys, size reports, DA1 and cursor report" {
+    assert sig1("\u{1b}[13;2u") == "shift-enter"
+    assert sig1("\u{1b}[13;5u") == "shift-enter"
+    assert sig1("\u{1b}[13;3u") == "enter:alt"
+    assert sig1("\u{1b}[13u") == "enter"
+    assert sig1("\u{1b}[27u") == "escape"
+    assert sig1("\u{1b}[99;5u") == "ctrl-c"
+    assert sig1("\u{1b}[116;5u") == "ctrl-t"
+    assert sig1("\u{1b}[118;5u") == "ctrl-v"
+    let reports: Vec<str> = sigs(parse_one("\u{1b}[4;814;1502t\u{1b}[5;1080;1920t\u{1b}[6;22;11t"))
+    assert reports.len() == 3u64
+    assert reports[0] == "size-report:window:1502x814"
+    assert reports[1] == "size-report:screen:1920x1080"
+    assert reports[2] == "size-report:cell:11x22"
+    assert sig1("\u{1b}[?62;4;22;28;52c") == "device-attributes:da:62,4,22,28,52"
+    assert sig1("\u{1b}[8;24;80t") == "unknown"
+    assert sig1("\u{1b}[98;3u") == "char:b:alt"
+    assert sig1("\u{1b}[12;34R") == "cursor-report:at:12,34"
+    assert sig1("\u{1b}[0;0R") == "unknown"
+}
+
+test "alt+character and lone escape held until flush" {
+    let p: KeyParser = KeyParser.new()
+    let a: Vec<Key> = p.push("\u{1b}b")
+    assert a.len() == 1u64 && a[0].describe() == "char:b:alt"
+    let p2: KeyParser = KeyParser.new()
+    let first: Vec<Key> = p2.push("a\u{1b}")
+    assert first.len() == 1u64 && first[0].describe() == "char:a"
+    let fl: Vec<Key> = p2.flush()
+    assert fl.len() == 1u64 && fl[0].describe() == "escape"
+    assert p2.flush().len() == 0u64
+    let twice: KeyParser = KeyParser.new()
+    let t: Vec<Key> = twice.push("\u{1b}\u{1b}")
+    assert t.len() == 1u64 && t[0].describe() == "escape"
+    let tf: Vec<Key> = twice.flush()
+    assert tf.len() == 1u64 && tf[0].describe() == "escape"
+}
+
+test "bracketed paste arrives as one key across chunks" {
+    let pasted: Vec<Key> = parse_one("\u{1b}[200~hello\nworld\u{1b}[201~")
+    assert pasted.len() == 1u64 && pasted[0].name is .Paste && pasted[0].char is .Some(ch) && ch == "hello\nworld"
+    let p: KeyParser = KeyParser.new()
+    let one: Vec<Key> = p.push("\u{1b}[200~hel")
+    assert one.len() == 0u64 && p.pasting()
+    let two: Vec<Key> = p.push("lo\nwor")
+    assert two.len() == 0u64 && p.pasting()
+    let three: Vec<Key> = p.push("ld\u{1b}[201")
+    assert three.len() == 0u64 && p.pasting()
+    let four: Vec<Key> = p.push("~x")
+    assert four.len() == 2u64
+    assert four[0].name is .Paste && four[0].char is .Some(ch) && ch == "hello\nworld"
+    assert four[1].describe() == "char:x"
+    assert !p.pasting()
+}
+
+test "paste state survives chunk boundary; unknown sequences are skipped" {
+    let p: KeyParser = KeyParser.new()
+    assert p.push("\u{1b}[200~abc").len() == 0u64 && p.pasting()
+    let got: Vec<str> = sigs(p.push("def\u{1b}[201~"))
+    assert got.len() == 1u64 && got[0] == "paste:abcdef" && !p.pasting()
+    let unk: Vec<str> = sigs(parse_one("\u{1b}[99~z"))
+    assert unk.len() == 2u64 && unk[0] == "unknown" && unk[1] == "char:z"
+    assert sig1("\u{1b}[999z") == "unknown"
+}
+
+test "utf-8 text is not mangled" {
+    let got: Vec<str> = sigs(parse_one("héllo→"))
+    assert got.len() == 6u64
+    assert got[0] == "char:h" && got[1] == "char:é" && got[2] == "char:l"
+    assert got[3] == "char:l" && got[4] == "char:o" && got[5] == "char:→"
+}

@@ -1,0 +1,256 @@
+namespace sse
+
+priv fn opt_at(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    core.jsonx.array_get(v, i)
+}
+
+priv fn field_u64(v: std.json.Value, key: str) -> Option<u64> {
+    core.jsonx.object_get_u64(v, key)
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> Option<str> {
+    core.jsonx.object_get_str(v, key)
+}
+
+pub struct ToolAccum {
+    pub present: bool,
+    pub id: str,
+    pub name: str,
+    pub args: str,
+    pub watcher: ArgsWatcher,
+}
+
+pub fn ToolAccum.new() -> ToolAccum {
+    ToolAccum { present: false, id: "", name: "", args: "", watcher: ArgsWatcher.new() }
+}
+
+pub struct StreamParser {
+    think: ThinkSplit,
+    calls: Vec<ToolAccum>,
+    usage: Option<core.Usage>,
+    finish: Option<str>,
+}
+
+pub fn StreamParser.new() -> StreamParser {
+    StreamParser {
+        think: ThinkSplit.new(),
+        calls: Vec.new<ToolAccum>(),
+        usage: Option.None,
+        finish: Option.None,
+    }
+}
+
+pub fn StreamParser.usage(p: StreamParser) -> Option<core.Usage> {
+    p.usage.clone()
+}
+
+priv fn parse_usage_value(u: std.json.Value) -> Option<core.Usage> {
+    if !std.json.Value.is_object(u) { return Option.None }
+    let input: u64 = field_u64(u, "prompt_tokens") ?? 0u64
+    let output: u64 = field_u64(u, "completion_tokens") ?? 0u64
+    let cache_read: Option<u64> = match core.jsonx.object_get(u, "prompt_tokens_details") {
+        .Some(details) => field_u64(details, "cached_tokens"),
+        .None => Option.None,
+    }
+    Option.Some(core.Usage { input, output, cache_read })
+}
+
+priv fn handle_tool_calls(mut p: StreamParser, delta: std.json.Value, mut out: Vec<core.StreamEvent>) {
+    let tcs: std.json.Value = match field_opt(delta, "tool_calls") {
+        .Some(v) => v,
+        .None => return,
+    }
+    if !std.json.Value.is_array(tcs) { return }
+    let count: u64 = std.json.Value.len(tcs)
+    for i in 0u64..count {
+        let tc: std.json.Value = match opt_at(tcs, i) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let index: u64 = field_u64(tc, "index") ?? 0u64
+        while p.calls.len() <= index {
+            p.calls.push(ToolAccum.new())
+        }
+        p.calls[index].present = true
+        let fresh: bool = p.calls[index].name.len() == 0u64
+        if field_str(tc, "id") is .Some(id) {
+            p.calls[index].id = id
+        }
+        let args_piece: str = ""
+        match field_opt(tc, "function") {
+            .Some(f) => {
+                if field_str(f, "name") is .Some(name) {
+                    p.calls[index].name = name
+                }
+                if field_str(f, "arguments") is .Some(args) {
+                    args_piece = args.clone()
+                    p.calls[index].args.push(args)
+                }
+            },
+            .None => (),
+        }
+        let name: str = p.calls[index].name.clone()
+        if fresh && name.len() > 0u64 {
+            out.push(core.StreamEvent.ToolPending {
+                name: name.clone(),
+                args: Option.None,
+                index: Option.Some(index),
+            })
+        }
+        let done_fields: Option<Map<str, str>> = p.calls[index].watcher.push(args_piece)
+        match done_fields {
+            .Some(fields) => if name.len() > 0u64 {
+                out.push(core.StreamEvent.ToolPending {
+                    name,
+                    args: Option.Some(fields),
+                    index: Option.Some(index),
+                })
+            },
+            .None => (),
+        }
+    }
+}
+
+pub fn StreamParser.push_payload(mut p: StreamParser, payload: str) -> Vec<core.StreamEvent> {
+    let out: Vec<core.StreamEvent> = []
+    let root: std.json.Value = try {
+        std.json.Value.parse(payload)?
+    } catch {
+        std.json.Bad { .. } => return out,
+    }
+    if !std.json.Value.is_object(root) { return out }
+    match field_opt(root, "prompt_progress") {
+        .Some(progress) => {
+            let total: Option<u64> = field_u64(progress, "total")
+            match total {
+                .Some(t) => if t > 0u64 {
+                    let done: u64 = field_u64(progress, "processed") ?? 0u64
+                    out.push(core.StreamEvent.Progress { done, total: t })
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    match field_opt(root, "usage") {
+        .Some(u) => match parse_usage_value(u) {
+            .Some(usage) => p.usage = Option.Some(usage),
+            .None => (),
+        },
+        .None => (),
+    }
+    let choices: std.json.Value = match field_opt(root, "choices") {
+        .Some(v) => v,
+        .None => return out,
+    }
+    if !std.json.Value.is_array(choices) || std.json.Value.len(choices) == 0u64 {
+        return out
+    }
+    let choice: std.json.Value = match opt_at(choices, 0u64) {
+        .Some(v) => v,
+        .None => return out,
+    }
+    match field_opt(choice, "delta") {
+        .Some(delta) => if std.json.Value.is_object(delta) {
+            let reasoning: Option<str> = match field_str(delta, "reasoning_content") {
+                .Some(content) => if content.len() > 0u64 { Option.Some(content) } else { Option.None },
+                .None => Option.None,
+            }
+            let thinking: Option<str> = match reasoning {
+                .Some(content) => Option.Some(content),
+                .None => match field_str(delta, "reasoning") {
+                    .Some(reasoning_text) => if reasoning_text.len() > 0u64 { Option.Some(reasoning_text) } else { Option.None },
+                    .None => Option.None,
+                },
+            }
+            if thinking is .Some(content) {
+                out.push(core.StreamEvent.Thinking { delta: content })
+            }
+            match field_str(delta, "content") {
+                .Some(content) => if content.len() > 0u64 {
+                    let parts: Vec<ThinkPart> = p.think.push(content)
+                    for part in move parts {
+                        let ThinkPart { kind, delta } = move part
+                        match kind {
+                            .Thinking => out.push(core.StreamEvent.Thinking { delta }),
+                            .Text => out.push(core.StreamEvent.Text { delta }),
+                        }
+                    }
+                },
+                .None => (),
+            }
+            handle_tool_calls(mut p, delta, mut out)
+        },
+        .None => (),
+    }
+    match field_str(choice, "finish_reason") {
+        .Some(reason) => if reason.len() > 0u64 {
+            p.finish = Option.Some(reason)
+        },
+        .None => (),
+    }
+    out
+}
+
+pub fn StreamParser.flush(mut p: StreamParser) -> Vec<core.StreamEvent> {
+    let out: Vec<core.StreamEvent> = []
+    let parts: Vec<ThinkPart> = p.think.flush()
+    for part in move parts {
+        let ThinkPart { kind, delta } = move part
+        match kind {
+            .Thinking => out.push(core.StreamEvent.Thinking { delta }),
+            .Text => out.push(core.StreamEvent.Text { delta }),
+        }
+    }
+    out
+}
+
+pub fn StreamParser.finish(mut p: StreamParser) -> Vec<core.StreamEvent> {
+    let out: Vec<core.StreamEvent> = []
+    let usage: Option<core.Usage> = p.usage.clone()
+    let finish_len: bool = match p.finish {
+        .Some(r) => r == "length",
+        .None => false,
+    }
+    if finish_len {
+        out.push(core.StreamEvent.Done { stop: core.StopReason.Length, usage })
+        return out
+    }
+    let broken: bool = false
+    let call_count: u64 = 0u64
+    let n: u64 = p.calls.len()
+    for i in 0u64..n {
+        if !p.calls[i].present { continue }
+        let id: str = p.calls[i].id.clone()
+        let name: str = p.calls[i].name.clone()
+        let args_text: str = p.calls[i].args.clone()
+        let parsed: Result<std.json.Value, std.json.Bad> = try {
+            if args_text.len() == 0u64 {
+                Result.Ok(std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() })
+            } else {
+                Result.Ok(std.json.Value.parse(args_text)?)
+            }
+        } catch {
+            err => Result.Err(err),
+        }
+        match parsed {
+            .Ok(args) => {
+                call_count = call_count + 1u64
+                let call: core.ToolCall = core.ToolCall { id, name, args }
+                out.push(core.StreamEvent.ToolCall { call })
+            },
+            .Err(_) => {
+                broken = true
+                out.push(core.StreamEvent.Error { message: "invalid JSON args for tool $name", retry: false })
+            },
+        }
+    }
+    if broken {
+        out.push(core.StreamEvent.Done { stop: core.StopReason.Error, usage })
+    } else if call_count > 0u64 {
+        out.push(core.StreamEvent.Done { stop: core.StopReason.ToolUse, usage })
+    } else {
+        out.push(core.StreamEvent.Done { stop: core.StopReason.End, usage })
+    }
+    out
+}

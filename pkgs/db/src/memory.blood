@@ -1,0 +1,220 @@
+/// Durable semantic memories backed by SQLite + FTS5 + local 64d cosine RRF (`memory_save`, `memory_search`).
+namespace kinoko_db
+
+@derive(sql.Row)
+priv struct MemoryRow {
+    id: str,
+    project_id: Option<str>,
+    kind: str,
+    title: str,
+    content: str,
+    tags_json: str,
+    importance: f64,
+    pinned: bool,
+    embedding_model: Option<str>,
+    vec: Option<Vec<u8>>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+priv struct MemCandidate {
+    id: str,
+    memory: MemoryRecord,
+    fts_rank: Option<u64>,
+    vec_rank: Option<u64>,
+    cosine: Option<f64>,
+}
+
+priv struct VecScore {
+    memory: MemoryRecord,
+    sim: f64,
+}
+
+priv fn mem_opt_text(v: Option<str>) -> sql.Val {
+    match v {
+        .Some(s) => sql.text(s),
+        .None => sql.null(),
+    }
+}
+
+priv fn mem_opt_bytes(v: Option<Vec<u8>>) -> sql.Val {
+    match v {
+        .Some(b) => sql.bytes(b.view_of()),
+        .None => sql.null(),
+    }
+}
+
+priv fn decode_tags(raw: str) -> Vec<str> {
+    let tags: Vec<str> = try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => Vec.new<str>() }
+    tags
+}
+
+priv fn map_memory(row: MemoryRow) -> MemoryRecord {
+    MemoryRecord {
+        id: row.id.clone(),
+        project_id: row.project_id.clone(),
+        kind: row.kind.clone(),
+        title: row.title.clone(),
+        content: row.content.clone(),
+        tags: decode_tags(row.tags_json),
+        importance: row.importance,
+        pinned: row.pinned,
+        embedding_model: row.embedding_model.clone(),
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+priv fn mem_row_columns() -> str {
+    "m.id, m.project_id, m.kind, m.title, m.content, m.tags_json, m.importance, m.pinned, m.embedding_model, m.vec, m.created_at, m.updated_at"
+}
+
+fn find_candidate(cands: Vec<MemCandidate>, id: str) -> Option<u64> {
+    for i in 0..cands.len() {
+        if cands[i].id == id { return .Some(i) }
+    }
+    Option<u64>.None
+}
+
+/// Insert or update a durable memory by id (`ON CONFLICT(id)`), clearing soft deletes.
+pub fn memory_save(input: MemoryInput, at: i64) -> MemoryRecord needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
+    let when: i64 = if at == 0i64 { now_ms() } else { at }
+    let id: str = if input.id.is_empty() { new_uuid()? } else { input.id.clone() }
+    let tags_json: str = std.json.encode<Vec<str>>(input.tags.clone())
+    let pinned_int: i64 = if input.pinned { 1i64 } else { 0i64 }
+    let tag_join: str = std.text.join(input.tags, " ")
+    let embed_text: str = "${input.title}\n${input.content}\n${tag_join}"
+    let has_custom_vec: bool = input.vec is .Some
+    let vec_blob: Vec<u8> = match input.vec.clone() {
+        .Some(v) => v,
+        .None => embed_text_local(embed_text),
+    }
+    let emb_model: Option<str> = match input.embedding_model.clone() {
+        .Some(m) => .Some(m),
+        .None => if has_custom_vec { .Some("custom") } else { .Some(LOCAL_EMBEDDING_MODEL) },
+    }
+    let _ = sql.exec(
+        "INSERT INTO memories (id, project_id, kind, title, content, tags_json, importance, pinned, embedding_model, vec, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, kind = excluded.kind, title = excluded.title, content = excluded.content, tags_json = excluded.tags_json, importance = excluded.importance, pinned = excluded.pinned, embedding_model = excluded.embedding_model, vec = excluded.vec, updated_at = excluded.updated_at, deleted_at = NULL",
+        [sql.text(id), mem_opt_text(input.project_id), sql.text(input.kind), sql.text(input.title), sql.text(input.content), sql.text(tags_json), sql.real(input.importance), sql.int(pinned_int), mem_opt_text(emb_model), mem_opt_bytes(.Some(vec_blob)), sql.int(when), sql.int(when)],
+    )?
+    map_memory(sql.query_one<MemoryRow>(
+        "SELECT m.id, m.project_id, m.kind, m.title, m.content, m.tags_json, m.importance, m.pinned, m.embedding_model, m.vec, m.created_at, m.updated_at FROM memories m WHERE m.id = ?",
+        [sql.text(id)],
+    )?)
+}
+
+/// Hybrid FTS5 + vector cosine search fused with Reciprocal Rank Fusion (`k = 60`).
+pub fn memory_search(query: str, opts: SearchMemoriesOptions) -> Vec<MemoryHit> needs { sql.Db } fails { sql.Error } {
+    let fts: str = fts_query(query)
+    let query_blob: Vec<u8> = match opts.query_vec.clone() {
+        .Some(v) => v,
+        .None => embed_text_local(query),
+    }
+    let limit: i64 = if opts.limit < 1i64 { 10i64 } else if opts.limit > 50i64 { 50i64 } else { opts.limit }
+    let candidate_limit: i64 = std.num.max(limit * 4i64, 24i64)
+    let filter = sql.where_all([
+        sql.frag("m.deleted_at IS NULL"),
+        sql.opt(opts.kind.clone(), |k| sql.eq(sql.frag("m.kind"), k)),
+        sql.opt(opts.project_id.clone(), |p| sql.or_all([sql.eq(sql.frag("m.project_id"), p), sql.frag("m.project_id IS NULL")])),
+    ])
+    let cands: Vec<MemCandidate> = Vec.new<MemCandidate>()
+    if !fts.is_empty() {
+        let fts_q = sql"SELECT m.id, m.project_id, m.kind, m.title, m.content, m.tags_json, m.importance, m.pinned, m.embedding_model, m.vec, m.created_at, m.updated_at FROM memories_fts JOIN memories m ON m.seq = memories_fts.rowid $filter AND memories_fts MATCH ${fts} ORDER BY m.importance DESC, m.updated_at DESC, m.id ASC LIMIT ${candidate_limit}"
+        let fts_rows = fts_q.query_as<MemoryRow>()?
+        for i in 0..fts_rows.len() {
+            let mem: MemoryRecord = map_memory(fts_rows[i])
+            cands.push(MemCandidate { id: mem.id.clone(), memory: mem, fts_rank: .Some(i + 1u64), vec_rank: .None, cosine: .None })
+        }
+    }
+    if query_blob.len() > 0u64 {
+        let vec_q = sql"SELECT m.id, m.project_id, m.kind, m.title, m.content, m.tags_json, m.importance, m.pinned, m.embedding_model, m.vec, m.created_at, m.updated_at FROM memories m $filter AND m.vec IS NOT NULL"
+        let vec_rows = vec_q.query_as<MemoryRow>()?
+        let scored: Vec<VecScore> = Vec.new<VecScore>()
+        for i in 0..vec_rows.len() {
+            let row = vec_rows[i]
+            match row.vec {
+                .Some(blob) => {
+                    if blob.len() == query_blob.len() {
+                        let sim: f64 = cosine_blobs(blob.view_of(), query_blob.view_of())
+                        scored.push(VecScore { memory: map_memory(row), sim })
+                    }
+                },
+                .None => (),
+            }
+        }
+        scored.sort_by(|a: VecScore, b: VecScore| -> std.Ordering {
+            if a.sim > b.sim { .Less } else if a.sim < b.sim { .Greater } else { .Equal }
+        })
+        let take: u64 = std.num.min<u64>(scored.len(), candidate_limit.to_u64())
+        for i in 0..take {
+            let s = scored[i]
+            let rank: u64 = i + 1u64
+            match find_candidate(cands, s.memory.id) {
+                .Some(idx) => {
+                    cands[idx].vec_rank = .Some(rank)
+                    cands[idx].cosine = .Some(s.sim)
+                },
+                .None => {
+                    cands.push(MemCandidate {
+                        id: s.memory.id.clone(),
+                        memory: move s.memory,
+                        fts_rank: .None,
+                        vec_rank: .Some(rank),
+                        cosine: .Some(s.sim),
+                    })
+                },
+            }
+        }
+    }
+    let results: Vec<MemoryHit> = Vec.with_capacity<MemoryHit>(cands.len())
+    for c in cands {
+        let f_score: f64 = match c.fts_rank { .Some(r) => 1.0f64 / (60.0f64 + r.to_f64()), .None => 0.0f64 }
+        let v_score: f64 = match c.vec_rank { .Some(r) => 1.0f64 / (60.0f64 + r.to_f64()), .None => 0.0f64 }
+        let score: f64 = (f_score + v_score) * (1.0f64 + 0.1f64 * c.memory.importance)
+        results.push(MemoryHit { memory: move c.memory, score, rank: score, fts_rank: c.fts_rank, vec_rank: c.vec_rank, cosine_similarity: c.cosine })
+    }
+    results.sort_by(|a: MemoryHit, b: MemoryHit| -> std.Ordering {
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else if a.memory.updated_at > b.memory.updated_at { .Less }
+        else if a.memory.updated_at < b.memory.updated_at { .Greater }
+        else { .Equal }
+    })
+    let n: u64 = std.num.min<u64>(results.len(), limit.to_u64())
+    let out: Vec<MemoryHit> = Vec.with_capacity<MemoryHit>(n)
+    for i in 0..n { out.push(results[i].clone()) }
+    out
+}
+
+/// List non-deleted memories ordered by pinned, importance, then update time.
+pub fn memory_list(opts: ListMemoriesOptions) -> Vec<MemoryRecord> needs { sql.Db } fails { sql.Error } {
+    let filter = sql.where_all([
+        sql.frag("m.deleted_at IS NULL"),
+        sql.opt(opts.kind.clone(), |k| sql.eq(sql.frag("m.kind"), k)),
+        sql.opt(opts.project_id.clone(), |p| sql.eq(sql.frag("m.project_id"), p)),
+        sql.opt(opts.pinned, |v| sql.eq(sql.frag("m.pinned"), v)),
+    ])
+    let limit: i64 = if opts.limit < 1i64 { 100i64 } else { opts.limit }
+    let offset: i64 = if opts.offset < 0i64 { 0i64 } else { opts.offset }
+    let rows = sql"SELECT m.id, m.project_id, m.kind, m.title, m.content, m.tags_json, m.importance, m.pinned, m.embedding_model, m.vec, m.created_at, m.updated_at FROM memories m $filter ORDER BY m.pinned DESC, m.importance DESC, m.updated_at DESC LIMIT ${limit} OFFSET ${offset}".query_as<MemoryRow>()?
+    let out: Vec<MemoryRecord> = Vec.with_capacity<MemoryRecord>(rows.len())
+    for row in rows { out.push(map_memory(row)) }
+    out
+}
+
+/// Hard-delete a memory row (FTS5 delete trigger fires). Returns whether a row was removed.
+pub fn memory_delete(id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM memories WHERE id = ?", [sql.text(id)])? > 0i64
+}
+
+/// Pinned memories for prompt injection, deterministic by creation time.
+pub fn memory_pinned(project_id: Option<str>) -> Vec<MemoryRecord> needs { sql.Db } fails { sql.Error } {
+    let filter = sql.where_all([
+        sql.frag("m.deleted_at IS NULL AND m.pinned = 1"),
+        sql.opt(project_id, |p| sql.or_all([sql.eq(sql.frag("m.project_id"), p), sql.frag("m.project_id IS NULL")])),
+    ])
+    let rows = sql"SELECT m.id, m.project_id, m.kind, m.title, m.content, m.tags_json, m.importance, m.pinned, m.embedding_model, m.vec, m.created_at, m.updated_at FROM memories m $filter ORDER BY m.created_at ASC, m.id ASC".query_as<MemoryRow>()?
+    let out: Vec<MemoryRecord> = Vec.with_capacity<MemoryRecord>(rows.len())
+    for row in rows { out.push(map_memory(row)) }
+    out
+}

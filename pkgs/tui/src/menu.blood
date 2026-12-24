@@ -1,0 +1,323 @@
+/// The slash menu state and its rows. Pages carry their action as data; the App dispatches.
+namespace tui
+
+pub const ORANGE: str = "\u{1b}[38;5;214m"
+pub const MENU_ROWS: u64 = 8u64
+
+pub struct MenuItem {
+    pub name: str
+    pub description: str = ""
+    pub key: Option<str> = .None
+    pub removable: bool = false
+    pub current: bool = false
+    pub off: bool = false
+    pub header: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum PageKind { List, Info, Input }
+
+@derive(Copy, Eq, Show)
+pub enum PageAction {
+    None,
+    Thinking,
+    Models,
+    CatalogExtensions,
+    CatalogSkills,
+    Profile,
+    Copy,
+    Sessions,
+    SessionInfo,
+    AllSessions,
+    JobList,
+    JobWindow,
+    Integrations,
+    TelegramSetup,
+    TelegramToken,
+    TelegramPair,
+    TelegramOptions,
+    AddProviderLabel,
+    AddProviderEndpoint,
+    AddProviderKey,
+    AddProviderServed,
+    AddProviderModel,
+    InputGeneric,
+}
+
+pub struct MenuPage {
+    pub kind: PageKind = .List
+    pub action: PageAction = .None
+    pub title: str = ""
+    pub items: Vec<MenuItem> = []
+    pub empty: str = ""
+    pub hint: str = ""
+    pub lines: Vec<str> = []
+    pub label: str = ""
+    pub secret: bool = false
+    pub stay: bool = false
+}
+
+pub fn MenuPage.list(title: str, action: PageAction) -> MenuPage {
+    MenuPage { kind: .List, action, title: title.clone(), items: [], empty: "", hint: "", lines: [], label: "", secret: false, stay: false }
+}
+
+pub fn MenuPage.info(title: str, lines: Vec<str>, action: PageAction) -> MenuPage {
+    MenuPage { kind: .Info, action, title: title.clone(), items: [], empty: "", hint: "", lines: lines.clone(), label: "", secret: false, stay: false }
+}
+
+pub fn MenuPage.input(title: str, label: str, hint: str, secret: bool, action: PageAction) -> MenuPage {
+    MenuPage { kind: .Input, action, title: title.clone(), items: [], empty: "", hint: hint.clone(), lines: [], label: label.clone(), secret, stay: false }
+}
+
+pub struct Menu {
+    pub page: Option<MenuPage> = .None
+    pub index: u64 = 0u64
+    pub text: str = ""
+    pub armed: Option<str> = .None
+}
+
+pub fn Menu.new() -> Menu { Menu {} }
+
+pub fn Menu.arm(mut m: Menu, key: Option<str>) { m.armed = key.clone() }
+
+pub fn Menu.type_text(mut m: Menu, text: str) {
+    let clean: str = std.text.replace(std.text.replace(text, "\r", ""), "\n", "")
+    m.text.push(clean)
+}
+
+pub fn Menu.erase(mut m: Menu) {
+    if m.text.len() == 0u64 { return }
+    let d: std.text.Decoded = std.text.decode_char(m.text, m.text.len() - 1u64)
+    let cut: u64 = if d.len == 0u64 { m.text.len() - 1u64 } else { m.text.len() - d.len }
+    if cut > m.text.len() { return }
+    let next: str = m.text[0..cut].clone()
+    m.text = next
+}
+
+pub fn Menu.open(mut m: Menu, page: MenuPage) {
+    let first: i64 = match page.kind {
+        .List => {
+            let pos: i64 = -1i64
+            for i in 0..page.items.len() {
+                if page.items[i].current && !page.items[i].header { pos = i.to_i64(); break }
+            }
+            if pos >= 0i64 { pos }
+            else {
+                let h: i64 = -1i64
+                for i in 0..page.items.len() {
+                    if !page.items[i].header { h = i.to_i64(); break }
+                }
+                if h >= 0i64 { h } else { 0i64 }
+            }
+        },
+        .Info => 0i64,
+        .Input => 0i64,
+    }
+    m.page = .Some(page.clone())
+    m.text = ""
+    m.armed = .None
+    m.index = if first < 0i64 { 0u64 } else { first.to_u64() }
+}
+
+pub fn Menu.refresh(mut m: Menu, title: str, to: MenuPage) {
+    match m.page {
+        .Some(cur) => if cur.title == title { m.open(to) },
+        .None => (),
+    }
+}
+
+pub fn Menu.swap(mut m: Menu, title: str, to: MenuPage) {
+    let was_key: Option<str> = match m.page {
+        .Some(cur) => {
+            if cur.title != title { return }
+            if cur.kind is .List && m.index < cur.items.len() {
+                let it: MenuItem = cur.items[m.index].clone()
+                match it.key { .Some(k) => .Some(k.clone()), .None => .Some(it.name.clone()) }
+            } else { .None }
+        },
+        .None => return,
+    }
+    let at: u64 = m.index
+    let stay: bool = match m.page { .Some(cur) => cur.stay, .None => false }
+    // preserve stay on redraw
+    let mut_to: MenuPage = to
+    mut_to.stay = mut_to.stay || stay
+    m.page = .None
+    m.open(mut_to)
+    match m.page {
+        .Some(cur) => {
+            if cur.kind is .List && cur.items.len() > 0u64 {
+                let same: i64 = -1i64
+                match was_key {
+                    .Some(wk) => {
+                        for i in 0..cur.items.len() {
+                            if cur.items[i].header { continue }
+                            let k: str = match cur.items[i].key { .Some(v) => v.clone(), .None => cur.items[i].name.clone() }
+                            if k == wk { same = i.to_i64(); break }
+                        }
+                    },
+                    .None => (),
+                }
+                if same >= 0i64 { m.index = same.to_u64() }
+                else { m.index = std.num.min<u64>(at, cur.items.len() - 1u64) }
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn Menu.back(mut m: Menu) -> bool {
+    match m.page {
+        .Some(_) => {
+            m.page = .None
+            m.index = 0u64
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn Menu.close(mut m: Menu) {
+    m.page = .None
+    m.index = 0u64
+}
+
+pub fn Menu.step(mut m: Menu, delta: i64, count: u64, skip_headers: bool) {
+    if count == 0u64 { return }
+    let mut_i: i64 = m.index.to_i64()
+    let c: i64 = count.to_i64()
+    for _try in 0..count {
+        mut_i = ((mut_i + delta) % c + c) % c
+        let idx: u64 = mut_i.to_u64()
+        let skip: bool = match m.page {
+            .Some(p) => skip_headers && p.kind is .List && idx < p.items.len() && p.items[idx].header,
+            .None => false,
+        }
+        if !skip { break }
+    }
+    m.index = mut_i.to_u64()
+}
+
+pub fn Menu.clamp(mut m: Menu, count: u64) {
+    if count == 0u64 { m.index = 0u64; return }
+    if m.index >= count { m.index = count - 1u64 }
+}
+
+pub fn Menu.select(mut m: Menu, index: u64) {
+    m.index = index
+    m.armed = .None
+}
+
+pub fn list_window(count: u64, selected: u64) -> u64 {
+    let half: u64 = MENU_ROWS / 2u64
+    let lo: u64 = if selected > half { selected - half } else { 0u64 }
+    let max_lo: u64 = if count > MENU_ROWS { count - MENU_ROWS } else { 0u64 }
+    std.num.min<u64>(lo, max_lo)
+}
+
+pub fn filter_root(items: Vec<MenuItem>, typed: str) -> Vec<MenuItem> {
+    let raw: str = if typed.starts_with("/") { typed[1u64..typed.len()].clone() } else { typed.clone() }
+    let query: str = std.text.ascii_lower_str(raw)
+    let out: Vec<MenuItem> = []
+    for i in 0..items.len() {
+        let item: MenuItem = items[i].clone()
+        if std.text.ascii_lower_str(item.name).starts_with(query) { out.push(item) }
+    }
+    out
+}
+
+fn pad_end(text: str, width: u64) -> str {
+    let out: str = text.clone()
+    if render.visible_length(text) < width {
+        let n: u64 = width - render.visible_length(text)
+        for _i in 0..n { out.push(" ") }
+    }
+    out
+}
+
+fn count_nonheader(items: Vec<MenuItem>, upto: u64) -> u64 {
+    let n: u64 = 0u64
+    let lim: u64 = std.num.min<u64>(upto, items.len())
+    for i in 0..lim { if !items[i].header { n += 1u64 } }
+    n
+}
+
+pub fn list_rows(items: Vec<MenuItem>, selected: u64, title: str, empty: str, armed: Option<str>, hint: str) -> Vec<str> {
+    let rows: Vec<str> = []
+    if title.len() > 0u64 {
+        rows.push("${render.ANSI_BOLD}${ORANGE}$title${render.ANSI_RESET}")
+    }
+    if items.len() == 0u64 {
+        rows.push("  ${render.ANSI_DIM}$empty${render.ANSI_RESET}")
+        return rows
+    }
+    let start: u64 = list_window(items.len(), selected)
+    let mut_width: u64 = 0u64
+    for item in items {
+        if !item.header {
+            let w: u64 = render.visible_length(item.name)
+            if w > mut_width { mut_width = w }
+        }
+    }
+    let width: u64 = mut_width + 4u64
+    let end: u64 = std.num.min<u64>(start + MENU_ROWS, items.len())
+    for i in start..end {
+        let item: MenuItem = items[i].clone()
+        if item.header {
+            let line: str = "  ${render.ANSI_BOLD}${render.ANSI_CREAM}${item.name}${render.ANSI_RESET}"
+            if item.description.len() > 0u64 {
+                line.push("  ${render.ANSI_DIM}${item.description}${render.ANSI_RESET}")
+            }
+            rows.push(line)
+            continue
+        }
+        let chosen: bool = i == selected
+        let arrow: str = if chosen { "${ORANGE}→${render.ANSI_RESET} " } else { "  " }
+        let bold: str = if chosen { render.ANSI_BOLD } else { "" }
+        let name: str = "${arrow}${bold}${ORANGE}${pad_end(item.name, width)}${render.ANSI_RESET}"
+        let mark: str = if item.current { "${ORANGE}● ${render.ANSI_RESET}" }
+            else if item.off { "${render.ANSI_DIM}○ ${render.ANSI_RESET}" }
+            else { "" }
+        let is_armed: bool = match (item.key, armed) {
+            (.Some(k), .Some(a)) => k == a,
+            _ => false,
+        }
+        let about: str = if is_armed { "${render.ANSI_AMANITA}Del again to remove${render.ANSI_RESET}" }
+            else if chosen { "${render.ANSI_CREAM}${item.description}${render.ANSI_RESET}" }
+            else { "${render.ANSI_DIM}${item.description}${render.ANSI_RESET}" }
+        rows.push("${name}${mark}${about}")
+    }
+    let position: u64 = count_nonheader(items, selected + 1u64)
+    let total: u64 = count_nonheader(items, items.len())
+    let foot: str = "  ${render.ANSI_DIM}(${position}/${total})"
+    let line: str = foot
+    if hint.len() > 0u64 { line.push("  ${hint}") }
+    line.push(render.ANSI_RESET)
+    rows.push(line)
+    rows
+}
+
+pub fn page_rows(page: MenuPage, selected: u64, text: str, armed: Option<str>) -> Vec<str> {
+    match page.kind {
+        .List => list_rows(page.items, selected, page.title, page.empty, armed, page.hint),
+        .Input => {
+            let shown: str = if page.secret {
+                let out: str = ""
+                for i in 0..text.len() { out.push("•") }
+                out
+            } else { text.clone() }
+            [
+                "${render.ANSI_BOLD}${ORANGE}${page.title}${render.ANSI_RESET}",
+                "  ${ORANGE}${page.label}${render.ANSI_RESET}  ${shown}${render.ANSI_INVERSE} ${render.ANSI_RESET}",
+                "  ${render.ANSI_DIM}${page.hint}${render.ANSI_RESET}",
+            ]
+        },
+        .Info => {
+            let rows: Vec<str> = ["${render.ANSI_BOLD}${ORANGE}${page.title}${render.ANSI_RESET}"]
+            for line in page.lines { rows.push(line.clone()) }
+            let hint: str = if page.hint.len() > 0u64 { page.hint.clone() } else { "Esc to go back" }
+            rows.push("  ${render.ANSI_DIM}${hint}${render.ANSI_RESET}")
+            rows
+        },
+    }
+}

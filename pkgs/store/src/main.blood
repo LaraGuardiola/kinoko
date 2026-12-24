@@ -1,0 +1,22 @@
+namespace store;
+
+pub fn main() -> u8 needs { std.sys.Stdio }
+    fails {
+        std.sys.IoError,
+        std.Malformed,
+        std.os.Errno,
+        store.session.SessionError,
+        std.json.Bad,
+        sql.Error,
+    }
+{
+    let code: u8 = provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { sql.sqlite.Memory } {
+            store.demo.demo_store()?
+            store.demo.demo_db()?
+            0u8
+        }
+    }
+    let _ = std.sys.Stdio.write_out("kinoko store prototype\n")?
+    code
+}

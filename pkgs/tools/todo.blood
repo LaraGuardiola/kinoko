@@ -1,0 +1,96 @@
+namespace ktools;
+
+pub const TODO_TOOL: str = "todo";
+
+@derive(Copy, std.Eq)
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Done,
+}
+
+pub struct Todo {
+    pub text: str,
+    pub status: TodoStatus,
+}
+
+fn status_from_str(s: str) -> Option<TodoStatus> {
+    if s == "pending" { Option.Some(TodoStatus.Pending) }
+    else if s == "in_progress" { Option.Some(TodoStatus.InProgress) }
+    else if s == "done" { Option.Some(TodoStatus.Done) }
+    else { Option.None }
+}
+
+fn status_mark(st: TodoStatus) -> str {
+    match st {
+        TodoStatus.Pending => "[ ]",
+        TodoStatus.InProgress => "[>]",
+        TodoStatus.Done => "[x]",
+    }
+}
+
+pub fn parse_todos(args: std.json.Value) -> Result<Vec<Todo>, str> {
+    let items_val: std.json.Value = match core.jsonx.object_get(args, "items") {
+        .Some(v) => v,
+        .None => return Result.Err { error: "items must be a non-empty list of { text, status }" },
+    };
+    let items: Vec<std.json.Value> = match core.jsonx.array_elems(items_val) {
+        .Some(v) => v,
+        .None => return Result.Err { error: "items must be a non-empty list of { text, status }" },
+    };
+    if items.len() == 0u64 { return Result.Err { error: "items must be a non-empty list of { text, status }" } };
+    let out: Vec<Todo> = Vec.with_capacity(items.len());
+    for i in 0..items.len() {
+        let item: std.json.Value = items[i];
+        let text_opt: Option<str> = core.jsonx.object_get_str(item, "text");
+        let status_opt: Option<str> = core.jsonx.object_get_str(item, "status");
+        let text: str = match text_opt {
+            .Some(v) => v,
+            .None => return Result.Err { error: "item ${i + 1u64} needs a text" },
+        };
+        let trimmed: str = std.text.trim(text);
+        if trimmed.len == 0u64 { return Result.Err { error: "item ${i + 1u64} needs a text" } };
+        let status_str: str = match status_opt {
+            .Some(v) => v,
+            .None => return Result.Err { error: "item ${i + 1u64}: status must be pending, in_progress or done" },
+        };
+        let status: TodoStatus = match status_from_str(status_str) {
+            .Some(v) => v,
+            .None => return Result.Err { error: "item ${i + 1u64}: status must be pending, in_progress or done" },
+        };
+        out.push(Todo { text: trimmed, status })
+    };
+    Result.Ok { value: out }
+}
+
+pub fn plan_text(todos: Vec<Todo>) -> str {
+    let done: u64 = 0u64;
+    let list: str = "";
+    for i in 0..todos.len() {
+        let t: Todo = todos[i];
+        if t.status is TodoStatus.Done { done += 1u64 };
+        if i > 0u64 { list.push("\n") };
+        list.push("${status_mark(t.status)} ${t.text}")
+    };
+    let next: str = if done == todos.len() {
+        "All done. If more work comes up (a fix, a check, a follow-up), add it to this same list (keep the done items) and send it again."
+    } else {
+        "Keep it current: send the whole list again when an item starts or finishes, adding any new work to it."
+    };
+    "Plan: ${done}/${todos.len()} done\n${list}\n${next}"
+}
+
+pub fn todo_description() -> str {
+    "Your todo list: the plan the user sees in kinoko's side panel. When the user asks for a todo list, a checklist or a plan, this is it: never a file. Keep a short plan for a task with several steps. Send the WHOLE list every time. Mark the step you start as in_progress (one at a time) and each finished step as done. When new work comes up (a fix, a check, a follow-up), add it to the same list, keeping the done items, even after everything was done. Skip it for one-step tasks."
+}
+
+pub fn todo_schema() -> std.json.Value {
+    schema(r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"text":{"type":"string","description":"the step, a few words"},"status":{"type":"string","enum":["pending","in_progress","done"]}},"required":["text","status"]}}},"required":["items"]}"#)
+}
+
+pub fn todo_tool(args: std.json.Value) -> core.ToolResult {
+    match parse_todos(args) {
+        Result.Ok { value: todos } => core.ToolResult { text: plan_text(todos), ok: true },
+        Result.Err { error: message } => core.ToolResult { text: "ERROR: ${message}", ok: false },
+    }
+}

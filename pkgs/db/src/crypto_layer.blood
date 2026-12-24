@@ -1,0 +1,270 @@
+/// Encrypted SQLite layer (`sql.Db`) backed by an in-memory SQLite image re-encrypted atomically.
+namespace kinoko_db
+
+@derive(Copy, Eq, Show)
+pub enum DbPrivacyMode {
+    PrivatePq,
+    Passphrase,
+    Ephemeral,
+    Plain,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DbCipher {
+    Aes256Gcm,
+    Chacha20Poly1305,
+}
+
+pub struct DbOpenOptions {
+    pub mode: DbPrivacyMode = .PrivatePq,
+    pub passphrase: str = "",
+    pub iterations: u32 = 100_000u32,
+    pub cipher: DbCipher = .Aes256Gcm,
+    pub home: str = "",
+    pub identity: Option<core.PqIdentity> = .None,
+}
+
+pub fn cipher_id(cipher: DbCipher) -> u8 {
+    if cipher is .Chacha20Poly1305 { CIPHER_CHACHA20_POLY1305 } else { CIPHER_AES_256_GCM }
+}
+
+pub fn cipher_name(cipher: DbCipher) -> str {
+    if cipher is .Chacha20Poly1305 { "ChaCha20-Poly1305" } else { "AES-256-GCM" }
+}
+
+pub fn mode_name(mode: DbPrivacyMode) -> str {
+    match mode {
+        .PrivatePq => "private-pq",
+        .Passphrase => "passphrase",
+        .Ephemeral => "ephemeral",
+        .Plain => "plain",
+    }
+}
+
+pub fn cipher_from_id(id: u8) -> Option<DbCipher> {
+    if id == CIPHER_AES_256_GCM { .Some(.Aes256Gcm) } else if id == CIPHER_CHACHA20_POLY1305 { .Some(.Chacha20Poly1305) } else { .None }
+}
+
+priv fn map_pq(e: PqError) -> sql.Error {
+    match e {
+        .InvalidCiphertext | .BadTag | .InvalidKey | .InvalidLength => sql.Error.Internal,
+        .Random => sql.Error.Internal,
+        .Crypto => sql.Error.Internal,
+        .Io => sql.Error.Connection,
+    }
+}
+
+priv fn map_identity(e: IdentityError) -> sql.Error {
+    match e {
+        .Io => sql.Error.Connection,
+        .Random => sql.Error.Internal,
+        .Json | .Invalid | .CorruptKey | .Crypto => sql.Error.Internal,
+    }
+}
+
+priv fn resolve_home(home: str) -> str {
+    if home.len > 0u64 { return home.clone() }
+    "."
+}
+
+priv fn ensure_parent(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    if path.contains("/") {
+        let parent: str = std.path.parent(path) ?? "."
+        if !parent.is_empty() {
+            try { std.sys.Fs.make_dir_all(parent)? } catch { _ => fail sql.Error.Connection }
+        }
+    }
+}
+
+pub fn write_atomic_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { sql.Error } {
+    ensure_parent(path)?
+    try { std.sys.Fs.write(path, bytes)? } catch { _ => fail sql.Error.Connection }
+    // Best-effort private file mode (0600).
+    if (try { std.sys.Fs.open(path, .Read)? }) is .Ok(fd) {
+        defer std.sys.Fs.close_quiet(move fd)
+        try { std.sys.set_file_mode(fd, 384u32)? } catch { _ => fail sql.Error.Connection }
+    }
+}
+
+pub fn read_existing_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { sql.Error } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => fail sql.Error.Connection }
+    if !exists { return Option<Vec<u8>>.None }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail sql.Error.Connection }
+    if bytes.len() == 0u64 { return Option<Vec<u8>>.None }
+    Option<Vec<u8>>.Some { value: move bytes }
+}
+
+priv struct StoreInit {
+    handle: u64,
+    state: Option<ContainerState>,
+    mode: DbPrivacyMode,
+}
+
+priv fn store_init_handle(i: StoreInit) -> u64 { i.handle }
+priv fn store_init_mode(i: StoreInit) -> DbPrivacyMode { i.mode }
+priv fn store_init_state_copy(i: StoreInit) -> Option<ContainerState> {
+    match i.state {
+        .Some(k) => .Some(ContainerState {
+            key_mode: k.key_mode,
+            cipher: k.cipher,
+            db_id: k.db_id,
+            dek: k.dek,
+            salt: k.salt,
+            kdf_iterations: k.kdf_iterations,
+            pq_public_key: k.pq_public_key.clone(),
+            kek: k.kek,
+        }),
+        .None => .None,
+    }
+}
+priv fn new_atomic_u64() -> std.sync.Atomic<u64> { std.sync.Atomic.new<u64>(0u64) }
+
+priv fn open_store(path: str, opts: DbOpenOptions) -> StoreInit needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let mode: DbPrivacyMode = opts.mode
+    if mode is .Ephemeral {
+        let img: [u8; 0] = []
+        let handle = abi_open_image(img)?
+        return StoreInit { handle, state: Option<ContainerState>.None, mode }
+    }
+    if mode is .Plain {
+        let existing = read_existing_file(path)?
+        let image: Vec<u8> = match existing { .Some(b) => move b, .None => Vec.new<u8>() }
+        let handle = abi_open_image(image.view_of())?
+        return StoreInit { handle, state: Option<ContainerState>.None, mode }
+    }
+    let cipher_id_v: u8 = cipher_id(opts.cipher)
+    if mode is .Passphrase {
+        if opts.passphrase.is_empty() { fail sql.Error.Usage }
+        let existing = read_existing_file(path)?
+        match existing {
+            .Some(raw) => {
+                let (state, image) = try {
+                    container_open_passphrase(raw.view_of(), cipher_id_v, opts.passphrase)?
+                } catch { e => fail map_pq(e) }
+                let handle = abi_open_image(image.view_of())?
+                return StoreInit { handle, state: .Some(state), mode }
+            },
+            .None => {
+                let state = try {
+                    container_new_passphrase(cipher_id_v, opts.passphrase, opts.iterations)?
+                } catch { e => fail map_pq(e) }
+                let empty: [u8; 0] = []
+                let sealed = try { container_seal(state, empty)? } catch { e => fail map_pq(e) }
+                write_atomic_file(path, sealed)?
+                let handle = abi_open_image(empty)?
+                return StoreInit { handle, state: .Some(state), mode }
+            },
+        }
+    }
+    // private-pq
+    let home = resolve_home(opts.home)
+    let identity: core.PqIdentity = match opts.identity {
+        .Some(id) => id,
+        .None => try { load_or_create_pq_identity(home)? } catch { e => fail map_identity(e) },
+    }
+    let existing = read_existing_file(path)?
+    match existing {
+        .Some(raw) => {
+            let (state, image) = try {
+                container_open_pq(raw.view_of(), cipher_id_v, identity.secret_key.view_of())?
+            } catch { e => fail map_pq(e) }
+            let handle = abi_open_image(image.view_of())?
+            StoreInit { handle, state: .Some(state), mode }
+        },
+        .None => {
+            let state = try {
+                container_new_pq(cipher_id_v, identity.public_key.view_of())?
+            } catch { e => fail map_pq(e) }
+            let empty: [u8; 0] = []
+            let sealed = try { container_seal(state, empty)? } catch { e => fail map_pq(e) }
+            write_atomic_file(path, sealed)?
+            let handle = abi_open_image(empty)?
+            StoreInit { handle, state: .Some(state), mode }
+        },
+    }
+}
+
+priv fn persist_store(handle: u64, path: str, mode: DbPrivacyMode, state: Option<ContainerState>) needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    if mode is .Ephemeral { return }
+    let image: Vec<u8> = abi_export_image(handle)?
+    if mode is .Plain {
+        write_atomic_file(path, image)?
+        return
+    }
+    let keys: ContainerState = match state {
+        .Some(k) => k,
+        .None => fail sql.Error.Internal,
+    }
+    let sealed: Vec<u8> = try {
+        container_seal(keys, image.view_of())?
+    } catch { e => fail map_pq(e) }
+    write_atomic_file(path, sealed)?
+}
+
+priv fn begin_sql(mode: sql.TxMode) -> str {
+    match mode {
+        .Immediate => "BEGIN IMMEDIATE",
+        .Exclusive => "BEGIN EXCLUSIVE",
+        .Deferred => "BEGIN DEFERRED",
+        .ReadOnly => "BEGIN DEFERRED",
+    }
+}
+
+/// Encrypted SQLite layer. Default mode is `private-pq` (`X25519-ML-KEM-768` + AEAD).
+pub layer Open(path: str, options: DbOpenOptions): sql.Db needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    // Serialize container open/read/modify/write across processes for every file-backed mode.
+    let lock_fd: Option<std.os.Fd> = lock_opt(path, options)?
+    defer release_lock_opt(move lock_fd)
+    let init: StoreInit = open_store(path, options)?
+    let mode: DbPrivacyMode = store_init_mode(init)
+    let handle: u64 = store_init_handle(init)
+    let state: Option<ContainerState> = store_init_state_copy(init)
+    let tx_active: std.sync.Atomic<u64> = new_atomic_u64()
+    let tx_seq: std.sync.Atomic<u64> = new_atomic_u64()
+    defer abi_close(handle)
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let _ = stmt_id
+        let out: sql.BatchOut = abi_run(handle, s, params, kind)?
+        if tx is .Auto && !(kind is .Query) {
+            persist_store(handle, path, mode, state)?
+        }
+        out
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        abi_exec_script(handle, s)?
+        persist_store(handle, path, mode, state)?
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let id: u64 = std.sync.Atomic.fetch_add(tx_seq, 1u64, .Relaxed) + 1u64
+        let (_, ok) = std.sync.Atomic.compare_exchange(tx_active, 0u64, id, .AcqRel, .Acquire)
+        if !ok { fail sql.Error.Transaction }
+        let res: Result<(), sql.Error> = try { abi_exec(handle, begin_sql(mode))?; .Ok(()) } catch { e => .Err(e) }
+        match res {
+            .Ok(_) => id,
+            .Err(e) => {
+                std.sync.Atomic.store(tx_active, 0u64, .Release)
+                fail e
+            },
+        }
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        if tx_id == 0u64 || std.sync.Atomic.load(tx_active, .Acquire) != tx_id { fail sql.Error.Transaction }
+        abi_exec(handle, "COMMIT")?
+        std.sync.Atomic.store(tx_active, 0u64, .Release)
+        persist_store(handle, path, mode, state)?
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        if tx_id == 0u64 || std.sync.Atomic.load(tx_active, .Acquire) != tx_id { fail sql.Error.Transaction }
+        let res: Result<(), sql.Error> = try { abi_exec(handle, "ROLLBACK")?; .Ok(()) } catch { e => .Err(e) }
+        std.sync.Atomic.store(tx_active, 0u64, .Release)
+        match res { .Ok(_) => (), .Err(e) => fail e }
+    }
+}
+

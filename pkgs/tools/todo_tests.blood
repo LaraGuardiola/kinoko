@@ -1,0 +1,14 @@
+namespace ktools;
+
+test "todo: plan text, all done message and parse errors" {
+    let args: std.json.Value = core.jsonx.parse(r#"{"items":[{"text":"read the loop","status":"done"},{"text":"write the parser","status":"in_progress"},{"text":"tests","status":"pending"}]}"#)?;
+    let res: core.ToolResult = todo_tool(args);
+    assert res.ok;
+    assert res.text == "Plan: 1/3 done\n[x] read the loop\n[>] write the parser\n[ ] tests\nKeep it current: send the whole list again when an item starts or finishes, adding any new work to it.";
+    let all: Vec<Todo> = [Todo { text: "a", status: TodoStatus.Done }];
+    assert plan_text(all).contains("All done. If more work comes up");
+    assert todo_description().contains("add it to the same list, keeping the done items, even after everything was done");
+    assert todo_tool(core.jsonx.parse(r#"{}"#)?).text == "ERROR: items must be a non-empty list of { text, status }";
+    assert todo_tool(core.jsonx.parse(r#"{"items":[{"text":"","status":"done"}]}"#)?).text == "ERROR: item 1 needs a text";
+    assert todo_tool(core.jsonx.parse(r#"{"items":[{"text":"x","status":"doing"}]}"#)?).text == "ERROR: item 1: status must be pending, in_progress or done"
+}

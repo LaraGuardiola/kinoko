@@ -1,0 +1,566 @@
+/// `kinoko serve` entry point and runnable hub prototype: CLI subcommands, QR pairing, Tailscale
+/// exposure, LAN TLS, task supervision, and graceful shutdown.
+namespace server
+
+pub struct ServeArgs {
+    pub argv: Vec<str>,
+    pub command: Vec<str>,
+    pub version: str,
+    pub home: str,
+}
+
+struct StateRec {
+    pub pid: u64,
+    pub port: u16,
+    pub url: str,
+    pub funnel: bool,
+    pub lan_url: str,
+    pub lan_fingerprint: str,
+}
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(std.bytes.of_str("${s}\n"))?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn log_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn flag(argv: Vec<str>, name: str) -> Option<str> {
+    let pre: str = "--${name}"
+    for i in 0..argv.len() {
+        if argv[i] == pre && i + 1u64 < argv.len() {
+            return .Some(argv[i + 1u64].clone())
+        }
+    }
+    .None
+}
+
+priv fn has_flag(argv: Vec<str>, name: str) -> bool {
+    let pre: str = "--${name}"
+    for i in 0..argv.len() {
+        if argv[i] == pre { return true }
+    }
+    false
+}
+
+priv fn parse_port(value: Option<str>, fallback: u16) -> u16 {
+    let .Some(raw) = value else { return fallback }
+    let parsed: Option<u64> = try {
+        Option.Some(std.num.parse_u64(std.text.trim(raw))?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    match parsed {
+        .Some(n) if n <= std.u16.MAX.to_u64() => n.to_u16(),
+        _ => fallback,
+    }
+}
+
+priv fn ago(now: u64, then_opt: Option<u64>) -> str {
+    let .Some(then) = then_opt else { return "never" }
+    if then == 0u64 { return "never" }
+    let mins: u64 = if now > then { (now - then) / 60_000u64 } else { 0u64 }
+    if mins < 1u64 { return "just now" }
+    if mins < 60u64 { return "${mins}m ago" }
+    if mins < 1440u64 { return "${mins / 60u64}h ago" }
+    "${mins / 1440u64}d ago"
+}
+
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } {
+    let dir: str = std.path.parent(path) ?? "."
+    if dir.len() > 0u64 { let _ = std.sys.Fs.make_dir_all(dir) ?? () }
+    let f_res: Result<std.sys.AtomicFile, std.sys.IoError> = try {
+        Result.Ok(std.sys.AtomicFile.create(path, 384u32)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let f: std.sys.AtomicFile = match f_res { .Ok(v) => v, .Err(_) => return }
+    let bytes: [u8] = text
+    let wrote: Result<(), std.sys.IoError> = try {
+        let _ = f.write_all(bytes)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    match wrote {
+        .Ok(_) => {
+            let committed: bool = try {
+                f.commit()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = committed
+        },
+        .Err(_) => f.abort(),
+    }
+}
+
+priv fn read_text_quiet(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+priv fn state_path(home: str) -> str {
+    std.path.join(std.path.join(home, ".kinoko"), "serve-state.json")
+}
+
+priv fn hub_state_path(home: str) -> str {
+    std.path.join(std.path.join(home, ".kinoko"), "hub.json")
+}
+
+priv fn devices_path(home: str) -> str {
+    std.path.join(std.path.join(home, ".kinoko"), "serve.json")
+}
+
+priv fn hub_socket_path(home: str) -> str {
+    std.path.join(std.path.join(home, ".kinoko"), "serve.sock")
+}
+
+priv fn pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0u64 { return false }
+    try {
+        std.sys.Process.kill(pid, 0)?;
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+priv fn read_state(home: str) -> Option<StateRec> needs { std.sys.Fs } {
+    let text: str = read_text_quiet(state_path(home))
+    if text.len() == 0u64 { return .None }
+    let parsed: Option<std.json.Value> = parse(text)
+    let .Some(v) = parsed else { return .None }
+    let pid: u64 = field_u64(v, "pid") ?? 0u64
+    let port: u16 = (field_u64(v, "port") ?? 0u64).to_u16()
+    let url: str = field_str(v, "url") ?? ""
+    let funnel: bool = field_bool(v, "funnel") ?? false
+    let (lu, lf): (str, str) = match field(v, "lan") {
+        .Some(l) => (field_str(l, "url") ?? "", field_str(l, "fingerprint") ?? ""),
+        .None => ("", ""),
+    }
+    .Some(StateRec { pid, port, url, funnel, lan_url: lu, lan_fingerprint: lf })
+}
+
+priv fn running(home: str) -> Option<StateRec> needs { std.sys.Fs, std.sys.Process } {
+    match read_state(home) {
+        .Some(st) => if pid_alive(st.pid) { .Some(st) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn qr_print(link: str) needs { std.sys.Stdio } {
+    let code_res: Result<integrations.qr.QrCode, integrations.qr.QrTooLong> = try {
+        Result.Ok(integrations.qr.encode(link)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match code_res {
+        .Ok(code) => out_line(integrations.qr.text(code)),
+        .Err(_) => out_line(link),
+    }
+}
+
+priv fn show_pairing(devices: integrations.devices.Devices, url: str, lan_url: str, lan_fp: str)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock } {
+    let now: u64 = now_ms()
+    let code_res: Result<str, str> = try {
+        Result.Ok(devices.code(now)?)
+    } catch {
+        std.sys.IoError { .. } => Result.Err("io"),
+        std.os.Errno { .. } => Result.Err("rng"),
+    }
+    let code: str = match code_res { .Ok(c) => c, .Err(_) => { out_line("could not make a pairing code"); return } }
+    let has_lan: bool = lan_url.len() > 0u64 && lan_fp.len() > 0u64
+    let link: str = integrations.links.pair_link(
+        url.clone(),
+        code.clone(),
+        if has_lan { Option.Some(lan_url.clone()) } else { Option.None },
+        if has_lan { Option.Some(lan_fp.clone()) } else { Option.None },
+    )
+    qr_print(link)
+    out_line("Scan it with the kinoko app (good for 10 minutes, once).")
+    if has_lan {
+        out_line("or paste in the app: ${link}")
+    } else {
+        out_line("by hand: ${url}  code ${code}")
+    }
+    if url.starts_with("http://127.0.0.1") && !has_lan {
+        out_line("this address is this computer only: without Tailscale the phone cannot reach it")
+    }
+}
+
+priv fn show_lab(devices: integrations.devices.Devices, st: StateRec)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock } {
+    let now: u64 = now_ms()
+    let local_base: str = "http://127.0.0.1:${st.port}"
+    let c1: str = devices.code(now) ?? ""
+    out_line("Kinoko Lab, a live look inside kinoko. On this computer: ${integrations.links.lab_link(local_base, c1)}")
+    if st.lan_url.len() > 0u64 {
+        let c2: str = devices.code(now) ?? ""
+        let home_link: str = integrations.links.lab_link(st.lan_url, c2)
+        out_line("")
+        out_line("AT HOME: this network, no Tailscale needed")
+        qr_print(home_link)
+        out_line(home_link)
+        out_line("The browser warns about the certificate once: it is this hub's own. Its SHA-256 should read")
+        out_line(integrations.certs.fingerprint_hex(st.lan_fingerprint))
+    }
+    if !st.url.starts_with("http://127.0.0.1") && st.url != st.lan_url {
+        let c3: str = devices.code(now) ?? ""
+        let away: str = integrations.links.lab_link(st.url, c3)
+        out_line("")
+        out_line("ANYWHERE: through Tailscale (the device needs it)")
+        qr_print(away)
+        out_line(away)
+    }
+    out_line("")
+    out_line("Each link works once, for ten minutes; a browser stays paired (`kinoko serve devices`).")
+}
+
+priv fn serve_devices_sub(devices: integrations.devices.Devices) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let list: Vec<integrations.devices.Device> = devices.list()
+    if list.len() == 0u64 { out_line("no paired devices: `kinoko serve pair`") }
+    let now: u64 = now_ms()
+    for d in list {
+        out_line("${d.id}  ${d.name} paired ${ago(now, Option.Some(d.created))}, seen ${ago(now, d.seen)}")
+    }
+}
+
+priv fn revoke_sub(devices: integrations.devices.Devices, which: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let ok: bool = devices.revoke(which) ?? false
+    if ok { out_line("${which} can no longer connect") } else { out_line("no device ${which} (see `kinoko serve devices`)") }
+}
+
+priv fn write_state_file(home: str, pid: u64, port: u16, url: str, funnel: bool, lan_url: str, lan_fp: str)
+    needs { std.sys.Fs } {
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("pid", ju64(pid))
+    o.push("port", ju64(port.to_u64()))
+    o.push("url", jstr(url))
+    o.push("funnel", jbool(funnel))
+    if lan_url.len() > 0u64 {
+        let l: std.json.ObjectBuilder = jobj()
+        l.push("url", jstr(lan_url))
+        l.push("fingerprint", jstr(lan_fp))
+        o.push("lan", l.finish())
+    }
+    write_private(state_path(home), "${encode(o.finish())}\n")
+}
+
+priv fn write_hub_state_file(home: str, pid: u64, port: u16, socket: str, started_ms: u64, url: str)
+    needs { std.sys.Fs } {
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("pid", ju64(pid))
+    o.push("port", ju64(port.to_u64()))
+    o.push("socket", jstr(socket))
+    o.push("startedAt", ju64(started_ms))
+    if url.len() > 0u64 { o.push("url", jstr(url)) }
+    write_private(hub_state_path(home), "${encode(o.finish())}\n")
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path) ?? false { let _ = std.sys.Fs.remove(path) ?? () }
+}
+
+pub fn run_serve(args: ServeArgs) -> u8
+    needs {
+        std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process,
+        std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Random,
+        std.tasks.Tasks, http.Client,
+    } fails { std.sys.IoError } {
+    let argv: Vec<str> = args.argv.clone()
+    let home: str = if args.home.len() > 0u64 { args.home.clone() } else { std.sys.Env.var("HOME") ?? "." }
+    let devices: integrations.devices.Devices = integrations.devices.Devices.new(devices_path(home))
+    let sub: str = if argv.len() > 0u64 && !argv[0].starts_with("--") { argv[0].clone() } else { "" }
+    let pair_now: bool = sub == "pair"
+
+    if pair_now {
+        match running(home) {
+            .Some(st) => {
+                show_pairing(devices, st.url, st.lan_url, st.lan_fingerprint)
+                return 0u8
+            },
+            .None => (),
+        }
+    }
+    if sub == "lab" {
+        match running(home) {
+            .Some(st) => { show_lab(devices, st); return 0u8 },
+            .None => {
+                out_line("kinoko serve is not running: start it first (`kinoko serve`), then `kinoko serve lab`.")
+                return 1u8
+            },
+        }
+    }
+    if sub == "devices" {
+        serve_devices_sub(devices)
+        return 0u8
+    }
+    if sub == "revoke" {
+        let which: str = if argv.len() > 1u64 { argv[1].clone() } else { "" }
+        revoke_sub(devices, which)
+        return 0u8
+    }
+    if sub.len() > 0u64 && !pair_now {
+        out_line("unknown: kinoko serve ${sub} (pair, lab, devices, revoke)")
+        return 1u8
+    }
+    if running(home) is .Some(_) {
+        out_line("kinoko serve is already running (`kinoko serve pair` to pair a device).")
+        return 1u8
+    }
+
+    let port: u16 = parse_port(flag(argv, "port"), 7878u16)
+    let public_port: u16 = parse_port(flag(argv, "public-port"), 8443u16)
+    let lan_port: u16 = parse_port(flag(argv, "lan-port"), 7879u16)
+    let funnel: bool = has_flag(argv, "funnel")
+    let local: bool = has_flag(argv, "local")
+    let no_lan: bool = has_flag(argv, "no-lan")
+    let no_tailscale: bool = has_flag(argv, "no-tailscale")
+
+    let now: u64 = now_ms()
+    let lan_ips: Vec<str> = if local || no_lan { [] } else { integrations.certs.lan_addresses() }
+    let lan_urls: Vec<str> = lan_ips.map({ ip => "https://${ip}:${lan_port}" })
+    let mut_lan_fp: str = ""
+    let mut_lan_host: str = ""
+    let mut_lan_ready: bool = false
+    if lan_urls.len() > 0u64 {
+        let tls_dir: str = std.path.join(std.path.join(home, ".kinoko"), "tls")
+        mut_lan_host = lan_ips[0].clone()
+        let id_res: Result<integrations.certs.Identity, str> = try {
+            Result.Ok(integrations.certs.identity_in(tls_dir, "kinoko", mut_lan_host, std.time.Timestamp { ns: now.to_i64() * 1_000_000i64 })?)
+        } catch {
+            _ => Result.Err("tls identity error"),
+        }
+        match id_res {
+            .Ok(id) => { mut_lan_fp = id.fingerprint.clone(); mut_lan_ready = true },
+            .Err(_) => mut_lan_ready = false,
+        }
+    }
+
+    let devices_file: str = devices_path(home)
+    let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig {
+        addr: http.LOOPBACK,
+        port,
+        max_conns: 256u64,
+        tick_ms: Option.Some(50u64),
+        drain_ms: 500u64,
+    })?
+    let actual_port: u16 = handle.port()
+    let sig: std.sys.SignalWatcher = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    } catch {
+        std.sys.IoError { .. } => {
+            srv.close()
+            handle.release()
+            fail std.sys.io(std.sys.IoKind.Invalid, "signals")
+        },
+    }
+
+    let state = hub_new(args.command, args.version)
+    let lab_root: str = find_lab_root()
+    let sessions_dir: str = std.path.join(std.path.join(home, ".kinoko"), "sessions")
+    let uploads_dir: str = std.path.join(std.path.join(home, ".kinoko"), "uploads")
+    let socket_path: str = hub_socket_path(home)
+    let speech_config: str = std.path.join(std.path.join(home, ".kinoko"), "voice.json")
+    let speech_voices: str = std.path.join(std.path.join(home, ".kinoko"), "voices")
+    hub_configure(state, HubConfig {
+        profile: "",
+        sessions_dir: sessions_dir.clone(),
+        uploads_dir: uploads_dir.clone(),
+        home: home.clone(),
+        devices_file: devices_file.clone(),
+        lab_root: lab_root.clone(),
+        speech_config: speech_config.clone(),
+        speech_voices: speech_voices.clone(),
+        version: args.version.clone(),
+        lan_urls: lan_urls.clone(),
+        lan_fingerprint: mut_lan_fp.clone(),
+        lan_host: mut_lan_host.clone(),
+    })
+
+    let profile: str = read_text_quiet(std.path.join(std.path.join(home, ".kinoko"), "profile.json"))
+    let _ = profile
+    let mut_url: str = "http://127.0.0.1:${actual_port}"
+    let mut_shared: bool = false
+    out_line("kinoko serve ${args.version}")
+    out_line("  local    ${mut_url}")
+    if !local && !no_tailscale {
+        match integrations.tailscale.tailnet() {
+            .Err(why) => out_line("  tailscale off: ${why}"),
+            .Ok(tn) => {
+                let ex: Result<str, str> = integrations.tailscale.expose(integrations.tailscale.ExposeOptions {
+                    port: actual_port,
+                    public_port,
+                    funnel,
+                    dns: tn.dns.clone(),
+                })
+                match ex {
+                    .Err(why) => out_line("  tailscale could not share: ${why}"),
+                    .Ok(url) => {
+                        mut_url = url
+                        mut_shared = true
+                        out_line("  shared   ${mut_url}")
+                    },
+                }
+            },
+        }
+    }
+    let lan_url: str = if mut_lan_ready && lan_urls.len() > 0u64 { lan_urls[0].clone() } else { "" }
+    if lan_url.len() > 0u64 {
+        out_line("  lan      ${lan_url}  (this network, encrypted: no Tailscale needed here)")
+    }
+    if lan_url.len() > 0u64 && !mut_shared { mut_url = lan_url.clone() }
+
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    write_state_file(home, pid, actual_port, mut_url, funnel, lan_url, mut_lan_fp)
+    write_hub_state_file(home, pid, actual_port, socket_path, now, mut_url)
+
+    let paired: Vec<integrations.devices.Device> = devices.list()
+    let devices_summary: str = if paired.len() == 0u64 {
+        "none yet"
+    } else {
+        let parts: Vec<str> = []
+        for d in paired { parts.push("${d.name}") }
+        std.text.join(parts, ", ")
+    }
+    out_line("  devices  ${devices_summary}")
+    out_line("")
+    if paired.len() == 0u64 || pair_now {
+        show_pairing(devices, mut_url, lan_url, mut_lan_fp)
+    } else {
+        out_line("  pair one more: kinoko serve pair (in another terminal) . Ctrl+C stops")
+    }
+
+    let lab_for_server: str = lab_root.clone()
+    let mut_serve_err: str = ""
+    provide {
+        http.SseHub.None,
+        http.Ticker.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        HubRoutes(
+            state,
+            devices_file.clone(),
+            sessions_dir.clone(),
+            uploads_dir.clone(),
+            args.version.clone(),
+            lab_for_server,
+            speech_config.clone(),
+            speech_voices.clone(),
+            lan_urls.clone(),
+            mut_lan_fp.clone(),
+            false,
+        ),
+    } {
+        mut_serve_err = scope {
+            let agent_task = fork {
+                let owned = std.sync.Shared.share(state)
+                agent_supervisor(move owned)
+            }
+            let ws_task = fork {
+                let owned = std.sync.Shared.share(state)
+                ws_supervisor(move owned)
+            }
+            let link_task = fork {
+                let owned = std.sync.Shared.share(state)
+                link_listener(move owned, socket_path.clone())
+            }
+            let bridge_task_f = fork {
+                let owned = std.sync.Shared.share(state)
+                bridge_task(move owned, home.clone())
+            }
+            let lan_task_f: Option<std.tasks.Task<(), std.sys.IoError>> = if mut_lan_ready && !local && !no_lan {
+                .Some(fork {
+                    let lan_state = std.sync.Shared.share(state)
+                    let r: Result<(), std.sys.IoError> = try {
+                        lan_server_task(lan_state, lan_port)?
+                        Result.Ok(())
+                    } catch {
+                        std.sys.IoError { .. } => Result.Err(std.sys.io(std.sys.IoKind.Other { code: 1i32 }, "lan")),
+                    }
+                    std.sync.Shared.release_mutex(move lan_state)
+                    match r {
+                        .Ok(_) => (),
+                        .Err(err) => fail err,
+                    }
+                })
+            } else {
+                .None
+            }
+            let run_err: str = try {
+                srv.run_on_signals(sig)?
+                ""
+            } catch {
+                std.sys.IoError { .. } => "io error",
+                http.RouteConflict.Duplicate { .. }
+                | http.RouteConflict.AmbiguousParam { .. }
+                | http.RouteConflict.AmbiguousAffix { .. }
+                | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. }
+                | http.RouteConflict.BacktrackLimitExceeded { .. } => "route conflict",
+            }
+            hub_stop(state)
+            std.tasks.Task.join_ok<()>(move agent_task)
+            std.tasks.Task.join_ok<()>(move ws_task)
+            std.tasks.Task.join_ok<()>(move link_task)
+            std.tasks.Task.join_ok<()>(move bridge_task_f)
+            match lan_task_f {
+                .Some(t) => { let _ = std.tasks.Task.join<(), std.sys.IoError>(move t) },
+                .None => (),
+            }
+            run_err
+        }
+    }
+
+    if mut_shared {
+        integrations.tailscale.unexpose(public_port, funnel)
+    }
+    sig.close() ?? ()
+    handle.release()
+    remove_quiet(state_path(home))
+    remove_quiet(hub_state_path(home))
+    hub_stop(state)
+    std.sync.Shared.release_mutex(move state)
+    out_line("stopped; the share is down")
+    if mut_serve_err.len() > 0u64 { 1u8 } else { 0u8 }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let argv: Vec<str> = []
+    let i: u64 = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => { argv.push(a); }
+            .None => break,
+        }
+        i += 1u64
+        if i > 64u64 { break }
+    }
+    let home: str = std.sys.Env.var("HOME") ?? "."
+    let exe: str = std.sys.Process.self_path() ?? "kinoko"
+    let command: Vec<str> = [exe]
+    provide {
+        std.sys.Env.Snapshot,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Live,
+    } {
+        try {
+            run_serve(ServeArgs { argv, command, version: "0.7.1", home })?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("kinoko serve: could not start")
+                1u8
+            },
+        }
+    }
+}

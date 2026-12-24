@@ -1,0 +1,12 @@
+Package {
+    name: "db"
+    version: "0.1.0"
+    src: "src"
+    entry: "kinoko_db.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

@@ -1,0 +1,266 @@
+/// The slash menu's root, thinking profiles, copy page, sessions facts and help table.
+namespace tui
+
+pub fn root_menu_entries() -> Vec<MenuItem> {
+    [
+        MenuItem { name: "thinking", description: "How much the model thinks: off, low, medium, high, extreme", key: .None, removable: false, current: false, off: false, header: false },
+        MenuItem { name: "models", description: "Pick the model for the next requests", key: .None, removable: false, current: false, off: false, header: false },
+        MenuItem { name: "skills", description: "Install, switch on or off, update or remove skills", key: .None, removable: false, current: false, off: false, header: false },
+        MenuItem { name: "extensions", description: "Install, switch on or off, update or remove extensions", key: .None, removable: false, current: false, off: false, header: false },
+        MenuItem { name: "integrations", description: "Telegram (and more later): notifications, prompts, approvals", key: .None, removable: false, current: false, off: false, header: false },
+        MenuItem { name: "sessions", description: "This directory's sessions: tokens, tools and how they went, resume one", key: .None, removable: false, current: false, off: false, header: false },
+        MenuItem { name: "profile", description: "Switch profile: Amanita, Shiitake, Psilocybe, Morchella, Cordyceps, Mycena", key: .None, removable: false, current: false, off: false, header: false },
+        MenuItem { name: "jobs", description: "Background shells: what runs, its window, stop one", key: .None, removable: false, current: false, off: false, header: false },
+        MenuItem { name: "shell", description: "Your shell, here: run anything (sudo too), exit comes back", key: .None, removable: false, current: false, off: false, header: false },
+        MenuItem { name: "copy", description: "Copy a code block from the replies (or click its ⧉)", key: .None, removable: false, current: false, off: false, header: false },
+        MenuItem { name: "new", description: "Start a new session: empty context, same model", key: .None, removable: false, current: false, off: false, header: false },
+        MenuItem { name: "clear", description: "Clear the screen (the context stays)", key: .None, removable: false, current: false, off: false, header: false },
+        MenuItem { name: "compact", description: "Summarize the history now", key: .None, removable: false, current: false, off: false, header: false },
+        MenuItem { name: "fork", description: "Move the session head back one message", key: .None, removable: false, current: false, off: false, header: false },
+        MenuItem { name: "help", description: "Keys and commands", key: .None, removable: false, current: false, off: false, header: false },
+        MenuItem { name: "quit", description: "Quit kinoko", key: .None, removable: false, current: false, off: false, header: false },
+    ]
+}
+
+pub struct ThinkingProfile {
+    pub name: str
+    pub effort: str
+    pub budget: i64
+    pub description: str
+}
+
+pub fn thinking_profiles() -> Vec<ThinkingProfile> {
+    [
+        ThinkingProfile { name: "off", effort: "off", budget: 0i64, description: "No thinking: answers at once" },
+        ThinkingProfile { name: "low", effort: "low", budget: 2048i64, description: "Brief: at most 2,048 tokens" },
+        ThinkingProfile { name: "medium", effort: "medium", budget: 4096i64, description: "At most 4,096 tokens" },
+        ThinkingProfile { name: "high", effort: "high", budget: 8192i64, description: "At most 8,192 tokens" },
+        ThinkingProfile { name: "extreme", effort: "high", budget: 0i64, description: "Thinks as long as it wants (no cap)" },
+    ]
+}
+
+pub fn thinking_by_name(name: str) -> Option<ThinkingProfile> {
+    for p in thinking_profiles() {
+        if p.name == name { return .Some(ThinkingProfile { name: p.name.clone(), effort: p.effort.clone(), budget: p.budget, description: p.description.clone() }) }
+    }
+    .None
+}
+
+pub fn profile_label(profile: ThinkingProfile, budgets: bool) -> str {
+    let name: str = std.text.ascii_upper_str(profile.name)
+    if budgets && profile.budget > 0i64 && profile.effort != "off" {
+        let out: str = "${name} · "
+        std.text.push_i64(mut out, profile.budget)
+        out
+    } else {
+        name
+    }
+}
+
+pub fn thinking_page(current: Option<str>) -> MenuPage {
+    let page: MenuPage = MenuPage.list("Thinking", .Thinking)
+    for p in thinking_profiles() {
+        let is_current: bool = match current { .Some(c) => c == p.name, .None => false }
+        page.items.push(MenuItem { name: p.name.clone(), description: p.description.clone(), key: .None, removable: false, current: is_current, off: false, header: false })
+    }
+    page
+}
+
+pub fn copy_page(list: Vec<Snippet>) -> MenuPage {
+    let page: MenuPage = MenuPage.list("Copy", .Copy)
+    page.empty = "no code blocks in the replies yet"
+    for i in 0..list.len() {
+        let s: Snippet = list[i].clone()
+        let lines: Vec<str> = s.code.split("\n")
+        let first: str = first_nonempty(lines)
+        let trimmed: str = std.text.trim(first)
+        let preview: str = if trimmed.len > 48u64 {
+            let cut: str = trimmed[0..47u64].clone()
+            "${cut}…"
+        } else { trimmed }
+        let mut_name: str = render.language_name(s.lang)
+        if mut_name == "" { mut_name = "Text" }
+        let mut_desc: str = preview
+        mut_desc.push("  · ")
+        let line_word: str = if lines.len() == 1u64 { "line" } else { "lines" }
+        mut_desc.push("${lines.len()} ${line_word}")
+        let mut_key: str = ""
+        std.text.push_u64(mut mut_key, i)
+        page.items.push(MenuItem { name: mut_name, description: mut_desc, key: .Some(mut_key), removable: false, current: false, off: false, header: false })
+    }
+    page
+}
+
+fn first_nonempty(lines: Vec<str>) -> str {
+    for line in lines {
+        if std.text.trim(line) != "" { return std.text.trim(line) }
+    }
+    ""
+}
+
+pub fn catalog_page(title: str, repo: str, entries: Vec<CatalogEntry>, error: str, action: PageAction, loading: bool) -> MenuPage {
+    let page: MenuPage = MenuPage.list(title, action)
+    let where: str = repo_label(repo)
+    let has_error: bool = error != ""
+    for e in entries {
+        let desc: str = ""
+        if e.here == false { desc.push(store.platforms.platforms_label(e.platforms.clone())) }
+        if e.here == false && e.description != "" { desc.push(" · ") }
+        if e.installed && !e.enabled { desc.push("off · ") }
+        if e.shared { desc.push("shared · ") }
+        desc.push(e.description.clone())
+        page.items.push(MenuItem {
+            name: e.name.clone(),
+            description: desc,
+            key: .Some(e.name.clone()),
+            removable: e.installed && !e.shared,
+            current: e.installed && e.enabled,
+            off: e.installed && !e.enabled,
+            header: false,
+        })
+    }
+    if has_error {
+        page.empty = error.clone()
+    } else if entries.len() == 0u64 && loading {
+        page.empty = "fetching ${where}…"
+    } else if entries.len() == 0u64 {
+        page.empty = "nothing in ${where} yet"
+    }
+    page.stay = true
+    if has_error && entries.len() > 0u64 {
+        page.hint = "${error} · showing what is on this computer"
+    } else {
+        page.hint = "Enter installs, or switches on/off · U updates · Del twice removes · in effect at once"
+    }
+    page
+}
+
+pub struct CatalogEntry {
+    pub name: str
+    pub description: str = ""
+    pub installed: bool = false
+    pub enabled: bool = true
+    pub shared: bool = false
+    pub here: bool = true
+    pub platforms: Vec<str> = []
+}
+
+fn repo_label(repo: str) -> str {
+    let s: str = repo.clone()
+    if s.starts_with("https://") { s = s[8u64..s.len].clone() }
+    else if s.starts_with("http://") { s = s[7u64..s.len].clone() }
+    else if s.starts_with("git@") { s = s[4u64..s.len].clone() }
+    if s.ends_with(".git") { s = s[0..s.len - 4u64].clone() }
+    let out: str = ""
+    for i in 0..s.len {
+        if s.byte(i) == 58u8 { out.push("/") } else { out.push(s[i..i + 1u64]) }
+    }
+    out
+}
+
+pub struct SessionFacts {
+    pub path: str
+    pub id: str
+    pub created: i64
+    pub messages: Vec<core.Message>
+    pub context: u64
+    pub window: u64
+}
+
+pub fn session_lines(facts: SessionFacts, width: u64) -> Vec<str> {
+    let user: u64 = 0u64
+    let assistant: u64 = 0u64
+    let results: u64 = 0u64
+    let calls: u64 = 0u64
+    let sent: u64 = 0u64
+    let generated: u64 = 0u64
+    let cached: u64 = 0u64
+    for m in facts.messages {
+        if m.role is .User && !m.content.starts_with("[kinoko]") { user += 1u64 }
+        if m.role is .Assistant { assistant += 1u64; calls += m.tool_calls.len() }
+        if m.role is .Tool { results += 1u64 }
+        match m.usage {
+            .Some(u) => {
+                sent += u.input
+                generated += u.output
+                cached += u.cache_read ?? 0u64
+            },
+            .None => (),
+        }
+    }
+    let hit: str = if sent > 0u64 {
+        "${round_pct(cached, sent)}% (${commas(cached)} of ${commas(sent)} sent)"
+    } else { "nothing sent yet" }
+    let full: str = if facts.window > 0u64 {
+        " (${round_pct(facts.context, facts.window)}%)"
+    } else { "" }
+    let rows: Vec<str> = [
+        "| Session | |",
+        "|---|---|",
+        "| File | ${cell(facts.path)} |",
+        "| ID | ${cell(facts.id)} |",
+        "| Started | ${commas(0u64)} |",
+        "| Messages | ${commas(facts.messages.len())} (user ${commas(user)}, assistant ${commas(assistant)}) |",
+        "| Tools | ${commas(calls)} calls, ${commas(results)} results |",
+        "| Context | ${commas(facts.context)} / ${commas(facts.window)}${full} |",
+        "| Tokens | ${commas(sent)} sent, ${commas(generated)} generated |",
+        "| Cached | ${hit} |",
+    ]
+    render.render_table(rows.view_of(), width, false)
+}
+
+fn cell(text: str) -> str {
+    std.text.replace(text, "|", "\\|")
+}
+
+pub fn commas(n: u64) -> str {
+    let out: str = ""
+    push_commas(mut out, n)
+    out
+}
+
+pub fn round_pct(part: u64, whole: u64) -> u64 {
+    if whole == 0u64 { return 0u64 }
+    (part.to_f64() / whole.to_f64() * 100.0).to_u64()
+}
+
+fn table_rows(head: str, rows: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = ["| ${cell(head)} | |", "|---|---|"]
+    for p in rows {
+        out.push("| ${cell(p.0)} | ${cell(p.1)} |")
+    }
+    out
+}
+
+pub fn help_text(width: u64) -> str {
+    let keys: Vec<str> = [
+        "| Keys | |",
+        "|---|---|",
+        "| Enter | Send as prompt (idle) / steer (running) |",
+        "| Alt+Enter | Follow-up (running) / send (idle) |",
+        "| Shift+Enter | Newline in the input (also Ctrl-J) |",
+        "| Esc | Abort the run; in the menu, back a page, then close it |",
+        "| Ctrl-C | Abort / clear the input / quit on a second press |",
+        "| Ctrl-D | Quit when the input is empty |",
+        "| Ctrl-O | Unfold the plan over the side column |",
+        "| Ctrl-V | Paste the clipboard image as [Image #N] |",
+        "| Alt+Up | Pull the last queued message back into the input |",
+        "| Alt+X | Send the waiting steer now |",
+        "| Alt+C | Cancel the queued messages |",
+        "| / | Open the menu below |",
+        "| !command | Run it in your shell, here |",
+        "| @ | Reference a file |",
+    ]
+    let root: Vec<MenuItem> = root_menu_entries()
+    let menu_rows: Vec<(str, str)> = []
+    for item in root {
+        menu_rows.push(("/${item.name}", item.description.clone()))
+    }
+    let mrows: Vec<str> = table_rows("Menu", menu_rows)
+    let key_rows: Vec<str> = render.render_table(keys.view_of(), width, false)
+    let menu_out: Vec<str> = render.render_table(mrows.view_of(), width, false)
+    let out: str = std.text.join(key_rows, "\n")
+    out.push("\n\n")
+    out.push(std.text.join(menu_out, "\n"))
+    out
+}

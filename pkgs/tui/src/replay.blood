@@ -1,0 +1,81 @@
+/// A resumed session's conversation as blocks; thinking and kinoko nudges are left out.
+namespace tui
+
+const REPLAY_SUMMARY_HEADING: str = "<compacted_summary>"
+const REPLAY_NOTE: str = "[kinoko]"
+
+pub struct ReplayBlock {
+    pub kind: BlockKind
+    pub text: str
+    pub source: str = ""
+    pub key: Option<str> = .None
+    pub tool: Option<ToolView> = .None
+    pub images: Vec<core.Image> = []
+}
+
+pub fn replay_block_text(block: ReplayBlock, cols: u64, full: bool) -> str needs { render.FenceHooks } {
+    match block.tool {
+        .Some(tool) => tool_block(tool, full, cols),
+        .None => match block.kind {
+            .User => format_block(.User, block.text.clone(), .None),
+            .Assistant => format_block_ext(.Assistant, block.text.clone(), .Some(if cols > 2u64 { cols - 2u64 } else { 1u64 })),
+            _ => block.text.clone(),
+        },
+    }
+}
+
+pub fn replay_blocks(messages: Vec<core.Message>, cols: u64, full_ids: Vec<str>) -> Vec<ReplayBlock> needs { render.FenceHooks } {
+    let results: Vec<(str, core.Message)> = []
+    for m in messages {
+        if m.role is .Tool {
+            match m.tool_call_id {
+                .Some(id) => results.push((id.clone(), m.clone())),
+                .None => (),
+            }
+        }
+    }
+    let out: Vec<ReplayBlock> = []
+    for m in messages {
+        if m.role is .User {
+            if m.content.starts_with(REPLAY_SUMMARY_HEADING) {
+                out.push(ReplayBlock { kind: .System, text: "(the conversation before this point was compacted into a summary)", source: "(the conversation before this point was compacted into a summary)", key: .None, tool: .None, images: [] })
+            } else if !m.content.starts_with(REPLAY_NOTE) {
+                out.push(ReplayBlock { kind: .User, text: format_block(.User, m.content.clone(), .None), source: m.content.clone(), key: .None, tool: .None, images: [] })
+            }
+        } else if m.role is .Assistant {
+            if std.text.trim(m.content) != "" {
+                let raw: ReplayBlock = ReplayBlock { kind: .Assistant, text: m.content.clone(), source: m.content.clone(), key: .None, tool: .None, images: [] }
+                out.push(ReplayBlock { kind: .Assistant, text: replay_block_text(raw, cols, false), source: m.content.clone(), key: .None, tool: .None, images: [] })
+            }
+            for call in m.tool_calls {
+                let mut_output: str = ""
+                let mut_diff: Option<str> = .None
+                let mut_code: Option<str> = .None
+                let mut_images: Vec<core.Image> = []
+                for r in results {
+                    if r.0 == call.id {
+                        mut_output = r.1.content.clone()
+                        mut_diff = r.1.diff.clone()
+                        mut_code = r.1.code.clone()
+                        mut_images = r.1.images.clone()
+                        break
+                    }
+                }
+                let view: ToolView = ToolView {
+                    id: .Some(call.id.clone()),
+                    name: call.name.clone(),
+                    args: tool_summary(call.name.clone(), call.args.clone(), true),
+                    output: mut_output.clone(),
+                    aborted: mut_output == ABORTED,
+                    diff: mut_diff.clone(),
+                    code: mut_code.clone(),
+                    images: mut_images.clone(),
+                }
+                let full: bool = full_ids.contains(call.id.clone())
+                let key: str = "tool:${call.id}"
+                out.push(ReplayBlock { kind: .Tool, text: tool_block(view.clone(), full, cols), key: .Some(key), tool: .Some(view), images: mut_images })
+            }
+        }
+    }
+    out
+}

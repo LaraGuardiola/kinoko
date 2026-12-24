@@ -1,0 +1,290 @@
+/// Content and file search: smart-case `pkg/regex`, glob filtering, `pkg/walk` traversal,
+/// token budget, context lines and cooperative abort checks.
+namespace render
+
+@derive(std.Eq, std.Show, Copy)
+pub enum SearchMode {
+    Content,
+    Files,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum HitKind {
+    Match,
+    Context,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Hit {
+    pub path: str,
+    pub line: u64,
+    pub text: str,
+    pub kind: HitKind,
+}
+
+pub struct SearchQuery {
+    pub pattern: str,
+    pub mode: SearchMode,
+    pub path: str,
+    pub glob: str,
+    pub context: u64,
+    pub max_tokens: u64,
+    pub hidden: bool,
+    pub no_ignore: bool,
+}
+
+pub struct SearchOutput {
+    pub text: str,
+    pub truncated: bool,
+    pub aborted: bool,
+    pub error: str,
+}
+
+pub fn estimate_tokens(text: str) -> u64 {
+    (text.len + 3u64) / 4u64
+}
+
+/// Smart-case: case-insensitive unless the pattern contains an ASCII uppercase letter.
+pub fn compile_smart(pattern: str) -> Option<regex.Matcher> {
+    let upper: bool = false
+    let i: u64 = 0u64
+    while i < pattern.len {
+        let b: u8 = pattern.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            upper = true
+            break
+        }
+        i += 1u64
+    }
+    let source: str = if upper {
+        pattern.clone()
+    } else {
+        let s: str = "(?i)"
+        s.push(pattern)
+        s
+    }
+    let matcher: regex.Matcher = regex.Matcher.compile(source, regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return .None
+    }
+    .Some(matcher)
+}
+
+/// Bare globs match nested files too, mirroring Kinoko's `**/` normalization.
+pub fn normalize_glob(raw: str) -> str {
+    if raw == "" || raw.contains("/") || raw.starts_with("**") {
+        return raw.clone()
+    }
+    let out: str = "**/"
+    out.push(raw)
+    out
+}
+
+/// Whether a root-relative path matches `glob` (after normalization).
+pub fn glob_matches(glob: str, rel: str) -> bool {
+    if glob == "" {
+        return true
+    }
+    let pat: str = normalize_glob(glob)
+    walk.glob_at(pat, 0u64, rel, 0u64, .Sensitive)
+}
+
+priv fn join_lines(lines: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..lines.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+priv fn trim_around(text: str, max: u64) -> str {
+    if text.len <= max {
+        return text.clone()
+    }
+    let half: u64 = max / 2u64
+    let out: str = text[0..half].clone()
+    out.push("…")
+    out.push(text[text.len - half..text.len].clone())
+    out
+}
+
+priv fn search_error(text: str, error: str) -> SearchOutput {
+    SearchOutput { text: text.clone(), truncated: false, aborted: false, error: error.clone() }
+}
+
+priv fn gather_context_flags(lines: Vec<str>, matcher: regex.Matcher, context: u64, cancelled: fn() -> bool) -> (Vec<u8>, bool) {
+    let count: u64 = lines.len()
+    let flags: Vec<u8> = Vec.with_capacity<u8>(count)
+    for _ in 0..count {
+        flags.push(0u8)
+    }
+    let aborted: bool = for i in 0..count {
+        if cancelled() {
+            break true
+        }
+        let hit: bool = regex.is_match(matcher, lines[i])
+        if hit {
+            flags[i] = 1u8
+            let lo: u64 = if i > context { i - context } else { 0u64 }
+            let hi: u64 = if i + context + 1u64 < count { i + context + 1u64 } else { count }
+            for j in lo..hi {
+                if flags[j] == 0u8 {
+                    flags[j] = 2u8
+                }
+            }
+        }
+    } else { false }
+    (flags, aborted)
+}
+
+priv fn run_content(query: SearchQuery, cancelled: fn() -> bool) -> SearchOutput needs { std.sys.Fs } {
+    if query.pattern == "" {
+        return search_error("ERROR: search: pattern must be a non-empty string", "empty pattern")
+    }
+    let .Some(matcher) = compile_smart(query.pattern) else {
+        return search_error(
+            "ERROR: search: invalid regex pattern \"${query.pattern}\"",
+            "invalid regex",
+        )
+    }
+    let exists: bool = std.sys.Fs.exists(query.path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return search_error("ERROR: search: path not found: ${query.path}", "path not found")
+    }
+    let glob_filter: str = normalize_glob(query.glob)
+    let max_tokens: u64 = if query.max_tokens == 0u64 { 2000u64 } else { query.max_tokens }
+    let roots: Vec<str> = [query.path.clone()]
+    let opts: walk.Options = walk.Options.new(roots)
+    opts.hidden = query.hidden
+    opts.no_ignore = query.no_ignore
+    let w: walk.Walk = walk.Walk.new(opts)
+    let out_lines: Vec<str> = Vec.new<str>()
+    let used: u64 = 0u64
+    let matches: u64 = 0u64
+    let truncated: bool = false
+    let aborted: bool = false
+    let stop: bool = false
+    loop {
+        if cancelled() {
+            aborted = true
+            break
+        }
+        let .Some(entry) = w.next() else { break }
+        if !(entry.kind is std.sys.FileKind.File) {
+            continue
+        }
+        if glob_filter.len > 0u64 && !glob_matches(glob_filter, entry.rel) {
+            continue
+        }
+        let raw: Vec<u8> = std.sys.Fs.read(entry.path) catch { std.sys.IoError { .. } => Vec.new<u8>() }
+        let content: str = std.text.from_utf8_lossy(raw.view_of())
+        let lines: Vec<str> = std.text.split(content, "\n")
+        let trailing: bool = content.ends_with("\n")
+        let count: u64 = if trailing && lines.len() > 0u64 { lines.len() - 1u64 } else { lines.len() }
+        let (flags, hit_abort) = gather_context_flags(lines, matcher, query.context, cancelled)
+        if hit_abort {
+            aborted = true
+            break
+        }
+        let file_open: bool = false
+        for i in 0..count {
+            if flags[i] == 0u8 {
+                continue
+            }
+            let is_match: bool = flags[i] == 1u8
+            let raw_line: str = lines[i]
+            let text_line: str = trim_around(raw_line, 160u64)
+            let mark: str = if is_match { ":" } else { "-" }
+            let cost_src: str = "${entry.rel}:${i + 1u64}: ${text_line}"
+            let cost: u64 = estimate_tokens(cost_src)
+            if used + cost > max_tokens && out_lines.len() > 0u64 {
+                truncated = true
+                stop = true
+                break
+            }
+            if !file_open {
+                out_lines.push(entry.rel.clone())
+                file_open = true
+            }
+            let row: str = "${i + 1u64}${mark} ${text_line}"
+            out_lines.push(row)
+            used += cost
+            if is_match {
+                matches += 1u64
+            }
+        }
+        if stop {
+            break
+        }
+    }
+    if aborted {
+        return SearchOutput { text: "Aborted by user", truncated: truncated, aborted: true, error: "" }
+    }
+    if truncated {
+        out_lines.push("[budget reached after ${matches} matches — narrow with `path`, `glob`, or a more specific pattern]")
+    } else if out_lines.len() == 0u64 {
+        out_lines.push("[no matches for `${query.pattern}` in ${query.path}]")
+    }
+    SearchOutput { text: join_lines(out_lines), truncated: truncated, aborted: false, error: "" }
+}
+
+priv fn run_files(query: SearchQuery, cancelled: fn() -> bool) -> SearchOutput needs { std.sys.Fs } {
+    if query.pattern == "" {
+        return search_error("ERROR: search: pattern must be a non-empty string", "empty pattern")
+    }
+    let exists: bool = std.sys.Fs.exists(query.path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return search_error("ERROR: search: path not found: ${query.path}", "path not found")
+    }
+    let raw_glob: str = if query.glob.len > 0u64 { query.glob.clone() } else { query.pattern.clone() }
+    let glob_filter: str = normalize_glob(raw_glob)
+    let max_tokens: u64 = if query.max_tokens == 0u64 { 2000u64 } else { query.max_tokens }
+    let roots: Vec<str> = [query.path.clone()]
+    let opts: walk.Options = walk.Options.new(roots)
+    opts.hidden = query.hidden
+    opts.no_ignore = query.no_ignore
+    let w: walk.Walk = walk.Walk.new(opts)
+    let out_lines: Vec<str> = Vec.new<str>()
+    let used: u64 = 0u64
+    let truncated: bool = false
+    let aborted: bool = false
+    loop {
+        if cancelled() {
+            aborted = true
+            break
+        }
+        let .Some(entry) = w.next() else { break }
+        if !(entry.kind is std.sys.FileKind.File) {
+            continue
+        }
+        if !glob_matches(glob_filter, entry.rel) {
+            continue
+        }
+        let cost: u64 = estimate_tokens(entry.rel)
+        if used + cost > max_tokens && out_lines.len() > 0u64 {
+            truncated = true
+            break
+        }
+        out_lines.push(entry.rel.clone())
+        used += cost
+    }
+    if aborted {
+        return SearchOutput { text: "Aborted by user", truncated: truncated, aborted: true, error: "" }
+    }
+    if truncated {
+        out_lines.push("[budget reached: more files remain — narrow with `glob` or a narrower `path`]")
+    } else if out_lines.len() == 0u64 {
+        out_lines.push("[no files matching `${query.pattern}` in ${query.path}]")
+    }
+    SearchOutput { text: join_lines(out_lines), truncated: truncated, aborted: false, error: "" }
+}
+
+/// Runs a content or file search. `cancelled` is polled on every entry and content line.
+pub fn search(query: SearchQuery, cancelled: fn() -> bool) -> SearchOutput needs { std.sys.Fs } {
+    if query.mode is .Files {
+        return run_files(query, cancelled)
+    }
+    return run_content(query, cancelled)
+}

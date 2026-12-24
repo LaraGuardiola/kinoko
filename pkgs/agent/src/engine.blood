@@ -1,0 +1,1055 @@
+/// The linear agent loop and its control operations (loop.ts).
+namespace agent
+
+// ---- phase cancellation bridge -------------------------------------------------------------
+
+priv fn read_phase(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> (u64, u64) {
+    std.sync.Shared.with_mutex<AgentState, (u64, u64)>(a, |mut st: AgentState| -> (u64, u64) {
+        (st.phase_seq, st.cancel_gen)
+    })
+}
+
+priv fn begin_phase(a: std.sync.Shared<std.sync.Mutex<AgentState>>, turn: bool, tools: bool) -> (u64, u64) {
+    std.sync.Shared.with_mutex<AgentState, (u64, u64)>(a, |mut st: AgentState| -> (u64, u64) {
+        st.phase_seq += 1u64
+        if turn { st.turn_active = true }
+        if tools {
+            st.tools_active = true
+            st.tools_cut = false
+        }
+        (st.phase_seq, st.cancel_gen)
+    })
+}
+
+priv fn end_phase(a: std.sync.Shared<std.sync.Mutex<AgentState>>, turn: bool, tools: bool) {
+    std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| {
+        if turn { st.turn_active = false }
+        if tools {
+            st.tools_active = false
+            st.tools_cut = false
+        }
+        st.phase_seq += 1u64
+    })
+}
+
+priv fn finish_running(a: std.sync.Shared<std.sync.Mutex<AgentState>>) {
+    std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| {
+        st.running = false
+        st.abort_requested = false
+        st.cut_turn = false
+        st.tools_cut = false
+        st.turn_active = false
+        st.tools_active = false
+        st.phase_seq += 1u64
+    })
+}
+
+priv fn begin_run(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> bool {
+    std.sync.Shared.with_mutex<AgentState, bool>(a, |mut st: AgentState| -> bool {
+        if st.running { return false }
+        st.running = true
+        st.turns = 0u64
+        st.cost = 0.0
+        st.malformed = 0u64
+        st.nudges = 0u64
+        st.abort_requested = false
+        st.cut_turn = false
+        st.tools_cut = false
+        st.turn_active = false
+        st.tools_active = false
+        st.cancel_gen += 1u64
+        st.phase_seq += 1u64
+        st.approvals.clear()
+        true
+    })
+}
+
+priv fn is_abort_requested(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> bool {
+    std.sync.Shared.with_mutex<AgentState, bool>(a, |mut st: AgentState| -> bool { st.abort_requested })
+}
+
+priv fn add_cost(a: std.sync.Shared<std.sync.Mutex<AgentState>>, amount: f64) {
+    std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| { st.cost += amount })
+}
+
+// ---- queue/control operations --------------------------------------------------------------
+
+priv fn engine_steer(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    text: str,
+    images: Vec<core.Image>,
+) needs { Events, Extensions } {
+    if text.trim().len() == 0u64 { return }
+    std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| {
+        st.next_seq += 1u64
+        st.steer.push(Queued {
+            text: text.clone(),
+            images: images.clone(),
+            seq: st.next_seq,
+            kind: core.AppendKind.Steer,
+        })
+    })
+    notify_queue_change(a)
+}
+
+priv fn engine_follow_up(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    text: str,
+    images: Vec<core.Image>,
+) needs { Events, Extensions } {
+    if text.trim().len() == 0u64 { return }
+    std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| {
+        st.next_seq += 1u64
+        st.follow_up.push(Queued {
+            text: text.clone(),
+            images: images.clone(),
+            seq: st.next_seq,
+            kind: core.AppendKind.FollowUp,
+        })
+    })
+    notify_queue_change(a)
+}
+
+priv fn engine_send_now(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> bool {
+    std.sync.Shared.with_mutex<AgentState, bool>(a, |mut st: AgentState| -> bool {
+        if !st.running || st.steer.len() == 0u64 { return false }
+        if st.turn_active {
+            st.cut_turn = true
+            st.cancel_gen += 1u64
+            return true
+        }
+        if st.tools_active && !st.tools_cut {
+            st.tools_cut = true
+            st.cancel_gen += 1u64
+            return true
+        }
+        false
+    })
+}
+
+priv fn engine_abort(a: std.sync.Shared<std.sync.Mutex<AgentState>>) {
+    std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| {
+        if !st.running { return }
+        st.abort_requested = true
+        st.cancel_gen += 1u64
+    })
+}
+
+priv fn engine_approve(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    id: str,
+    allow: bool,
+    by: Option<core.ApprovalBy>,
+    remember: bool,
+) -> bool {
+    let who: core.ApprovalBy = by ?? core.ApprovalBy.Tui
+    answer_approval(a, id, allow, who, remember)
+}
+
+priv fn engine_unqueue(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    which: UnqueueWhich,
+) -> Vec<str> needs { Events, Extensions } {
+    let taken: Vec<str> = std.sync.Shared.with_mutex<AgentState, Vec<str>>(a, |mut st: AgentState| -> Vec<str> {
+        let all: Vec<Queued> = Vec.new<Queued>()
+        for q in st.steer { all.push(q.clone()) }
+        for q in st.follow_up { all.push(q.clone()) }
+        // insertion sort by seq
+        let sorted: Vec<Queued> = Vec.new<Queued>()
+        for q in all {
+            let placed: bool = false
+            let next: Vec<Queued> = Vec.new<Queued>()
+            for cur in sorted {
+                if !placed && q.seq < cur.seq {
+                    next.push(q.clone())
+                    placed = true
+                }
+                next.push(cur.clone())
+            }
+            if !placed { next.push(q.clone()) }
+            sorted = next
+        }
+        let take_count: u64 = if which is UnqueueWhich.All { sorted.len() } else if sorted.len() > 0u64 { 1u64 } else { 0u64 }
+        let skip: u64 = sorted.len() - take_count
+        let picked: Vec<Queued> = Vec.new<Queued>()
+        for i in 0..sorted.len() {
+            if i >= skip {
+                if sorted.get_cloned(i) is .Some(q) { picked.push(q) }
+            }
+        }
+        let kept_steer: Vec<Queued> = Vec.new<Queued>()
+        for q in st.steer.clone() {
+            let drop: bool = false
+            for p in picked.clone() { if p.seq == q.seq { drop = true } }
+            if !drop { kept_steer.push(q.clone()) }
+        }
+        let kept_follow: Vec<Queued> = Vec.new<Queued>()
+        for q in st.follow_up.clone() {
+            let drop: bool = false
+            for p in picked.clone() { if p.seq == q.seq { drop = true } }
+            if !drop { kept_follow.push(q.clone()) }
+        }
+        st.steer = kept_steer
+        st.follow_up = kept_follow
+        let texts: Vec<str> = Vec.with_capacity(picked.len())
+        for q in picked { texts.push(q.text.clone()) }
+        texts
+    })
+    if taken.len() > 0u64 { notify_queue_change(a) }
+    taken
+}
+
+priv fn engine_restart(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    session: Option<store.session.Session>,
+) fails { AgentError } {
+    let ok: bool = std.sync.Shared.with_mutex<AgentState, bool>(a, |mut st: AgentState| -> bool {
+        if st.running { return false }
+        let initial: Vec<core.Message> = match session {
+            .Some(s) => store.session.Session.view(s),
+            .None => [],
+        }
+        st.session = session.clone()
+        st.messages = initial
+        st.steer.clear()
+        st.follow_up.clear()
+        st.notes.clear()
+        st.remembered.clear()
+        st.approvals.clear()
+        true
+    })
+    if !ok { fail AgentError.AlreadyRunning }
+}
+
+priv fn engine_set_model(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    model: str,
+) needs { Events, Extensions } {
+    let changed: bool = std.sync.Shared.with_mutex<AgentState, bool>(a, |mut st: AgentState| -> bool {
+        if st.model == model { return false }
+        st.model = model.clone()
+        true
+    })
+    if changed { emit_event(a, core.AgentEvent.Model { model: model.clone() }) }
+}
+
+priv fn engine_inspect(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    what: Inspectable,
+) -> Option<std.json.Value> {
+    match what {
+        Inspectable.System => {
+            let text: str = std.sync.Shared.with_mutex<AgentState, str>(a, |mut st: AgentState| -> str {
+                system_text(st)
+            })
+            .Some(core.jsonx.str_value(text))
+        },
+        Inspectable.Tools => {
+            let tools: Vec<core.ToolSpec> = std.sync.Shared.with_mutex<AgentState, Vec<core.ToolSpec>>(
+                a,
+                |mut st: AgentState| -> Vec<core.ToolSpec> { st.tools.clone() },
+            )
+            .Some(tool_specs_json(tools))
+        },
+        Inspectable.Request => std.sync.Shared.with_mutex<AgentState, Option<std.json.Value>>(a, |mut st: AgentState| -> Option<std.json.Value> {
+            st.last_request.clone()
+        }),
+    }
+}
+
+priv fn engine_models(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    timeout_ms: u64,
+) -> Vec<str> needs { Provider } {
+    let opts: core.ProviderOptions = std.sync.Shared.with_mutex<AgentState, core.ProviderOptions>(
+        a,
+        |mut st: AgentState| -> core.ProviderOptions { st.provider.clone() },
+    )
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let result: Result<Vec<sse.Served>, sse.ListModelsError> = Provider.models(opts, timeout_ms, src.token())
+    std.tasks.CancelSource.close(move src)
+    let out: Vec<str> = Vec.new<str>()
+    match result {
+        .Ok(items) => for s in items { out.push(s.id.clone()) },
+        .Err(_) => (),
+    }
+    out
+}
+
+priv fn system_text(st: AgentState) -> str {
+    match st.system_fixed {
+        .Some(s) => s.clone(),
+        .None => build_system_prompt(PromptInput {
+            cwd: st.system_cwd.clone(),
+            model: st.model.clone(),
+            date: st.system_date.clone(),
+            tools: st.tools.clone(),
+            context: st.context.clone(),
+            skills: st.skills.clone(),
+            system: st.system_line.clone(),
+        }),
+    }
+}
+
+// ---- messages / delivering queue items -----------------------------------------------------
+
+priv fn push_message(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    message: core.Message,
+    kind: core.AppendKind,
+) -> core.Message needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Events, Extensions } {
+    let at: i64 = now_ms()
+    let stored: core.Message = std.sync.Shared.with_mutex<AgentState, core.Message>(a, |mut st: AgentState| -> core.Message {
+        let out: core.Message = match move st.session {
+            .Some(s) => {
+                let res: Result<core.Message, AgentError> = try {
+                    Result<core.Message, AgentError>.Ok(store.session.Session.append(mut s, message.clone(), .Some(at))?)
+                } catch {
+                    std.sys.IoError { .. } => Result<core.Message, AgentError>.Err(AgentError.Session { detail: "session write failed" }),
+                    _ => Result<core.Message, AgentError>.Err(AgentError.Session { detail: "session message rejected" }),
+                }
+                st.session = .Some(s)
+                match res {
+                    .Ok(m) => m,
+                    .Err(_) => message.clone(),
+                }
+            },
+            .None => {
+                st.session = .None
+                message.clone()
+            },
+        }
+        st.messages.push(out.clone())
+        out
+    })
+    let own: bool = kind is core.AppendKind.Note || kind is core.AppendKind.Nudge
+    emit_event(a, core.AgentEvent.Appended {
+        role: stored.role,
+        kind,
+        chars: stored.content.len(),
+        text: if own { .Some(stored.content.clone()) } else { .None },
+    })
+    stored
+}
+
+priv fn user_message(q: Queued) -> core.Message needs { std.sys.Random } {
+    let msg: core.Message = core.Message {
+        id: new_id(),
+        role: core.Role.User,
+        content: q.text.clone(),
+    }
+    if q.images.len() > 0u64 {
+        let copy: core.Message = msg.clone()
+        copy.images = q.images.clone()
+        return copy
+    }
+    msg
+}
+
+priv fn deliver(a: std.sync.Shared<std.sync.Mutex<AgentState>>, q: Queued) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    Events,
+    Extensions,
+} {
+    notify_queue_change(a)
+    let kind: core.AppendKind = q.kind
+    let msg: core.Message = user_message(q)
+    let _ = push_message(a, msg, kind)
+    emit_event(a, core.AgentEvent.Delivered { text: q.text.clone() })
+}
+
+priv fn take_steers(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> Option<Queued> {
+    std.sync.Shared.with_mutex<AgentState, Option<Queued>>(a, |mut st: AgentState| -> Option<Queued> {
+        let all: Vec<Queued> = std.mem.take(mut st.steer)
+        if all.len() == 0u64 { return .None }
+        if all.len() == 1u64 { return all.get_cloned(0u64) }
+        let text: str = ""
+        let images: Vec<core.Image> = Vec.new<core.Image>()
+        for q in all {
+            if text.len() > 0u64 { text.push("\n\n") }
+            text.push(q.text)
+            for img in q.images { images.push(img.clone()) }
+        }
+        .Some(Queued { text, images, seq: 0u64, kind: core.AppendKind.Steer })
+    })
+}
+
+priv fn take_follow_up(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> Option<Queued> {
+    std.sync.Shared.with_mutex<AgentState, Option<Queued>>(a, |mut st: AgentState| -> Option<Queued> {
+        if st.follow_up.len() == 0u64 { return .None }
+        let first: Option<Queued> = st.follow_up.get_cloned(0u64)
+        let rest: Vec<Queued> = Vec.new<Queued>()
+        for i in 1u64..st.follow_up.len() {
+            if st.follow_up.get_cloned(i) is .Some(q) { rest.push(q) }
+        }
+        st.follow_up = rest
+        match first {
+            .Some(q) => .Some(Queued { text: q.text, images: q.images, seq: q.seq, kind: core.AppendKind.FollowUp }),
+            .None => .None,
+        }
+    })
+}
+
+priv fn handle_abort(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> core.RunResult needs { Events, Extensions } {
+    let dropped: Vec<str> = std.sync.Shared.with_mutex<AgentState, Vec<str>>(a, |mut st: AgentState| -> Vec<str> {
+        let out: Vec<str> = Vec.new<str>()
+        for q in st.steer { out.push(q.text.clone()) }
+        for q in st.follow_up { out.push(q.text.clone()) }
+        st.steer.clear()
+        st.follow_up.clear()
+        out
+    })
+    notify_queue_change(a)
+    core.RunResult {
+        reason: core.RunReason.Aborted,
+        dropped: if dropped.len() > 0u64 { .Some(dropped) } else { .None },
+        detail: .None,
+    }
+}
+
+priv fn emit_partial_assistant(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    events: Vec<core.StreamEvent>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Events, Extensions } {
+    let text: str = join_of(events, true)
+    let thinking: str = join_of(events, false)
+    let calls: Vec<core.ToolCall> = calls_of(events)
+    if text.len() == 0u64 && thinking.len() == 0u64 { return }
+    let msg: core.Message = core.Message {
+        id: new_id(),
+        role: core.Role.Assistant,
+        content: text,
+        stop: .Some(core.StopReason.Aborted),
+    }
+    if thinking.len() > 0u64 { msg.thinking = .Some(thinking) }
+    if calls.len() > 0u64 { msg.tool_calls = calls }
+    let _ = push_message(a, msg, core.AppendKind.Reply)
+    emit_event(a, core.AgentEvent.MessageEnd { message: msg })
+}
+
+// ---- compaction ----------------------------------------------------------------------------
+
+priv fn run_compact_with_token(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    token: std.tasks.CancelToken,
+) -> bool needs {
+    Provider,
+    Extensions,
+    Events,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    let messages: Vec<core.Message> = std.sync.Shared.with_mutex<AgentState, Vec<core.Message>>(
+        a,
+        |mut st: AgentState| -> Vec<core.Message> { st.messages.clone() },
+    )
+    let (provider_opts, model, system): (core.ProviderOptions, str, str) = std.sync.Shared.with_mutex<AgentState, (core.ProviderOptions, str, str)>(
+        a,
+        |mut st: AgentState| -> (core.ProviderOptions, str, str) {
+            (st.provider.clone(), st.model.clone(), system_text(st))
+        },
+    )
+    let opts: CompactOptions = CompactOptions {
+        provider_options: provider_opts,
+        model,
+        system,
+        cancel: token,
+        tail_tokens: .None,
+    }
+    let result: Option<core.CompactResult> = compact_history(messages.clone(), opts, |p: CompactProgress| -> () {
+        emit_event(a, core.AgentEvent.Compacting { phase: p.phase, done: p.done, total: p.total })
+    })
+    let .Some(res) = result else {
+        emit_event(a, core.AgentEvent.Compacted { keep: -1i64 })
+        return false
+    }
+    let before: u64 = messages.len()
+    // Record the compaction in the session log (errors leave history as it was).
+    std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| {
+        match move st.session {
+            .Some(s) => {
+                let _: Result<core.Message, ()> = try {
+                    Result<core.Message, ()>.Ok(store.session.Session.mark_compaction(mut s, res.summary.clone(), res.keep_from.clone())?)
+                } catch {
+                    std.sys.IoError { .. } => Result<core.Message, ()>.Err(()),
+                    _ => Result<core.Message, ()>.Err(()),
+                }
+                st.session = .Some(s)
+            },
+            .None => { st.session = .None },
+        }
+    })
+    let after: u64 = std.sync.Shared.with_mutex<AgentState, u64>(a, |mut st: AgentState| -> u64 {
+        st.messages = res.view.clone()
+        st.messages.len()
+    })
+    Extensions.compact(before, after)
+    emit_event(a, core.AgentEvent.Compacted { keep: after.to_i64() - 1i64 })
+    true
+}
+
+priv fn compact_in_phase(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> bool needs {
+    Provider,
+    Extensions,
+    Events,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    let (pid, gen): (u64, u64) = begin_phase(a, false, false)
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let ok: bool = scope {
+        let watcher = fork {
+            let handle: std.tasks.CancelSource = std.tasks.CancelSource.share(src)
+            let owned = std.sync.Shared.share(a)
+            loop {
+                let (seq, cg): (u64, u64) = read_phase(owned)
+                if seq != pid { break }
+                if cg != gen {
+                    std.tasks.CancelSource.cancel(handle)
+                    break
+                }
+                let _ = pause_ms(1u64)
+            }
+            std.sync.Shared.release_mutex(move owned)
+            std.tasks.CancelSource.close(move handle)
+        }
+        let token: std.tasks.CancelToken = src.token()
+        let ok_body: bool = run_compact_with_token(a, token)
+        end_phase(a, false, false)
+        let _: () = std.tasks.Task.join_ok(move watcher)
+        ok_body
+    }
+    std.tasks.CancelSource.close(move src)
+    ok
+}
+
+priv fn engine_compact_now(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> bool needs {
+    Provider,
+    Extensions,
+    Events,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let ok: bool = run_compact_with_token(a, src.token())
+    std.tasks.CancelSource.close(move src)
+    ok
+}
+
+// ---- the loop ------------------------------------------------------------------------------
+
+priv fn engine_prompt(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    text: str,
+    images: Vec<core.Image>,
+) -> core.RunResult needs {
+    Provider,
+    ToolHost,
+    Extensions,
+    Events,
+    UsageHook,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} fails { AgentError } {
+    if !begin_run(a) { fail AgentError.AlreadyRunning }
+    let initial: Queued = Queued {
+        text: text.clone(),
+        images: images.clone(),
+        seq: 0u64,
+        kind: core.AppendKind.Prompt,
+    }
+    let result: core.RunResult = run_loop(a, initial)
+    emit_event(a, core.AgentEvent.RunEnd {
+        reason: result.reason,
+        dropped: result.dropped.clone(),
+        detail: result.detail.clone(),
+    })
+    Extensions.run_end(result)
+    finish_running(a)
+    result
+}
+
+priv fn run_loop(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    initial: Queued,
+) -> core.RunResult needs {
+    Provider,
+    ToolHost,
+    Extensions,
+    Events,
+    UsageHook,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    emit_event(a, core.AgentEvent.RunStart { prompt: initial.text.clone() })
+    // Notes queued before the run go in as one user note first.
+    let notes: Vec<str> = std.sync.Shared.with_mutex<AgentState, Vec<str>>(a, |mut st: AgentState| -> Vec<str> {
+        std.mem.take(mut st.notes)
+    })
+    if notes.len() > 0u64 {
+        let text: str = ""
+        for i in 0..notes.len() {
+            if i > 0u64 { text.push("\n") }
+            text.push("[kinoko] ")
+            text.push(notes[i].clone())
+        }
+        let msg: core.Message = core.Message { id: new_id(), role: core.Role.User, content: text }
+        let _ = push_message(a, msg, core.AppendKind.Note)
+    }
+    let _ = push_message(a, user_message(initial), core.AppendKind.Prompt)
+
+    let retries: u64 = 0u64
+    let calls_guard: CallGuard = CallGuard.new()
+
+    while true {
+        let (abort_req, turns_now, max_turns, cost_now, max_cost, context_window): (bool, u64, u64, f64, f64, u64) =
+            std.sync.Shared.with_mutex<AgentState, (bool, u64, u64, f64, f64, u64)>(
+                a,
+                |mut st: AgentState| -> (bool, u64, u64, f64, f64, u64) {
+                    (st.abort_requested, st.turns, st.max_turns, st.cost, st.max_cost, st.context_window)
+                },
+            )
+        if abort_req { return handle_abort(a) }
+        if turns_now >= max_turns {
+            return core.RunResult { reason: core.RunReason.Limit, detail: .Some("turn limit (${max_turns})"), dropped: .None }
+        }
+        if cost_now >= max_cost {
+            return core.RunResult { reason: core.RunReason.Limit, detail: .Some("cost limit ($${max_cost})"), dropped: .None }
+        }
+        std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| { st.turns += 1u64 })
+
+        // Late trigger, before the request that would otherwise not fit.
+        if context_window > 0u64 {
+            let msgs: Vec<core.Message> = std.sync.Shared.with_mutex<AgentState, Vec<core.Message>>(
+                a,
+                |mut st: AgentState| -> Vec<core.Message> { st.messages.clone() },
+            )
+            if should_compact(msgs, context_window) {
+                let _ = compact_in_phase(a)
+            }
+        }
+        let ab_after_compact: bool = std.sync.Shared.with_mutex<AgentState, bool>(a, |mut st: AgentState| -> bool {
+            st.abort_requested
+        })
+        if ab_after_compact { return handle_abort(a) }
+
+        let stream_events: Vec<core.StreamEvent> = Vec.new<core.StreamEvent>()
+        let stop_reason: core.StopReason = core.StopReason.End
+        let usage_opt: Option<core.Usage> = .None
+        let overflow: bool = false
+        let looping: bool = false
+        let callback_aborted: bool = false
+        let first_token: bool = false
+        let prefill_at: i64 = 0i64
+        let guards_text: RepeatGuard = RepeatGuard.new()
+        let guards_thinking: RepeatGuard = RepeatGuard.new()
+
+        let (pid, gen): (u64, u64) = begin_phase(a, true, false)
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        scope {
+                let watcher = fork {
+                let handle: std.tasks.CancelSource = std.tasks.CancelSource.share(src)
+                let owned = std.sync.Shared.share(a)
+                loop {
+                    let (seq, cg): (u64, u64) = read_phase(owned)
+                    if seq != pid { break }
+                    if cg != gen {
+                        std.tasks.CancelSource.cancel(handle)
+                        break
+                    }
+                    let _ = pause_ms(1u64)
+                }
+                std.sync.Shared.release_mutex(move owned)
+                std.tasks.CancelSource.close(move handle)
+            }
+            let token: std.tasks.CancelToken = src.token()
+            let (provider_opts, model, system, tools, effort, budget, raw_messages): (core.ProviderOptions, str, str, Vec<core.ToolSpec>, Option<str>, Option<i64>, Vec<core.Message>) =
+                std.sync.Shared.with_mutex<AgentState, (core.ProviderOptions, str, str, Vec<core.ToolSpec>, Option<str>, Option<i64>, Vec<core.Message>)>(
+                    a,
+                    |mut st: AgentState| -> (core.ProviderOptions, str, str, Vec<core.ToolSpec>, Option<str>, Option<i64>, Vec<core.Message>) {
+                        (
+                            st.provider.clone(),
+                            st.model.clone(),
+                            system_text(st),
+                            st.tools.clone(),
+                            st.effort.clone(),
+                            st.budget,
+                            st.messages.clone(),
+                        )
+                    },
+                )
+            let context_messages: Vec<core.Message> = Extensions.context(raw_messages.clone())
+            let req: core.ProviderRequest = core.ProviderRequest {
+                model: model.clone(),
+                system: system.clone(),
+                messages: context_messages.clone(),
+                tools: tools.clone(),
+                effort: effort.clone(),
+                budget,
+                cancel: token,
+            }
+            Extensions.before_provider_request(mut req)
+            req.cancel = token
+            std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| {
+                st.last_request = .Some(request_json(req.clone()))
+            })
+            let size: core.RequestSize = request_size(req.clone())
+            emit_event(a, core.AgentEvent.RequestStart {
+                at: now_ms(),
+                model: req.model.clone(),
+                messages: size.messages,
+                tools: size.tools,
+                chars: size.chars,
+                tokens: size.tokens,
+            })
+            let _sr: core.StreamResult = Provider.stream(provider_opts, req, |ev: core.StreamEvent| -> bool {
+                let ab: bool = is_abort_requested(a)
+                if ab {
+                    callback_aborted = true
+                    return false
+                }
+                stream_events.push(ev.clone())
+                match ev {
+                    .Text { delta } => {
+                        if !first_token {
+                            first_token = true
+                            emit_event(a, core.AgentEvent.FirstToken { at: now_ms() })
+                        }
+                        emit_event(a, core.AgentEvent.MessageDelta { delta: delta.clone() })
+                        if guards_text.push(delta) {
+                            looping = true
+                            return false
+                        }
+                    },
+                    .Thinking { delta } => {
+                        if !first_token {
+                            first_token = true
+                            emit_event(a, core.AgentEvent.FirstToken { at: now_ms() })
+                        }
+                        emit_event(a, core.AgentEvent.ThinkingDelta { delta: delta.clone() })
+                        if guards_thinking.push(delta) {
+                            looping = true
+                            return false
+                        }
+                    },
+                    .ToolPending { name, args, index } => {
+                        if !first_token {
+                            first_token = true
+                            emit_event(a, core.AgentEvent.FirstToken { at: now_ms() })
+                        }
+                        emit_event(a, core.AgentEvent.ToolPending { name: name.clone(), args: args.clone(), index })
+                    },
+                    .ToolCall { call } => {
+                        if !first_token {
+                            first_token = true
+                            emit_event(a, core.AgentEvent.FirstToken { at: now_ms() })
+                        }
+                        let _ = call
+                    },
+                    .Progress { done, total } => {
+                        let now: i64 = now_ms()
+                        if now - prefill_at >= 250i64 || done >= total {
+                            prefill_at = now
+                            emit_event(a, core.AgentEvent.Prefill { done, total })
+                        }
+                    },
+                    .Error { message, .. } => {
+                        if is_context_overflow(message) { overflow = true }
+                    },
+                    .Done { stop, usage } => {
+                        stop_reason = stop
+                        if usage is .Some(u) {
+                            usage_opt = .Some(u.clone())
+                            let add: f64 = u.cost ?? 0.0
+                            add_cost(a, add)
+                        }
+                    },
+                    .Replay { .. } => (),
+                }
+                true
+            })
+            end_phase(a, true, false)
+            let _: () = std.tasks.Task.join_ok(move watcher)
+        }
+        std.tasks.CancelSource.close(move src)
+
+        let ab_now: bool = callback_aborted || std.sync.Shared.with_mutex<AgentState, bool>(a, |mut st: AgentState| -> bool {
+            st.abort_requested
+        })
+        if ab_now {
+            emit_partial_assistant(a, stream_events)
+            return handle_abort(a)
+        }
+        let cut: bool = std.sync.Shared.with_mutex<AgentState, bool>(a, |mut st: AgentState| -> bool {
+            let c: bool = st.cut_turn
+            st.cut_turn = false
+            c
+        })
+
+        if overflow {
+            let compacted: bool = compact_in_phase(a)
+            if compacted {
+                let ab2: bool = std.sync.Shared.with_mutex<AgentState, bool>(a, |mut st: AgentState| -> bool {
+                    st.abort_requested
+                })
+                if ab2 {
+                    emit_partial_assistant(a, stream_events)
+                    return handle_abort(a)
+                }
+                continue
+            }
+        }
+
+        let (max_retries, retry_ms): (u64, u64) = std.sync.Shared.with_mutex<AgentState, (u64, u64)>(
+            a,
+            |mut st: AgentState| -> (u64, u64) { (st.retries, st.retry_ms) },
+        )
+        if stop_reason is core.StopReason.Error {
+            if last_error_retry(stream_events) is .Some(err_msg) {
+                if retries < max_retries {
+                    retries += 1u64
+                    std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| {
+                        if st.turns > 0u64 { st.turns -= 1u64 }
+                    })
+                    let shift: u64 = retries - 1u64
+                    let factor: u64 = if shift >= 63u64 { std.u64.MAX } else { 1u64 << shift }
+                    let in_ms: u64 = retry_ms * factor
+                    emit_event(a, core.AgentEvent.Retry {
+                        attempt: retries,
+                        of: max_retries,
+                        in_ms,
+                        error: slice_char_len(err_msg, 200u64),
+                    })
+                    let aborted_wait: bool = false
+                    let waited: u64 = 0u64
+                    while waited < in_ms {
+                        let ab: bool = is_abort_requested(a)
+                        if ab {
+                            aborted_wait = true
+                            break
+                        }
+                        let left: u64 = in_ms - waited
+                        let step: u64 = if left < 2u64 { left } else { 2u64 }
+                        let _ = pause_ms(step)
+                        waited += step
+                    }
+                    if aborted_wait { return handle_abort(a) }
+                    continue
+                }
+            }
+        }
+        retries = 0u64;
+
+        let text: str = join_of(stream_events, true)
+        let thinking: str = join_of(stream_events, false)
+        let tool_calls: Vec<core.ToolCall> = if looping || cut { [] } else { calls_of(stream_events) }
+        let msg_stop: core.StopReason = if looping {
+            core.StopReason.Length
+        } else if cut {
+            core.StopReason.Aborted
+        } else {
+            stop_reason
+        }
+        let assistant_msg: core.Message = core.Message {
+            id: new_id(),
+            role: core.Role.Assistant,
+            content: text.clone(),
+            stop: .Some(msg_stop),
+        }
+        if usage_opt is .Some(u) { assistant_msg.usage = .Some(u.clone()) }
+        if thinking.len() > 0u64 && !looping { assistant_msg.thinking = .Some(thinking.clone()) }
+        if tool_calls.len() > 0u64 { assistant_msg.tool_calls = tool_calls.clone() }
+        let replay: Option<std.json.Value> = last_replay(stream_events)
+        if replay is .Some(data) { assistant_msg.replay = .Some(data) }
+        let _ = push_message(a, assistant_msg.clone(), core.AppendKind.Reply);
+        if usage_opt is .Some(u) {
+            let at: i64 = now_ms()
+            let current_model: str = std.sync.Shared.with_mutex<AgentState, str>(a, |mut st: AgentState| -> str { st.model.clone() })
+            std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| {
+                st.last_usage = .Some(UsageInfo { model: current_model.clone(), usage: u.clone(), at })
+            })
+            UsageHook.on_usage(current_model, u.clone(), at)
+        }
+        Extensions.turn_end(assistant_msg.clone());
+        emit_event(a, core.AgentEvent.MessageEnd { message: assistant_msg.clone() });
+
+        if tool_calls.len() > 0u64 {
+            std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| { st.nudges = 0u64 })
+        }
+
+        if tool_calls.len() == 0u64 {
+            if take_steers(a) is .Some(steer) {
+                deliver(a, steer)
+                continue
+            }
+            let empty: bool = stop_reason is core.StopReason.End && text.trim().len() == 0u64
+            if looping || stop_reason is core.StopReason.Length || empty {
+                let nudge: str = if looping {
+                    NUDGE_REPEAT
+                } else if empty {
+                    NUDGE_EMPTY
+                } else {
+                    NUDGE_LENGTH
+                }
+                let why: str = if looping {
+                    "the model keeps repeating itself"
+                } else if empty {
+                    "the model keeps replying with nothing"
+                } else {
+                    "output token limit (maxOutputTokens)"
+                }
+                let what: core.GuardKind = if looping {
+                    core.GuardKind.Repeat
+                } else if empty {
+                    core.GuardKind.Empty
+                } else {
+                    core.GuardKind.Length
+                }
+                emit_event(a, core.AgentEvent.Guard { what, detail: why.clone() })
+                let nudges: u64 = std.sync.Shared.with_mutex<AgentState, u64>(a, |mut st: AgentState| -> u64 { st.nudges })
+                if nudges >= MAX_NUDGES {
+                    return core.RunResult { reason: core.RunReason.Limit, detail: .Some(why), dropped: .None }
+                }
+                std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| { st.nudges += 1u64 })
+                let msg: core.Message = core.Message { id: new_id(), role: core.Role.User, content: nudge.clone() }
+                let _ = push_message(a, msg, core.AppendKind.Nudge)
+                continue
+            }
+            if take_follow_up(a) is .Some(follow) {
+                deliver(a, follow)
+                continue
+            }
+            let reason: core.RunReason = if stop_reason is core.StopReason.Aborted {
+                core.RunReason.Aborted
+            } else if stop_reason is core.StopReason.Error {
+                core.RunReason.Error
+            } else {
+                core.RunReason.Done
+            }
+            if reason is core.RunReason.Error {
+                return core.RunResult { reason, detail: error_of(stream_events), dropped: .None }
+            }
+            return core.RunResult { reason, dropped: .None, detail: .None }
+        }
+
+        // Tool calls: valid ones run in called order; unknown names become ERROR results.
+        let known_names: Vec<str> = std.sync.Shared.with_mutex<AgentState, Vec<str>>(a, |mut st: AgentState| -> Vec<str> {
+            let names: Vec<str> = Vec.with_capacity(st.tools.len())
+            for t in st.tools { names.push(t.name.clone()) }
+            names
+        })
+        let valid: Vec<core.ToolCall> = Vec.new<core.ToolCall>()
+        let invalid: Vec<core.ToolCall> = Vec.new<core.ToolCall>()
+        for tc in tool_calls.clone() {
+            if known_names.contains(tc.name.clone()) { valid.push(tc.clone()) } else { invalid.push(tc.clone()) }
+        }
+
+        for tc in invalid {
+            std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| { st.malformed += 1u64 })
+            emit_event(a, core.AgentEvent.Guard {
+                what: core.GuardKind.UnknownTool,
+                detail: "the model called ${tc.name}, a tool it does not have",
+            })
+            let msg: core.Message = core.Message {
+                id: new_id(),
+                role: core.Role.Tool,
+                content: "ERROR: unknown tool ${tc.name}",
+                tool_call_id: .Some(tc.id.clone()),
+            }
+            let _ = push_message(a, msg, core.AppendKind.Result)
+            let malformed: u64 = std.sync.Shared.with_mutex<AgentState, u64>(a, |mut st: AgentState| -> u64 { st.malformed })
+            if malformed >= 3u64 {
+                return core.RunResult { reason: core.RunReason.Error, detail: .Some("unknown tool calls"), dropped: .None }
+            }
+        }
+
+        let stuck: u64 = 0u64
+        let (tpid, tgen): (u64, u64) = begin_phase(a, false, true)
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        scope {
+                let watcher = fork {
+                let handle: std.tasks.CancelSource = std.tasks.CancelSource.share(src)
+                let owned = std.sync.Shared.share(a)
+                loop {
+                    let (seq, cg): (u64, u64) = read_phase(owned)
+                    if seq != tpid { break }
+                    if cg != tgen {
+                        std.tasks.CancelSource.cancel(handle)
+                        break
+                    }
+                    let _ = pause_ms(1u64)
+                }
+                std.sync.Shared.release_mutex(move owned)
+                std.tasks.CancelSource.close(move handle)
+            }
+            let token: std.tasks.CancelToken = src.token()
+            for tc in valid.clone() {
+                let (cut_now, abort_now): (bool, bool) = std.sync.Shared.with_mutex<AgentState, (bool, bool)>(
+                    a,
+                    |mut st: AgentState| -> (bool, bool) { (st.tools_cut, st.abort_requested) },
+                )
+                if cut_now && !abort_now {
+                    let msg: core.Message = core.Message {
+                        id: new_id(),
+                        role: core.Role.Tool,
+                        content: NOT_RUN_FOR_STEER.clone(),
+                        tool_call_id: .Some(tc.id.clone()),
+                    }
+                    let _ = push_message(a, msg, core.AppendKind.Result)
+                    continue
+                }
+                let msg: core.Message = run_tool_call(a, tc, token)
+                let repeats: u64 = calls_guard.record(tc, msg.content)
+                let failures: u64 = calls_guard.failures(tc, msg.content)
+                if repeats >= WARN_CALLS {
+                    let changes: bool = !ToolHost.read_only(tc.name)
+                    msg.content.push(repeat_note(repeats, changes))
+                    emit_event(a, core.AgentEvent.Guard {
+                        what: core.GuardKind.SameCall,
+                        detail: "the same call returned the same result ${repeats} times",
+                    })
+                } else if failures >= WARN_CALLS {
+                    msg.content.push(same_error_note(failures))
+                    emit_event(a, core.AgentEvent.Guard {
+                        what: core.GuardKind.SameError,
+                        detail: "the same call failed ${failures} times",
+                    })
+                }
+                if repeats > stuck { stuck = repeats }
+                let _ = push_message(a, msg, core.AppendKind.Result)
+            }
+            end_phase(a, false, true)
+            let _: () = std.tasks.Task.join_ok(move watcher)
+        }
+        std.tasks.CancelSource.close(move src)
+
+        let ab_tools: bool = std.sync.Shared.with_mutex<AgentState, bool>(a, |mut st: AgentState| -> bool {
+            st.abort_requested
+        })
+        if ab_tools { return handle_abort(a) }
+        if stuck >= STOP_CALLS {
+            return core.RunResult {
+                reason: core.RunReason.Limit,
+                detail: .Some("stuck: the same call returned the same result ${stuck} times"),
+                dropped: .None,
+            }
+        }
+        if take_steers(a) is .Some(steer_after) {
+            deliver(a, steer_after)
+            continue
+        }
+    }
+    core.RunResult { reason: core.RunReason.Done, dropped: .None, detail: .None }
+}

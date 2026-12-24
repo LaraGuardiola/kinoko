@@ -1,0 +1,17 @@
+/// Persistent storage for Kinoko: layered config, saved models, profiles, disabled toggles,
+/// prompt history, session logs (JSONL with DB routing) and path/platform helpers.
+Package {
+    name: "store"
+    version: "0.1.0"
+    src: "src"
+    entry: "store.main"
+    caps: [.Fs, .Env, .Stdio, .Random, .Clock, .Process]
+    test_caps: [.Fs, .Env, .Random, .Clock, .Stdio, .Process]
+    deps: [
+        Dep { name: "core" }
+        Dep {
+            name: "db"
+            caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+        }
+    ]
+}

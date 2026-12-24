@@ -1,0 +1,627 @@
+/// Kinoko root entrypoint: subcommands, mode setup, and the TUI/RPC/print dispatch.
+namespace kinoko;
+
+priv fn args_after(args: Vec<str>, start: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(if args.len() > start { args.len() - start } else { 0u64 })
+    for i in start..args.len() { out.push(args[i].clone()) }
+    out
+}
+
+priv fn root_thinking_by_name(name: str) -> Option<ThinkingProfile> {
+    let found: Option<ThinkingProfile> = .None
+    for p in thinking_profiles() { if p.name == name { found = .Some(p.clone()) } }
+    found
+}
+
+priv fn root_thinking_from_config(config: core.Config) -> Option<str> {
+    let out: Option<str> = .None
+    for p in thinking_profiles() {
+        if p.effort == config.reasoning_effort && (config.thinking_budget is .None || config.thinking_budget == .Some(p.budget)) {
+            out = .Some(p.name.clone())
+        }
+    }
+    out
+}
+
+priv fn root_usage() needs { std.sys.Stdio } {
+    root_err("usage: kinoko                 (interactive)\n")
+    root_err("       kinoko -p \"prompt\"      (print mode)\n")
+    root_err("       kinoko --mode rpc       (JSONL on stdin)\n")
+    root_err("       kinoko serve            (the hub for the phone app)\n")
+    root_err("       kinoko db <cmd>         (stats, migrate, rekey, backup, studio)\n")
+    root_err("       kinoko memory <cmd>     (list, search, save, delete)\n")
+}
+
+priv fn root_extension_slash(prompt: str, cwd: str, home: str, project: bool) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let rc: u8 = provide { ExtHost.Live, ExtUiHost.None } {
+        let _loaded: Vec<str> = root_load_extensions(cwd.clone(), home.clone(), project)
+        let body: str = prompt[1u64..prompt.len].clone()
+        let at_opt: Option<u64> = try { .Some(body.find(" ")?) } catch { std.NotFound { .. } => .None }
+        let (name, args): (str, str) = match at_opt {
+            .Some(at) => (body[0u64..at].clone(), body[at + 1u64..body.len].clone()),
+            .None => (body.clone(), ""),
+        }
+        let known: Vec<ExtNamed> = ExtHost.command_list()
+        let exists: bool = false
+        for c in known.clone() { if c.name == name { exists = true } }
+        if !exists {
+            let names: Vec<str> = Vec.with_capacity(known.len())
+            for c in known { names.push("/${c.name}") }
+            let available: str = if names.len() > 0u64 {
+                " (available: ${std.text.join(names, ", ")})"
+            } else {
+                " (no extension registers a command)"
+            }
+            root_err("unknown command /${name}${available}\n")
+            return 1u8
+        }
+        let answer: Option<str> = ExtHost.run_command(name.clone(), args)
+        match answer {
+            .Some(text) => { root_out("${text}\n"); 0u8 },
+            .None => { root_err("command /${name} failed\n"); 1u8 },
+        }
+    }
+    rc
+}
+
+priv fn root_print_prompt(
+    agent_h: std.sync.Shared<std.sync.Mutex<agent.AgentState>>,
+    prompt: str,
+    session_id: str,
+) -> u8 needs {
+    agent.Provider,
+    agent.ToolHost,
+    agent.Extensions,
+    agent.Events,
+    agent.UsageHook,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let run_res: Result<core.RunResult, agent.AgentError> = try {
+        Result.Ok(agent.prompt(agent_h, prompt.clone(), [])?)
+    } catch {
+        err => Result.Err(err)
+    }
+    root_out("\n")
+    match run_res {
+        .Ok(result) => {
+            root_err("[${core.run_reason_name(result.reason)}] session ${session_id}\n")
+            if result.reason is core.RunReason.Done { 0u8 } else { 1u8 }
+        },
+        .Err(err) => {
+            let detail: str = match err {
+                agent.AgentError.AlreadyRunning => "a run is already in progress",
+                agent.AgentError.Session { detail } => detail.clone(),
+                agent.AgentError.MissingClient => "missing client",
+            }
+            root_err("[error: ${detail}] session ${session_id}\n")
+            1u8
+        },
+    }
+}
+
+priv fn run_kinoko(mut args: Vec<str>, home: str) -> u8 needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    ktools.TrackerStore,
+    agent.Provider,
+    agent.UsageHook,
+    http.Client,
+    http.Tls,
+    http.HostLookup,
+} {
+    let par: ParseResult = parse_args(args)
+    let prompt: Option<str> = par.prompt.clone()
+    let resume: bool = par.resume
+    let session_id_arg: Option<str> = par.session.clone()
+    let asked_mode: ArgsMode = par.mode
+    let explicit_mode: bool = par.explicit_mode
+    let no_serve: bool = par.no_serve
+    let ephemeral: bool = par.ephemeral
+    let plain_db: bool = par.plain_db
+    let db_path: Option<str> = par.db_path.clone()
+    let flag_context_window: Option<str> = par.flag("contextWindow")
+    let flag_reasoning: Option<str> = par.flag("reasoningEffort")
+    let flag_thinking_budget: Option<str> = par.flag("thinkingBudget")
+    let flag_pairs: Vec<(str, str)> = par.flags.entries()
+    let mode: ArgsMode = if explicit_mode || prompt is .Some(_) {
+        asked_mode
+    } else if std.sys.Stdio.is_tty(0i32) {
+        ArgsMode.Tui
+    } else {
+        ArgsMode.Print
+    }
+    if mode is ArgsMode.Tui && prompt is .Some(_) {
+        root_err("note: the TUI takes no prompt; type it in the editor\n")
+    }
+    if prompt is .None && mode is ArgsMode.Print {
+        root_usage()
+        return 1u8
+    }
+    let cwd: str = root_cwd()
+    let config0: core.Config = store.config.load_config(home.clone(), cwd.clone(), flag_pairs)
+    let config: core.Config = config0
+    let project_ext: bool = config.project_extensions
+    if prompt is .Some(p) && p.starts_with("/") {
+        let slash_prompt: str = prompt ?? ""
+        return root_extension_slash(slash_prompt, cwd, home, project_ext)
+    }
+
+    // Model setup: config/flags, else the last model added in /models, else none.
+    let defaults: core.Config = store.config.defaults("")
+    let set_up: bool = config.api_key.len > 0u64 || config.model != defaults.model || config.base_url != defaults.base_url
+    let saved_raw: Vec<core.SavedModel> = store.config.load_saved_models(home.clone())
+    let last_added: Option<core.SavedModel> = if set_up || saved_raw.len() == 0u64 {
+        .None
+    } else {
+        saved_raw.get_cloned(saved_raw.len() - 1u64)
+    }
+    match last_added {
+        .Some(m) => {
+            config.model = m.model.clone()
+            config.base_url = m.base_url.clone()
+            config.api_key = m.api_key.clone()
+            config.provider = m.provider.clone() ?? "openai-compat"
+            if m.context_window is .Some(cw) { config.context_window = cw }
+            if m.label is .Some(l) { config.label = .Some(l.clone()) }
+        },
+        .None => (),
+    }
+    let no_model: bool = !set_up && last_added is .None
+    if no_model && !(mode is ArgsMode.Tui) {
+        root_err("no model set up yet: open kinoko (no arguments) and add one in /models, or write ~/.kinoko/config.json\n")
+        return 1u8
+    }
+    if no_model { config.model = "" }
+
+    // Session selection: --session in this directory, --continue newest, else a fresh one.
+    let env_db: bool = match std.sys.Env.var("KINOKO_DB") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    let route: store.session.SessionRouteOptions = root_route_options(ephemeral, plain_db, db_path, env_db)
+    if !ephemeral && !plain_db && route.db.db_mode is .None {
+        if std.sys.Env.var("KINOKO_DB_PASSPHRASE") is .Some(pass) {
+            if pass.len > 0u64 {
+                route.db.db_mode = .Some("passphrase")
+                route.db.db_passphrase = .Some(pass)
+            }
+        }
+    }
+    if store.session.route_backend(route.clone()) is .Db && !route.ephemeral {
+        let _ = store.session.migrate_project_jsonl_route(home.clone(), cwd.clone(), route.clone())
+    }
+    let backend: store.session.SessionBackend = store.session.route_backend(route.clone())
+    let previous: Option<str> = match session_id_arg {
+        .Some(id) => if backend is .Db {
+            store.session.find_db_session_route(cwd.clone(), id.clone(), home.clone(), route.clone())
+        } else {
+            store.session.find_session(home.clone(), cwd.clone(), id.clone())
+        },
+        .None => if resume {
+            if backend is .Db {
+                store.session.latest_db_session_route(cwd.clone(), home.clone(), route.clone())
+            } else {
+                store.session.latest_session(home.clone(), cwd.clone())
+            }
+        } else { .None },
+    }
+    if session_id_arg is .Some(id) && previous is .None {
+        root_err("no session \"${id}\" in ${cwd}: sessions are kept per directory, run kinoko where you started it\n")
+        return 1u8
+    }
+    let session_res: Result<store.session.Session, str> = match previous {
+        .Some(ref_or_path) => root_session_load(ref_or_path, home.clone(), cwd.clone(), route.clone()),
+        .None => root_session_create(home.clone(), cwd.clone(), config.model.clone(), route.clone()),
+    }
+    let session: store.session.Session = match session_res {
+        .Ok(s) => s,
+        .Err(why) => { root_err("${why}\n"); return 1u8 },
+    }
+    let initial_session_id: str = store.session.Session.id(session.clone())
+    if previous is .Some(_) && !(mode is ArgsMode.Tui) {
+        root_err("[resumed ${initial_session_id}]\n")
+    }
+
+    let context: Vec<agent.ContextFile> = agent.discover_context(cwd.clone())
+    let skills: Vec<agent.SkillEntry> = agent.discover_skills(cwd.clone(), .Some(home.clone()))
+    let sh: Shell = shell()
+    let runtime: str = "Blood 0.0.19"
+    let sys_line: str = agent.system_line(runtime, sh.name.clone())
+
+    let base_provider: core.ProviderOptions = sse.provider_options(config.clone())
+    let configured: core.SavedModel = core.SavedModel {
+        model: config.model.clone(),
+        base_url: config.base_url.clone(),
+        api_key: config.api_key.clone(),
+        provider: .Some(config.provider.clone()),
+        context_window: .Some(config.context_window),
+        label: config.label.clone(),
+    }
+    let known: Vec<core.SavedModel> = Vec.with_capacity(1u64 + saved_raw.len())
+    known.push(configured.clone())
+    for m in saved_raw.clone() { known.push(m.clone()) }
+    let last_model: Option<core.SessionModel> = store.session.Session.model(session.clone())
+    let start: core.SavedModel = store.config.resume_model(last_model, known) ?? configured.clone()
+    let budgets: bool = config.thinking_budget is .Some(_) || sse.is_local(start.base_url.clone())
+
+    let live_window: Option<u64> = .None
+    if !no_model && flag_context_window is .None && sse.is_local(start.base_url.clone()) {
+        let source: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let cancel: std.tasks.CancelToken = std.tasks.CancelSource.token(source)
+        let listed: Result<Vec<sse.Served>, sse.ListModelsError> = sse.list_models(
+            start.base_url.clone(),
+            start.api_key.clone(),
+            1_500u64,
+            cancel,
+        )
+        std.tasks.CancelSource.close(move source)
+        match listed {
+            .Ok(items) => {
+                for item in items {
+                    if item.id == start.model {
+                        if item.context_window is .Some(w) { live_window = .Some(w) }
+                    }
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    if live_window is .Some(w) {
+        if start.model == configured.model && start.base_url == configured.base_url {
+            configured.context_window = .Some(w)
+        }
+    }
+    let start_window: u64 = match live_window {
+        .Some(w) => w,
+        .None => match start.context_window {
+            .Some(w) => if w > 0u64 { w } else { config.context_window },
+            .None => config.context_window,
+        },
+    }
+    let provider_opts: core.ProviderOptions = core.ProviderOptions {
+        base_url: start.base_url.clone(),
+        api_key: start.api_key.clone(),
+        reasoning_effort: base_provider.reasoning_effort.clone(),
+        max_output_tokens: base_provider.max_output_tokens,
+        thinking_budget: base_provider.thinking_budget,
+        thinking_replay: base_provider.thinking_replay,
+    }
+
+    let jobs_opt: Option<std.sync.Shared<std.sync.Mutex<agent.JobsState>>> = if mode is ArgsMode.Print {
+        .None
+    } else {
+        .Some(agent.jobs_new(std.path.join(std.path.join(home.clone(), ".kinoko"), "jobs")))
+    }
+    queue_omarchy_usage(home.clone(), root_now_ms())
+
+    let profile_opt: Option<store.Profile> = if mode is ArgsMode.Print { .None } else { store.profiles.active_profile(home.clone()) }
+    let explicit_thinking: bool = flag_reasoning is .Some(_) || flag_thinking_budget is .Some(_)
+    let saved_thinking: Option<str> = if mode is ArgsMode.Print || explicit_thinking {
+        .None
+    } else {
+        store.config.load_saved_thinking(home.clone())
+    }
+    let want_thinking: Option<str> = if explicit_thinking {
+        .None
+    } else {
+        match saved_thinking {
+            .Some(n) => .Some(n),
+            .None => match profile_opt {
+                .Some(p) => p.thinking.clone(),
+                .None => .None,
+            },
+        }
+    }
+    let start_thinking: Option<ThinkingProfile> = match want_thinking {
+        .Some(n) => root_thinking_by_name(n),
+        .None => .None,
+    }
+
+    let agent_opts: agent.AgentOptions = agent.AgentOptions {
+        model: start.model.clone(),
+        provider: provider_opts.clone(),
+        system: .None,
+        cwd: cwd.clone(),
+        date: agent.session_date(session.meta.created),
+        system_line: .Some(sys_line),
+        context: context.clone(),
+        skills: skills.clone(),
+        tools: ktools.default_specs(),
+        max_turns: config.max_turns,
+        max_cost: config.max_cost,
+        context_window: start_window,
+        retries: config.retries ?? 3u64,
+        approval_timeout_ms: if mode is ArgsMode.Print { 0u64 } else { config.approval_timeout_ms ?? 600_000u64 },
+        auto_approve: false,
+        background_enabled: !(mode is ArgsMode.Print),
+        session: .Some(session.clone()),
+    }
+    let agent_h: std.sync.Shared<std.sync.Mutex<agent.AgentState>> = agent.new_agent(agent_opts)
+    match start_thinking {
+        .Some(tp) => agent.set_thinking(agent_h, tp.effort.clone(), if budgets { .Some(tp.budget) } else { .None }),
+        .None => agent.set_thinking(agent_h, config.reasoning_effort.clone(), config.thinking_budget),
+    }
+    if start_thinking is .None {
+        let from_cfg: Option<str> = root_thinking_from_config(config.clone())
+        let _ = from_cfg
+    }
+    match profile_opt {
+        .Some(p) => if p.approvals == .Some("auto") { agent.set_auto_approve(agent_h, true) },
+        .None => (),
+    }
+    if previous is .Some(_) {
+        let _ = ktools.restore_tracker(agent.agent_messages(agent_h), cwd.clone())
+    }
+    let thinking_name: Option<str> = match start_thinking {
+        .Some(tp) => .Some(tp.name.clone()),
+        .None => root_thinking_from_config(config.clone()),
+    }
+    let ext_catalog: Catalog = catalog(CatalogOptions { kind: EXTENSIONS, home: home.clone(), repo: config.extensions_repo.clone() })
+    let skill_catalog: Catalog = catalog(CatalogOptions { kind: SKILLS, home: home.clone(), repo: config.skills_repo.clone() })
+    let saved_for_ui: Vec<core.SavedModel> = []
+    if !no_model { saved_for_ui.push(configured.clone()) }
+    for m in saved_raw.clone() { saved_for_ui.push(m.clone()) }
+
+    if mode is ArgsMode.Print {
+        let started_at: i64 = root_now_ms()
+        let stop: std.sync.Shared<std.sync.Mutex<u64>> = root_stop_new()
+        let rc: u8 = provide {
+            ExtHost.Live,
+            ExtUiHost.None,
+            agent.ToolHost = ToolHost.WithExtensions,
+            agent.Events = Events.Print(started_at),
+        } {
+            let _names: Vec<str> = root_load_extensions(cwd.clone(), home.clone(), project_ext)
+            root_sync_agent_tools(agent_h)
+            agent.Extensions.session_start(cwd.clone(), start.model.clone(), "print")
+            let result: u8 = scope {
+                let sig_task = fork {
+                    let ah = std.sync.Shared.share(agent_h)
+                    let sp = std.sync.Shared.share(stop)
+                    root_watch_signals_int(ah, sp)
+                }
+                let prompt_text: str = prompt ?? ""
+                let out_rc: u8 = root_print_prompt(agent_h, prompt_text, initial_session_id.clone())
+                root_stop_set(stop, 1u64)
+                let _: () = std.tasks.Task.join_ok(move sig_task)
+                out_rc
+            }
+            result
+        }
+        std.sync.Shared.release_mutex(move stop)
+        match move jobs_opt { .Some(j) => agent.jobs_close(j), .None => () }
+        agent.close_agent(agent_h)
+        store.session.Session.close(session)
+        return rc
+    }
+
+    if mode is ArgsMode.Tui {
+        let jobs_h: std.sync.Shared<std.sync.Mutex<agent.JobsState>> = match jobs_opt {
+            .Some(j) => j,
+            .None => agent.jobs_new(std.path.join(std.path.join(home.clone(), ".kinoko"), "jobs")),
+        }
+        let link_on: bool = !no_serve && !ephemeral && match std.sys.Env.var("KINOKO_LINK") { .Some(v) => v != "0", .None => true }
+        let host_cfg: HostConfig = HostConfig {
+            agent: std.sync.Shared.share(agent_h),
+            jobs: std.sync.Shared.share(jobs_h),
+            session: .Some(session.clone()),
+            cwd: cwd.clone(),
+            home: home.clone(),
+            model: start.model.clone(),
+            endpoint: start.base_url.clone(),
+            context_window: start_window,
+            budgets: budgets,
+            thinking_name: thinking_name.clone(),
+            profile: profile_opt.clone(),
+            extensions: .Some(ext_catalog.clone()),
+            skills: .Some(skill_catalog.clone()),
+            loaded_extensions: [],
+            context: context.clone(),
+            skills_entries: skills.clone(),
+            version: VERSION,
+            route: route.clone(),
+            no_model: no_model,
+            configured: if no_model { .None } else { .Some(configured.clone()) },
+            saved: saved_for_ui.clone(),
+            resumed: previous is .Some(_),
+            link_hub: link_on,
+            link_socket: "",
+        }
+        let state: std.sync.Shared<std.sync.Mutex<HostState>> = host_state_new(host_cfg)
+        let stop: std.sync.Shared<std.sync.Mutex<u64>> = root_stop_new()
+        let rc: u8 = provide {
+            ExtHost.Live,
+            ExtUiHost = ExtUiHost.Kinoko(move host_state_share(state)),
+            agent.ToolHost = ToolHost.WithExtensions,
+            agent.Events.None,
+        } {
+            let qdir: str = std.path.join(home.clone(), ".kinoko")
+            let _ = try { std.sys.Fs.make_dir_all(qdir.clone())?; true } catch { std.sys.IoError { .. } => false }
+            let qpath: str = std.path.join(qdir, "ext-ui-queue-${std.hash.fnv1a(cwd.clone())}.jsonl")
+            let _ = try { std.sys.Fs.write_atomic(qpath.clone(), "")?; true } catch { std.sys.IoError { .. } => false }
+            ExtHost.set_ui_queue(qpath)
+            let names: Vec<str> = root_load_extensions(cwd.clone(), home.clone(), project_ext)
+            std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| { st.loaded_extensions = names.clone() })
+            root_sync_agent_tools(agent_h)
+            agent.Extensions.session_start(cwd.clone(), start.model.clone(), "tui")
+            let result: u8 = scope {
+                let sig_task = fork {
+                    let ah = std.sync.Shared.share(agent_h)
+                    let jh = std.sync.Shared.share(jobs_h)
+                    let sp = std.sync.Shared.share(stop)
+                    root_watch_signals_with_jobs(ah, jh, sp)
+                }
+                let out_rc: u8 = host_run_tui_state(host_state_share(state))
+                root_stop_set(stop, 1u64)
+                let _: () = std.tasks.Task.join_ok(move sig_task)
+                out_rc
+            }
+            result
+        }
+        std.sync.Shared.release_mutex(move stop)
+        host_state_release(move state)
+        agent.jobs_kill_all(jobs_h)
+        agent.jobs_close(jobs_h)
+        agent.close_agent(agent_h)
+        store.session.Session.close(session)
+        return rc
+    }
+
+    // RPC mode.
+    let jobs_h: std.sync.Shared<std.sync.Mutex<agent.JobsState>> = match jobs_opt {
+        .Some(j) => j,
+        .None => agent.jobs_new(std.path.join(std.path.join(home.clone(), ".kinoko"), "jobs")),
+    }
+    let stop: std.sync.Shared<std.sync.Mutex<u64>> = root_stop_new()
+    let rpc_state: std.sync.Shared<std.sync.Mutex<RpcActionState>> = rpc_actions_new(
+        std.sync.Shared.share(agent_h),
+        .Some(session.clone()),
+        home.clone(),
+        cwd.clone(),
+        ext_catalog.clone(),
+        skill_catalog.clone(),
+        thinking_name.clone(),
+        budgets,
+        saved_for_ui.clone(),
+        provider_opts.clone(),
+        [],
+        skills.clone(),
+        route.clone(),
+    )
+    let host: CommandHost = CommandHost {
+        agent: std.sync.Shared.share(agent_h),
+        home: home.clone(),
+        extensions: .Some(ext_catalog.clone()),
+        skills: .Some(skill_catalog.clone()),
+        jobs: .Some(std.sync.Shared.share(jobs_h)),
+        has_new_session: true,
+        has_thinking: true,
+        has_models: true,
+        has_apply: true,
+        has_clear: true,
+        has_fork: true,
+        has_session: true,
+        has_told: true,
+    }
+    let rc: u8 = provide {
+        ExtHost.Live,
+        ExtUiHost.None,
+        agent.ToolHost = ToolHost.WithExtensions,
+        agent.Events.None,
+        CatalogOps.Kinoko,
+        CommandActions.Rpc(move rpc_state),
+        RpcWriter.Stdio,
+        RpcLifecycle.Kinoko(std.sync.Shared.share(agent_h)),
+    } {
+        let _names: Vec<str> = root_load_extensions(cwd.clone(), home.clone(), project_ext)
+        root_sync_agent_tools(agent_h)
+        agent.Extensions.session_start(cwd.clone(), start.model.clone(), "rpc")
+        let rpc: RpcHost = rpc_new_full(agent_h, .Some(move host), .None, .None, .Some(cwd.clone()))
+        let result: u8 = scope {
+            let sig_task = fork {
+                let ah = std.sync.Shared.share(agent_h)
+                let jh = std.sync.Shared.share(jobs_h)
+                let sp = std.sync.Shared.share(stop)
+                root_watch_signals_with_jobs(ah, jh, sp)
+            }
+            let jobs_task = fork {
+                let ah = std.sync.Shared.share(agent_h)
+                let jh = std.sync.Shared.share(jobs_h)
+                let sp = std.sync.Shared.share(stop)
+                root_jobs_loop(ah, jh, sp)
+            }
+            serve_stdio(move rpc)
+            root_stop_set(stop, 1u64)
+            let _: () = std.tasks.Task.join_ok(move jobs_task)
+            let _: () = std.tasks.Task.join_ok(move sig_task)
+            0u8
+        }
+        result
+    }
+    std.sync.Shared.release_mutex(move stop)
+    agent.jobs_kill_all(jobs_h)
+    agent.jobs_close(jobs_h)
+    agent.close_agent(agent_h)
+    store.session.Session.close(session)
+    rc
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = std.os.args()
+    if args.len() > 0u64 && (args[0u64] == "--version" || args[0u64] == "-v") {
+        root_out("kinoko ${VERSION}\n")
+        return 0u8
+    }
+    if args.len() > 0u64 && args[0u64] == "--install-omarchy-icon" {
+        let res: Result<OmarchyIconResult, std.sys.IoError> = try {
+            Result.Ok(install_omarchy_icon(OmarchyIconOptions { allow_clone: true })?)
+        } catch {
+            err => Result.Err(err)
+        }
+        match res {
+            .Ok(r) => {
+                if r.installed.len() > 0u64 {
+                    root_out("Installed Omarchy Agents icon to ${std.text.join(r.installed, ", ")}\n")
+                } else if r.unchanged.len() > 0u64 {
+                    root_out("Omarchy Agents icon already up to date (${std.text.join(r.unchanged, ", ")})\n")
+                } else if r.note is .Some(n) {
+                    root_err("kinoko: ${n}\n")
+                }
+                0u8
+            },
+            .Err(_) => {
+                root_err("kinoko: could not install the Omarchy Agents icon\n")
+                1u8
+            },
+        }
+    } else if args.len() > 0u64 && args[0u64] == "serve" {
+        let rest: Vec<str> = args_after(args, 1u64)
+        let home: str = root_home()
+        let exe: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "kinoko" }
+        // Compiled binary children run [self]; `blood run src/main.blood` cannot spawn itself this way.
+        let command: Vec<str> = [exe]
+        let rc: u8 = provide {
+            std.sys.Env.Snapshot,
+            std.tasks.Tasks = std.tasks.PoolTasks,
+            http.DnsLookup,
+            http.Client = http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)),
+        } {
+            let res: Result<u8, std.sys.IoError> = try {
+                Result.Ok(server.run_serve(server.ServeArgs { argv: rest, command, version: VERSION, home })?)
+            } catch {
+                err => Result.Err(err)
+            }
+            match res {
+                .Ok(code) => code,
+                .Err(_) => { root_err("kinoko serve: could not start\n"); 1u8 },
+            }
+        }
+        rc
+    } else if args.len() > 0u64 && (args[0u64] == "db" || args[0u64] == "memory" || args[0u64] == "session") {
+        kinoko_db.run_cli(args.view_of())
+    } else {
+        let home: str = root_home()
+        provide {
+            std.sys.Env.Snapshot,
+            std.tasks.Tasks = std.tasks.PoolTasks,
+            ktools.TrackerStore.Memory,
+            http.DnsLookup,
+            http.Client = http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)),
+            http.tls.Live,
+            agent.Provider.Sse,
+            agent.UsageHook = UsageHook.Omarchy(home.clone()),
+        } {
+            run_kinoko(mut args, home)
+        }
+    }
+}

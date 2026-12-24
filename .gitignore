@@ -1,13 +1,18 @@
 # build output
 kinoko-out/
+rel/
+
+# blood build/cache store
+.blood/
 
 # test fixtures and spills (tests clean up after themselves; leftovers mean a crashed run)
 .tmp-*/
 .kinoko/spill/
 .probe-*/
+__pycache__/
+*.pyc
 
 pid.txt
 
-# dependencies (bun install restores them)
+# old local dependencies
 node_modules/
-rel/

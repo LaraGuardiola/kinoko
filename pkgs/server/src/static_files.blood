@@ -1,0 +1,179 @@
+/// Safe static file serving for Kinoko Lab (v0.0.19 http has no serve_file): percent-decoding,
+/// traversal/symlink-escape prevention, MIME types, and `Response.bytes`.
+namespace server
+
+const MAX_STATIC_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+
+pub fn find_lab_root() -> str needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var("KINOKO_LAB_ROOT") {
+        .Some(v) => if v.len() > 0u64 { return v },
+        .None => (),
+    }
+    let candidates: Vec<str> = [
+        "pkgs/server/assets/lab",
+        "assets/lab",
+        "src/serve/lab",
+    ]
+    for c in candidates {
+        if std.sys.Fs.exists(c) ?? false { return c.clone() }
+    }
+    "pkgs/server/assets/lab"
+}
+
+pub fn static_content_type(path: str) -> str {
+    let ext: str = std.path.extension(path) ?? ""
+    let e: str = std.text.lower(ext)
+    if e == "html" || e == "htm" { return "text/html; charset=utf-8" }
+    if e == "css" { return "text/css; charset=utf-8" }
+    if e == "js" || e == "mjs" { return "text/javascript; charset=utf-8" }
+    if e == "ts" { return "text/javascript; charset=utf-8" }
+    if e == "json" { return "application/json" }
+    if e == "svg" { return "image/svg+xml" }
+    if e == "png" { return "image/png" }
+    if e == "jpg" || e == "jpeg" { return "image/jpeg" }
+    if e == "gif" { return "image/gif" }
+    if e == "webp" { return "image/webp" }
+    if e == "ico" { return "image/x-icon" }
+    if e == "woff2" { return "font/woff2" }
+    if e == "woff" { return "font/woff" }
+    if e == "txt" { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+priv fn decode_static_path(raw_path: str) -> Option<str> {
+    let bytes: [u8] = raw_path
+    let decoded: Result<Vec<u8>, std.Malformed> = try {
+        Result.Ok(std.enc.percent_decode_bytes(bytes)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let path_bytes: Vec<u8> = match decoded {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let path: str = try {
+        std.bytes.to_str(path_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if b == 0u8 || b == '\\' { return .None }
+    }
+    .Some(path)
+}
+
+/// Validates and joins a URL path beneath `root`. Returns "" when the path escapes or is invalid.
+pub fn safe_join(root: str, raw_path: str) -> str needs { std.sys.Fs } {
+    let decoded: Option<str> = decode_static_path(raw_path)
+    let .Some(path) = decoded else { return "" }
+    if path.len() == 0u64 { return "" }
+    let parts: Vec<str> = std.text.split(path, "/")
+    let mut_path: str = root.clone()
+    for part in parts {
+        let p: str = part.clone()
+        if p.len() == 0u64 || p == "." { continue }
+        if p == ".." { return "" }
+        // Reject hidden/dot segments except ordinary asset names.
+        if p.starts_with(".") { return "" }
+        mut_path = std.path.join(mut_path, p)
+    }
+    let resolved_root: str = std.path.resolve(root) ?? root
+    let resolved_file: str = std.path.resolve(mut_path) ?? mut_path
+    let under: bool = std.path.is_under_in(std.path.host_flavor(), resolved_file, resolved_root)
+    if !under && resolved_file != resolved_root { return "" }
+    resolved_file
+}
+
+/// Normalizes a requested lab path into its lab-relative embed key; None rejects traversal.
+pub fn normalize_lab_key(raw_path: str) -> Option<str> {
+    let decoded: Option<str> = decode_static_path(raw_path)
+    let .Some(path) = decoded else { return .None }
+    let parts: Vec<str> = std.text.split(path, "/")
+    let kept: Vec<str> = []
+    for part in parts {
+        let p: str = part.clone()
+        if p.len() == 0u64 || p == "." { continue }
+        if p == ".." || p.starts_with(".") { return .None }
+        kept.push(p)
+    }
+    let joined: str = std.text.join(kept, "/")
+    if joined.len() == 0u64 || joined == "lab" { return .Some("index.html") }
+    if joined.starts_with("lab/") {
+        let rest: str = joined[4u64..joined.len()].clone()
+        if rest.len() == 0u64 { return .Some("index.html") }
+        return .Some(rest)
+    }
+    .Some(joined)
+}
+
+priv fn disk_path_under(root: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    if root.len() == 0u64 { return .None }
+    let mut_path: str = root.clone()
+    for part in std.text.split(key, "/") {
+        if part.len() == 0u64 { continue }
+        mut_path = std.path.join(mut_path, part)
+    }
+    let resolved_root: str = std.path.resolve(root) ?? root
+    let resolved_file: str = std.path.resolve(mut_path) ?? mut_path
+    let under: bool = std.path.is_under_in(std.path.host_flavor(), resolved_file, resolved_root)
+    if !under && resolved_file != resolved_root { return .None }
+    .Some(resolved_file)
+}
+
+priv fn static_response(path: str, move bytes: Vec<u8>) -> http.Response {
+    let res: http.Response = http.Response.bytes(200u16, move bytes)
+    let typed: http.Response = http.Response.with_content_type(res, static_content_type(path))
+    http.Response.with_header(typed, "Cache-Control", "no-cache")
+}
+
+/// Serves one static file under `root`, falling back to embedded Lab assets. Returns 404/400/405.
+pub fn serve_static(root: str, raw_path: str, method: http.Method) -> http.Response
+    needs { std.sys.Fs } {
+    let is_get: bool = method is http.Method.Get
+    let is_head: bool = method is http.Method.Head
+    if !is_get && !is_head {
+        return http.Response.text(405u16, "method not allowed")
+    }
+    let key_opt: Option<str> = normalize_lab_key(raw_path)
+    let .Some(key) = key_opt else { return http.Response.text(404u16, "not found") }
+    match disk_path_under(root, key) {
+        .Some(full) => {
+            let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+                Result.Ok(std.sys.Fs.stat(full)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match st_res {
+                .Ok(st) => if st.kind is std.sys.FileKind.File {
+                    if st.len > MAX_STATIC_BYTES { return http.Response.text(413u16, "file too large") }
+                    let bytes: Result<Vec<u8>, std.sys.IoError> = try {
+                        Result.Ok(std.sys.Fs.read(full)?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match bytes {
+                        .Ok(data) => return static_response(full, move data),
+                        .Err(_) => return http.Response.text(500u16, "read failed"),
+                    }
+                },
+                .Err(_) => (),
+            }
+        },
+        .None => (),
+    }
+    match lab_embedded(key) {
+        .Some(text) => {
+            let bytes: Vec<u8> = std.bytes.of_str(text)
+            static_response(key, move bytes)
+        },
+        .None => http.Response.text(404u16, "not found"),
+    }
+}
+
+pub fn lab_path_to_file(root: str, raw_path: str) -> str {
+    match normalize_lab_key(raw_path) {
+        .Some(key) => std.path.join(root, key),
+        .None => "",
+    }
+}

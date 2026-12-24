@@ -1,0 +1,344 @@
+namespace integrations.speech
+
+test "voice.json parsing matches Kinoko descriptions" {
+    let ok: Result<TtsConfig, str> = parse_tts_config("{\"tts\":{\"http\":\"http://127.0.0.1:9/v1/audio/speech\",\"voice\":\"wheatley\",\"language\":\"Spanish\"}}", "voice.json")
+    match ok {
+        .Ok(t) => {
+            assert t.http == .Some("http://127.0.0.1:9/v1/audio/speech")
+            assert t.voice == .Some("wheatley")
+            assert t.language == .Some("Spanish")
+            let a: SpeechAvailability = availability(.Ok(t))
+            assert a.available
+            assert a.why == ""
+        },
+        .Err(_) => assert false,
+    }
+    let cmd: Result<TtsConfig, str> = parse_tts_config("{\"tts\":{\"command\":[\"sh\",\"-c\",\"tr\"]}}", "v.json")
+    assert cmd is .Ok
+    match parse_tts_config("not json", "voice.json") {
+        .Err(msg) => assert msg == "voice.json is not JSON",
+        .Ok(_) => assert false,
+    }
+    match parse_tts_config("{}", "voice.json") {
+        .Err(msg) => assert msg == "no \"tts\" in voice.json",
+        .Ok(_) => assert false,
+    }
+    match parse_tts_config("{\"tts\":{}}", "voice.json") {
+        .Err(msg) => assert msg == "\"tts\" in voice.json has neither \"http\" nor \"command\"",
+        .Ok(_) => assert false,
+    }
+    let bad: SpeechAvailability = availability(parse_tts_config("{}", "voice.json"))
+    assert !bad.available
+    assert bad.why.contains("voice.json")
+}
+
+test "TTS posts JSON with bearer key and returns PCM bytes" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let pcm: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+        http.ClientStubCtrl.on_bytes(http.Method.Post, http.StubMatch.Exact { path: "/v1/audio/speech" }, 200u16, pcm)
+        let t: TtsConfig = TtsConfig {
+            http: .Some("http://tts.local/v1/audio/speech"),
+            key: .Some("secret"),
+            voice: .Some("wheatley"),
+            language: .Some("Spanish"),
+            temperature: .Some(0.5),
+        }
+        let out: Result<Vec<u8>, SpeechError> = speak(t, "  Vale, lo he mirado.  ", .None, 5000u64)
+        match out {
+            .Ok(bytes) => {
+                assert bytes.len() == 6u64
+                assert bytes[0] == 1u8 && bytes[5] == 6u8
+            },
+            .Err(_) => assert false,
+        }
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer secret")
+        match reqs[0].body {
+            http.ClientBody.Json { data } => {
+                assert data.contains("\"model\":\"tts\"")
+                assert data.contains("\"input\":\"Vale, lo he mirado.\"")
+                assert data.contains("\"voice\":\"wheatley\"")
+                assert data.contains("\"language\":\"Spanish\"")
+                assert data.contains("\"response_format\":\"pcm\"")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "an unknown cloned voice is taught from .txt/.spk/.rvq and asked again once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-voice")?
+        defer td.close_quiet()
+        std.sys.write_text(td.join("wheatley.txt")?, "Hola, soy Wheatley.\n")?
+        std.sys.write_text(td.join("wheatley.spk")?, "spk")?
+        std.sys.write_text(td.join("wheatley.rvq")?, "rvq")?
+        http.ClientStubCtrl.on_post("/v1/audio/speech", 400u16, "{\"error\":{\"message\":\"unknown voice 'wheatley'\"}}")
+        http.ClientStubCtrl.on_post("/v1/audio/voices", 200u16, "{\"ok\":true}")
+        let t: TtsConfig = TtsConfig {
+            http: .Some("http://tts.local/v1/audio/speech"),
+            voice: .Some("wheatley"),
+        }
+        let out: Result<Vec<u8>, SpeechError> = speak(t, "Otra.", .Some(td.path()), 5000u64)
+        match out {
+            .Err(err) => {
+                assert err.status == 502u16
+                assert err.message.contains("answered 400")
+            },
+            .Ok(_) => assert false,
+        }
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert reqs[0].url.ends_with("/v1/audio/speech")
+        assert reqs[1].url.ends_with("/v1/audio/voices")
+        match reqs[1].body {
+            http.ClientBody.Json { data } => {
+                assert data.contains("\"name\":\"wheatley\"")
+                assert data.contains("\"ref_text\":\"Hola, soy Wheatley.\"")
+                assert data.contains("\"spk_b64\":\"c3Br\"")
+                assert data.contains("\"rvq_b64\":\"cnZx\"")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "multipart body has the expected CRLF framing and transcribe sends it with bearer" {
+    let file: MultipartFile = MultipartFile {
+        field: "file",
+        filename: "a.wav",
+        content_type: "audio/wav",
+        bytes: [82u8, 73u8, 70u8, 70u8],
+    }
+    let fields: Vec<(str, str)> = [("model", "whisper-1"), ("language", "es")]
+    let body: Vec<u8> = multipart_body("BOUND", fields, file.clone())
+    let text: str = std.bytes.to_str(body.view_of())?
+    assert text == "--BOUND\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--BOUND\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nes\r\n--BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\r\n--BOUND--\r\n"
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/audio/transcriptions", 200u16, "{\"text\":\"hola\"}")
+        let out: Result<str, SpeechError> = transcribe(
+            "http://stt.local/v1/audio/transcriptions",
+            .Some("key"),
+            "whisper-1",
+            file,
+            .Some("es"),
+            "BOUND",
+            5000u64,
+        )
+        match out {
+            .Ok(text) => assert text == "hola",
+            .Err(_) => assert false,
+        }
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer key")
+        match reqs[0].headers.get("content-type") {
+            .Some(ct) => assert ct == "multipart/form-data; boundary=BOUND",
+            .None => assert false,
+        }
+        let sent: str = match reqs[0].body {
+            http.ClientBody.Bytes { data } => std.bytes.to_str(data.view_of()) ?? "",
+            _ => "",
+        }
+        assert sent.contains("filename=\"a.wav\"")
+        assert sent.contains("RIFF")
+    }
+}
+
+test "random boundary is 32 lowercase hex characters" {
+    provide { std.sys.Random.Live } {
+        let b: str = random_boundary()?
+        assert b.len() == 39u64
+        assert b.starts_with("kinoko-")
+        assert std.enc.is_lower_hex(b[7..39])
+    }
+}
+
+test "voice.json parses tts and stt blocks, command backends and ~ expansion" {
+    let both = parse_voice_config("{\"stt\":{\"command\":[\"~/bin/whisper\",\"-f\",\"{wav}\"],\"language\":\"es\"},\"tts\":{\"command\":[\"piper\",\"--output-raw\"],\"rate\":22050}}", "voice.json")
+    let cfg = match both { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let tts = match cfg.tts { .Some(t) => t, .None => { assert false; return } }
+    assert tts.command is .Some
+    assert rate_of(tts.clone()) == 22050u64
+    assert pcm_content_type(tts) == "audio/pcm; rate=22050"
+    let stt = match cfg.stt { .Some(s) => s, .None => { assert false; return } }
+    assert stt.language == .Some("es")
+    match stt.command { .Some(cmd) => assert cmd[0] == "~/bin/whisper", .None => assert false }
+    assert expand_home("~/bin/whisper", "/home/me") == "/home/me/bin/whisper"
+    assert expand_home("~", "/home/me") == "/home/me"
+    assert expand_home("sh", "/home/me") == "sh"
+
+    let http_stt = parse_stt_config("{\"stt\":{\"http\":\"http://x/v1/audio/transcriptions\",\"model\":\"whisper-1\"}}", "v.json")
+    assert http_stt is .Ok
+    match parse_stt_config("{\"stt\":{}}", "v.json") {
+        .Err(msg) => assert msg.contains("needs \"stt\""),
+        .Ok(_) => assert false,
+    }
+    match parse_voice_config("{ bad", "v.json") {
+        .Err(msg) => assert msg.contains("is not JSON"),
+        .Ok(_) => assert false,
+    }
+    let none = parse_voice_config("{}", "v.json")
+    match none {
+        .Ok(v) => assert v.tts is .None && v.stt is .None,
+        .Err(_) => assert false,
+    }
+}
+
+test "availability and default rate/content type match the hub" {
+    let t = TtsConfig { http: .Some("http://tts/v1/audio/speech"), voice: .Some("wheatley"), language: .Some("Spanish") }
+    let a = availability(.Ok(t.clone()))
+    assert a.available && a.voice == .Some("wheatley") && a.language == .Some("Spanish") && a.why == ""
+    assert rate_of(t.clone()) == 24000u64
+    assert pcm_content_type(t) == "audio/pcm; rate=24000"
+    let no = availability(.Err("no voice.json"))
+    assert !no.available && no.why == "no voice.json"
+}
+
+test "command TTS streams the sentence on stdin to stdout as raw PCM" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let t = TtsConfig { command: .Some(["sh", "-c", "tr a-z A-Z"]), rate: .Some(16000) }
+        let out: Result<Vec<u8>, SpeechError> = speak(t, "hola", .None, 5000u64)
+        match out {
+            .Ok(bytes) => assert (std.bytes.to_str(bytes.view_of()) ?? "") == "HOLA",
+            .Err(_) => assert false,
+        }
+        let missing = TtsConfig { command: .Some(["definitely-no-kinoko-tts-xyz"]) }
+        match speak(missing, "hola", .None, 2000u64) {
+            .Err(err) => assert err.status == 502u16,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "wav_encode, audio_context and clean_stt_text match Kinoko's STT helpers" {
+    let wav: Vec<u8> = wav_encode([1u8, 2u8, 3u8, 4u8], 16000u32)
+    assert wav.len() == 48u64
+    let header: str = std.bytes.to_str(wav[0..4])?
+    assert header == "RIFF"
+    assert wav[4] == 40u8 && wav[7] == 0u8 // 36 + data length 4 as LE u32
+    assert std.bytes.to_str(wav[8..12])? == "WAVE"
+    assert audio_context(32_000u64, 16000u64) == 150u64 // 2 s + 1 s, 50/s
+    assert audio_context(0u64, 16000u64) == 50u64
+    assert audio_context(1_000_000u64, 16000u64) == 1500u64
+    assert clean_stt_text(" [00:00.000 --> 00:00.020]  Hola  (música)\n[BLANK_AUDIO]  mundo *risas*\n") == "Hola mundo"
+    assert clean_stt_text("  plain   text ") == "plain text"
+}
+
+test "STT HTTP multipart sends a WAV file with model, language and response_format" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/audio/transcriptions", 200u16, "{\"text\":\" [00:00.000 --> 00:00.020] hola \"}")
+        let stt = SttConfig { http: .Some("http://stt.local/v1/audio/transcriptions"), key: .Some("key"), language: .Some("es") }
+        let pcm: Vec<u8> = Vec.with_capacity(320u64)
+        for _ in 0..320u64 { pcm.push(0u8) }
+        let out: Result<str, SpeechError> = transcribe_voice(stt, pcm, 11025u32, "BOUND", 5000u64)
+        match out {
+            .Ok(text) => assert text == "hola",
+            .Err(_) => assert false,
+        }
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        match reqs[0].headers.get("content-type") {
+            .Some(ct) => assert ct == "multipart/form-data; boundary=BOUND",
+            .None => assert false,
+        }
+        let sent: str = match reqs[0].body {
+            http.ClientBody.Bytes { data } => std.bytes.to_str(data.view_of()) ?? "",
+            _ => "",
+        }
+        assert sent.contains("name=\"response_format\"\r\n\r\njson")
+        assert sent.contains("filename=\"utterance.wav\"")
+        assert sent.contains("RIFF")
+        assert sent.contains("\"code\":1") == false
+    }
+}
+
+test "STT command gets {wav} and {ac}, returns cleaned text, and reports non-zero exit" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        std.sys.Random.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let script: str = "test -s \"$$1\" && test \"$$2\" = 150 && printf ' [00:00.000 --> 00:00.020]  Hola  (música) '"
+        let stt = SttConfig { command: .Some(["sh", "-c", script, "sh", "{wav}", "{ac}"]) }
+        let pcm: Vec<u8> = Vec.with_capacity(64_000u64)
+        for _ in 0..64_000u64 { pcm.push(0u8) }
+        let out: Result<str, SpeechError> = transcribe_voice(stt, pcm, 16000u32, "", 5000u64)
+        match out {
+            .Ok(text) => assert text == "Hola",
+            .Err(err) => { let _ = err; assert false },
+        }
+        let fail = SttConfig { command: .Some(["sh", "-c", "echo no model >&2; exit 3"]) }
+        let bad: Result<str, SpeechError> = transcribe_voice(fail, [0u8, 1u8, 2u8, 3u8], 16000u32, "", 5000u64)
+        match bad {
+            .Err(err) => assert err.message == "sh failed (3): no model",
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "speak_stream hands HTTP and command chunks as they arrive" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        http.Client.Stub(http.ClientStubConfig { chunk_size: 2u64 }),
+    } {
+        http.ClientStubCtrl.on_bytes(http.Method.Post, http.StubMatch.Exact { path: "/v1/audio/speech" }, 200u16, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8])
+        let t = TtsConfig { http: .Some("http://tts.local/v1/audio/speech"), voice: .Some("wheatley") }
+        let got: Vec<u8> = []
+        let chunks: u64 = 0u64
+        let out = speak_stream(t, "hola", .None, 5000u64, { bytes => { chunks += 1u64; got.push_bytes(bytes) } })
+        out?
+        assert got.len() == 6u64
+        assert got[0] == 1u8 && got[5] == 6u8
+        assert chunks >= 1u64
+
+        let cmd = TtsConfig { command: .Some(["sh", "-c", "printf ABCDEF"]) }
+        let cmd_got: Vec<u8> = []
+        let cout = speak_stream(cmd, "hola", .None, 5000u64, { bytes => cmd_got.push_bytes(bytes) })
+        cout?
+        assert (std.bytes.to_str(cmd_got.view_of()) ?? "") == "ABCDEF"
+    }
+}
+
+test "read_tts_config and read_voice_config read files and explain missing ones" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-voice-file")?
+        defer td.close_quiet()
+        let cfg_path: str = td.join("voice.json")?
+        std.sys.write_text(cfg_path.clone(), "{\"tts\":{\"http\":\"http://x/v1/audio/speech\"}}")?
+        let tts = match read_tts_config(cfg_path.clone()) { .Ok(t) => t, .Err(_) => { assert false; return } }
+        assert tts.http == .Some("http://x/v1/audio/speech")
+        let voice = match read_voice_config(cfg_path.clone()) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert voice.tts is .Some && voice.stt is .None
+        let missing = match read_tts_config(td.join("none.json")?) { .Err(why) => why, .Ok(_) => { assert false; return } }
+        assert missing.starts_with("no ")
+    }
+}
+
+
+test "read_availability distinguishes no voice place, missing file and a configured tts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tn = read_availability(.None)
+        assert !tn.available && tn.why == "no voice set up for the hub"
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-avail")?
+        defer td.close_quiet()
+        let path: str = td.join("voice.json")?
+        let missing = read_availability(.Some(path.clone()))
+        assert !missing.available && missing.why == "no ${path}"
+        std.sys.write_text(path.clone(), "{\"tts\":{\"http\":\"http://tts/v1/audio/speech\",\"voice\":\"wheatley\",\"language\":\"Spanish\"}}")?
+        let ok = read_availability(.Some(path))
+        assert ok.available && ok.voice == .Some("wheatley") && ok.language == .Some("Spanish")
+        assert voices_dir("/home/me") == "/home/me/.kinoko/voices"
+    }
+}

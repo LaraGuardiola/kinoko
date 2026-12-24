@@ -1,0 +1,9 @@
+Package {
+    name: "sse"
+    version: "0.1.0"
+    entry: "sse.main"
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

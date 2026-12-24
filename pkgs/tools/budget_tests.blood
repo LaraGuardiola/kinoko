@@ -1,0 +1,60 @@
+namespace ktools;
+
+test "budget: estimateTokens and spill head/tail" {
+    provide { std.sys.MemFs } {
+        assert estimate_tokens("") == 0u64;
+        assert estimate_tokens("abcd") == 1u64;
+        assert estimate_tokens("abcde") == 2u64;
+        std.sys.Fs.make_dir_all("/work")?;
+        let small: str = budget_at("hello", 100u64, "id1", "/work")?;
+        assert small == "hello";
+        let big_src: str = "";
+        for i in 0..200u64 { big_src.push("abcdefghij") };
+        let big: str = budget_at(big_src, 10u64, "id2", "/work")?;
+        assert big.contains("[output truncated: full 2000 chars (500 tokens) in /work/.kinoko/spill/id2.txt");
+        assert big.starts_with("abcdefghij");
+        assert big.ends_with("abcdefghij");
+        assert std.sys.Fs.read_text("/work/.kinoko/spill/id2.txt")? == big_src
+    }
+}
+
+test "tracker: remember, check_read Some/None and reset" {
+    provide { std.sys.MemFs, TrackerStore.Memory } {
+        tracker_reset();
+        std.sys.Fs.make_dir_all("/w")?;
+        std.sys.Fs.write_atomic("/w/a.txt", "one\n")?;
+        assert check_read("/w/a.txt", .Some("one\n")) is .Some(_);
+        remember("/w/a.txt", "one\n");
+        assert check_read("/w/a.txt", .Some("one\n")) is .None;
+        assert check_read("/w/a.txt", .None) is .None;
+        assert tracker_get("/w/a.txt") is .Some(_);
+        std.sys.Fs.write_atomic("/w/a.txt", "longer text\n")?;
+        let changed: Option<str> = check_read("/w/a.txt", .None);
+        assert changed is .Some(_);
+        assert match changed { .Some(msg) => msg.contains("changed on disk"), .None => false };
+        tracker_reset();
+        assert check_read("/w/a.txt", .Some("longer text\n")) is .Some(_)
+    }
+}
+
+test "memory: validation and unavailable helpers" {
+    let ok: Result<MemorySaveArgs, str> = parse_memory_save(core.jsonx.parse(r#"{"title":" t ","content":"c","tags":[" a ",""]}"#)?);
+    assert ok is .Ok(_);
+    let bad: Result<MemorySaveArgs, str> = parse_memory_save(core.jsonx.parse(r#"{"title":"x","content":"c","importance":2}"#)?);
+    assert bad is .Err(_);
+    let sr: Result<MemorySearchArgs, str> = parse_memory_search(core.jsonx.parse(r#"{"query":"q","limit":100}"#)?);
+    match sr { .Ok { value } => assert value.limit == 50u64, .Err { .. } => assert false };
+    assert memory_unavailable("memory_save").contains("native Kino.Database requires");
+    assert memory_specs().len() == 2u64
+}
+
+test "default specs: six tools in TS order with schemas" {
+    let specs: Vec<core.ToolSpec> = default_specs();
+    assert specs.len() == 6u64;
+    assert specs[0].name == "read" && specs[1].name == "write" && specs[2].name == "edit";
+    assert specs[3].name == "bash" && specs[4].name == "search" && specs[5].name == "todo";
+    assert specs[0].description.contains("line-numbered");
+    assert specs[3].description.contains("background: true");
+    assert specs[5].description.contains("add it to the same list, keeping the done items, even after everything was done");
+    assert core.jsonx.object_get_str(specs[4].schema, "type") is .Some(_)
+}

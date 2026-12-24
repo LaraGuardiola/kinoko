@@ -1,0 +1,137 @@
+// The Blood port of examples/ext/hello.ts: a tool `hello` and a slash command `/hello`.
+// It speaks the Kinoko extension protocol (JSON Lines on stdin/stdout; see src/ext_plugin.blood).
+namespace hello_ext;
+
+fn str_value(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+fn bool_value(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+fn get_str(v: std.json.Value, key: str) -> Option<str> {
+    let got: Option<std.json.Value> = try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    };
+    match got {
+        .Some(field) => field.as_str(),
+        .None => Option.None,
+    }
+}
+
+fn write_value(v: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text: str = std.json.encode(v)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len + 1u64)
+    b.push_str(text)
+    b.push_byte(10u8)
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+fn object() -> std.json.ObjectBuilder {
+    std.json.object()
+}
+
+fn log_action(mut reader: std.io.StdinLineReader, text: str) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+    let msg: std.json.ObjectBuilder = object()
+    msg.push("type", str_value("action"))
+    msg.push("id", std.json.Value.from_u64(1u64))
+    msg.push("op", str_value("log"))
+    msg.push("text", str_value(text))
+    write_value(msg.finish())?
+    let _ = reader.next_line()?
+}
+
+fn tool_schema() -> std.json.Value {
+    let schema: std.json.ObjectBuilder = object()
+    schema.push("type", str_value("object"))
+    let props: std.json.ObjectBuilder = object()
+    let name_schema: std.json.ObjectBuilder = object()
+    name_schema.push("type", str_value("string"))
+    props.push("name", name_schema.finish())
+    schema.push("properties", props.finish())
+    let req: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    req.push(str_value("name"))
+    schema.push("required", std.json.Value.List { items: req })
+    schema.finish()
+}
+
+fn hello_result(name: str) -> str {
+    "hello, ${name} (from the hello extension)"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let mut_reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options.default())
+    let line_opt: Option<str> = try {
+        mut_reader.next_line()?
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+        std.io.TooLong { .. } => Option.None,
+    }
+    let line: str = match line_opt { .Some(v) => v, .None => return 1u8 }
+    if line.len == 0u64 { return 1u8 }
+    let req: std.json.Value = try {
+        std.json.Value.parse(line)?
+    } catch {
+        std.json.Bad { .. } => return 1u8,
+    }
+    let op: str = get_str(req, "op") ?? ""
+    let response: std.json.ObjectBuilder = object()
+    response.push("type", str_value("response"))
+    if op == "register" {
+        let attempt: std.Result<(), str> = try {
+            log_action(mut mut_reader, "hello loaded")?
+            std.Result.Ok { value: () }
+        } catch {
+            std.sys.IoError { .. } => std.Result.Err { error: "io" },
+            std.Malformed { .. } => std.Result.Err { error: "malformed" },
+            std.io.TooLong { .. } => std.Result.Err { error: "too long" },
+        };
+        let _ = attempt
+        let result: std.json.ObjectBuilder = object()
+        let tools: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let tool: std.json.ObjectBuilder = object()
+        tool.push("name", str_value("hello"))
+        tool.push("description", str_value("Greet someone by name. Args: { name: string }."))
+        tool.push("schema", tool_schema())
+        tools.push(tool.finish())
+        result.push("tools", std.json.Value.List { items: tools })
+        let commands: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let cmd: std.json.ObjectBuilder = object()
+        cmd.push("name", str_value("hello"))
+        commands.push(cmd.finish())
+        result.push("commands", std.json.Value.List { items: commands })
+        response.push("ok", bool_value(true))
+        response.push("result", result.finish())
+    } else if op == "tool" {
+        let args_opt: Option<std.json.Value> = try { Option.Some { value: req.get("args")? } } catch { NotFound { .. } => Option.None }
+        let name: str = match args_opt {
+            .Some(args) => match get_str(args, "name") { .Some(n) => if n.len > 0u64 { n } else { "world".clone() }, .None => "world".clone() },
+            .None => "world".clone(),
+        }
+        response.push("ok", bool_value(true))
+        response.push("result", str_value(hello_result(name)))
+    } else if op == "command" {
+        let raw: str = get_str(req, "args") ?? ""
+        let trimmed: str = std.text.trim(raw)
+        let name: str = if trimmed.len > 0u64 { trimmed } else { "world".clone() }
+        response.push("ok", bool_value(true))
+        response.push("result", str_value("hello, ${name}"))
+    } else {
+        response.push("ok", bool_value(false))
+        response.push("error", str_value("unsupported op ${op}"))
+    }
+    let write_res: std.Result<(), std.sys.IoError> = try {
+        write_value(response.finish())?
+        std.Result.Ok { value: () }
+    } catch {
+        e => std.Result.Err { error: e },
+    }
+    match write_res {
+        .Ok { .. } => 0u8,
+        .Err { .. } => 1u8,
+    }
+}

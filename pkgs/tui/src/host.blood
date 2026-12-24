@@ -1,0 +1,138 @@
+/// Host boundary for the interactive TUI: the root main provides a layer that wires the
+/// concrete Agent, models store, session store, extensions and shell. The TUI never owns loop
+/// internals; it consumes AgentEvents and emits TuiCommands.
+namespace tui
+
+pub struct HostSession {
+    pub session_id: str
+    pub session_path: str
+    pub intro: str
+    pub messages: Vec<core.Message> = []
+}
+
+pub struct DiscoverOutcome {
+    pub reachable: bool
+    pub served: Vec<Served> = []
+}
+
+
+/// A catalog snapshot from the host (local disk first, then the fetched repository).
+pub struct CatalogListing {
+    pub kind: CatalogKind,
+    pub repo: str,
+    pub entries: Vec<CatalogEntry>,
+    pub error: str,
+    pub loading: bool = false,
+}
+
+pub struct IntegrationsState {
+    pub telegram_paired: bool = false,
+    pub telegram_on: bool = false,
+    pub telegram_notify: bool = true,
+    pub telegram_prompts: bool = true,
+    pub telegram_approvals: bool = true,
+}
+
+pub service TuiHost default TuiHost.Noop {
+    fn now_ms() -> u64;
+    fn poll_events() -> Vec<core.AgentEvent>;
+    fn running() -> bool;
+    fn prompt(text: str, images: Vec<core.Image>);
+    fn steer(text: str, images: Vec<core.Image>);
+    fn follow_up(text: str, images: Vec<core.Image>);
+    fn abort();
+    fn send_now();
+    fn unqueue(last_only: bool) -> Vec<str>;
+    fn approve(id: str, allow: bool, remember: bool);
+    fn compact_now() -> bool;
+    fn set_thinking(effort: Option<str>, budget: Option<i64>);
+    fn use_model(entry: core.SavedModel);
+    fn save_model(entry: core.SavedModel) -> Vec<core.SavedModel>;
+    fn remove_model(entry: core.SavedModel) -> Vec<core.SavedModel>;
+    fn default_model(entry: core.SavedModel) -> Vec<core.SavedModel>;
+    fn discover(base_url: str, api_key: str) -> DiscoverOutcome;
+    fn models() -> Vec<str>;
+    fn messages() -> Vec<core.Message>;
+    fn fork() -> str;
+    fn new_session() -> HostSession;
+    fn load_session(path: str) -> HostSession;
+    fn hand_over(command: str) -> i32;
+    fn run_extension(name: str, args: str) -> str;
+    fn catalog_change(kind: CatalogKind, name: str, action: str) -> str;
+    fn catalog_load(kind: CatalogKind);
+    fn catalog_take() -> Option<CatalogListing>;
+    fn integrations_state() -> IntegrationsState;
+    fn apply_profile(name: str) -> str;
+    fn save_history(text: str);
+    fn copy(text: str);
+    fn update_place() -> str;
+    fn side_changes() -> Option<TreeState>;
+    fn stop_job(id: u64);
+    fn extension_key(key: str);
+    fn extension_interrupt();
+    fn paste_image() -> kterm.ImageResult;
+    fn telegram_token(token: str) -> str;
+    fn telegram_toggle(key: str, on: bool);
+    fn telegram_disconnect();
+    fn backend_stats() -> Option<BackendStats>;
+    fn list_files(dir: str) -> Vec<FileEntry>;
+    fn capabilities() -> str;
+    fn extension_status() -> str;
+    fn extension_commands() -> Vec<ExtCommand>;
+    fn farewell() -> str;
+}
+
+/// A no-op host for building/testing the TUI package without an Agent. Real root main provides
+/// a layer with the real Agent, store and shell.
+pub layer TuiHost.Noop: TuiHost {
+    fn now_ms() -> u64 { 0u64 }
+    fn poll_events() -> Vec<core.AgentEvent> { [] }
+    fn running() -> bool { false }
+    fn prompt(text: str, images: Vec<core.Image>) { let _ = text; let _ = images }
+    fn steer(text: str, images: Vec<core.Image>) { let _ = text; let _ = images }
+    fn follow_up(text: str, images: Vec<core.Image>) { let _ = text; let _ = images }
+    fn abort() {}
+    fn send_now() {}
+    fn unqueue(last_only: bool) -> Vec<str> { let _ = last_only; [] }
+    fn approve(id: str, allow: bool, remember: bool) { let _ = id; let _ = allow; let _ = remember }
+    fn compact_now() -> bool { false }
+    fn set_thinking(effort: Option<str>, budget: Option<i64>) { let _ = effort; let _ = budget }
+    fn use_model(entry: core.SavedModel) { let _ = entry }
+    fn save_model(entry: core.SavedModel) -> Vec<core.SavedModel> { let _ = entry; [] }
+    fn remove_model(entry: core.SavedModel) -> Vec<core.SavedModel> { let _ = entry; [] }
+    fn default_model(entry: core.SavedModel) -> Vec<core.SavedModel> { let _ = entry; [] }
+    fn discover(base_url: str, api_key: str) -> DiscoverOutcome {
+        let _ = base_url
+        let _ = api_key
+        DiscoverOutcome { reachable: false, served: [] }
+    }
+    fn models() -> Vec<str> { [] }
+    fn messages() -> Vec<core.Message> { [] }
+    fn fork() -> str { "fork: no session to fork" }
+    fn new_session() -> HostSession { HostSession { session_id: "", session_path: "", intro: "", messages: [] } }
+    fn load_session(path: str) -> HostSession { let _ = path; HostSession { session_id: "", session_path: "", intro: "", messages: [] } }
+    fn hand_over(command: str) -> i32 { let _ = command; 0i32 }
+    fn run_extension(name: str, args: str) -> str { let _ = name; let _ = args; "" }
+    fn catalog_change(kind: CatalogKind, name: str, action: str) -> str { let _ = kind; let _ = name; let _ = action; "" }
+    fn catalog_load(kind: CatalogKind) { let _ = kind }
+    fn catalog_take() -> Option<CatalogListing> { .None }
+    fn integrations_state() -> IntegrationsState { IntegrationsState {} }
+    fn apply_profile(name: str) -> str { let _ = name; "" }
+    fn save_history(text: str) { let _ = text }
+    fn copy(text: str) { let _ = text }
+    fn update_place() -> str { "" }
+    fn side_changes() -> Option<TreeState> { .None }
+    fn stop_job(id: u64) { let _ = id }
+    fn extension_key(key: str) { let _ = key }
+    fn extension_interrupt() {}
+    fn paste_image() -> kterm.ImageResult { kterm.ImageResult.Err { message: "no clipboard here" } }
+    fn telegram_token(token: str) -> str { let _ = token; "" }
+    fn telegram_toggle(key: str, on: bool) { let _ = key; let _ = on }
+    fn telegram_disconnect() {}
+    fn backend_stats() -> Option<BackendStats> { .None }
+    fn list_files(dir: str) -> Vec<FileEntry> { let _ = dir; [] }
+    fn capabilities() -> str { "" }
+    fn extension_status() -> str { "" }
+    fn extension_commands() -> Vec<ExtCommand> { [] }
+    fn farewell() -> str { "" }
+}

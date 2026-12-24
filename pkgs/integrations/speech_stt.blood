@@ -1,0 +1,280 @@
+// Speech-to-text: multipart upload and command backends, WAV helper and text cleaning.
+namespace integrations.speech
+
+/// A file part for multipart/form-data uploads.
+pub struct MultipartFile {
+    pub field: str,
+    pub filename: str,
+    pub content_type: str,
+    pub bytes: Vec<u8>,
+}
+
+/// Encodes fields and one file with the given multipart boundary (CRLF line endings).
+pub fn multipart_body(boundary: str, fields: Vec<(str, str)>, file: MultipartFile) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(file.bytes.len() + 256u64 + fields.len() * 64u64)
+    for i in 0..fields.len() {
+        let (k, v) = fields[i].clone()
+        out.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${k}\"\r\n\r\n${v}\r\n")
+    }
+    out.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${file.field}\"; filename=\"${file.filename}\"\r\nContent-Type: ${file.content_type}\r\n\r\n")
+    out.push_bytes(file.bytes)
+    out.push_str("\r\n--${boundary}--\r\n")
+    out.into_vec()
+}
+
+/// Random multipart boundary (`kinoko-<32 hex chars>`).
+pub fn random_boundary() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes: Vec<u8> = std.sys.Random.bytes(16)?
+    "kinoko-${std.enc.hex_str(bytes.view_of())}"
+}
+
+@derive(std.Json)
+priv struct TranscribeReply {
+    text: str,
+}
+
+/// POSTs a file to an OpenAI-compatible `/v1/audio/transcriptions` and returns the text field.
+pub fn transcribe(
+    url: str,
+    api_key: Option<str>,
+    model: str,
+    file: MultipartFile,
+    language: Option<str>,
+    boundary: str,
+    total_ms: u64 = 60_000u64,
+) -> Result<str, SpeechError> needs { http.Client } {
+    let fields: Vec<(str, str)> = [("model", model.clone()), ("response_format", "json")]
+    if language is .Some(lang) {
+        fields.push(("language", lang.clone()))
+    }
+    let body: Vec<u8> = multipart_body(boundary.clone(), fields, file)
+    let req0: http.ClientRequest = try {
+        http.ClientRequest.post(url.clone())
+            .with_header("content-type", "multipart/form-data; boundary=${boundary}")?
+            .with_bytes_body(body)
+            .with_timeout(timeout_ms(total_ms))
+    } catch {
+        _ => return .Err(SpeechError { status: 400u16, message: "invalid multipart header" }),
+    }
+    let req: http.ClientRequest = match api_key {
+        .Some(k) => try {
+            req0.with_bearer(k)?
+        } catch {
+            _ => return .Err(SpeechError { status: 400u16, message: "invalid STT key header" }),
+        },
+        .None => req0,
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => return .Err(SpeechError { status: 502u16, message: http.ClientError.describe(err) }),
+    }
+    if resp.status < 200u16 || resp.status > 299u16 {
+        return .Err(SpeechError { status: 502u16, message: "${url} answered ${resp.status}: ${body_text(resp.bytes())}" })
+    }
+    try {
+        let parsed: TranscribeReply = std.json.decode_bytes<TranscribeReply>(resp.bytes())?
+        .Ok(parsed.text)
+    } catch {
+        std.json.Bad { .. } => .Err(SpeechError { status: 502u16, message: "STT returned invalid JSON" }),
+    }
+}
+
+/// 16-bit mono PCM wrapped as a minimal RIFF/WAVE file.
+pub fn wav_encode(pcm: [u8], rate: u32) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pcm.len() + 44u64)
+    let data_len: u32 = pcm.len().to_u32()
+    out.push_str("RIFF")
+    out.push_u32_le(36u32 + data_len)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(1u16)
+    out.push_u32_le(rate)
+    out.push_u32_le(rate * 2u32)
+    out.push_u16_le(2u16)
+    out.push_u16_le(16u16)
+    out.push_str("data")
+    out.push_u32_le(data_len)
+    out.push_bytes(pcm)
+    out.into_vec()
+}
+
+/// whisper's audio context for `samples` of 16-bit PCM at `rate`: 50 per second plus one spare,
+/// capped at 1500 (30 s). Kinoko's audioContext(seconds).
+pub fn audio_context(samples: u64, rate: u64) -> u64 {
+    if rate == 0 { return 1500u64 }
+    let value: u64 = ((samples + rate) * 50u64 + rate - 1u64) / rate
+    std.num.min<u64>(1500u64, value)
+}
+
+/// One line of STT text: whisper timestamps and sound notes ([...], (...), *...*) removed,
+/// whitespace collapsed and trimmed.
+pub fn clean_stt_text(text: str) -> str {
+    let out: str = ""
+    for raw_line in text.lines() {
+        let line: str = raw_line.clone()
+        let n: u64 = line.len()
+        let mut_i: u64 = 0
+        while mut_i < n && (line.byte(mut_i) == ' ' || line.byte(mut_i) == '\t') { mut_i += 1u64 }
+        let mut_start: u64 = mut_i
+        if mut_start < n && line.byte(mut_start) == '[' {
+            let close: u64 = std.bytes.find_byte(line, mut_start + 1u64, n, ']')
+            if close < n {
+                let inside: str = line[mut_start + 1u64..close].clone()
+                let arrow: u64 = std.text.find(inside, "-->") ?? inside.len()
+                if arrow < inside.len() {
+                    let left: str = std.text.trim(inside[0..arrow].clone())
+                    let right: str = std.text.trim(inside[arrow + 3u64..inside.len()].clone())
+                    if timestamp_part(left) && timestamp_part(right) {
+                        mut_i = close + 1u64
+                    }
+                }
+            }
+        }
+        out.push(line[mut_i..n].clone())
+        out.push("\n")
+    }
+    // Drop bracketed / parenthesized / *...* sound notes.
+    let stripped: str = ""
+    let n: u64 = out.len()
+    let mut_i: u64 = 0
+    let seg: u64 = 0
+    let bytes: [u8] = out
+    while mut_i < n {
+        let b: u8 = bytes[mut_i]
+        if b == '[' || b == '(' || b == '*' {
+            let close_byte: u8 = if b == '[' { ']' } else if b == '(' { ')' } else { '*' }
+            let close: u64 = std.bytes.find_byte(bytes, mut_i + 1u64, n, close_byte)
+            if close < n {
+                stripped.push(std.text.from_utf8_slice(bytes[seg..mut_i]) ?? "")
+                mut_i = close + 1u64
+                seg = mut_i
+                continue
+            }
+        }
+        mut_i += 1u64
+    }
+    stripped.push(std.text.from_utf8_slice(bytes[seg..n]) ?? "")
+    // Collapse whitespace runs to single spaces.
+    let flat: str = ""
+    let mut_space: bool = true
+    for c: u32 in stripped.chars() {
+        if c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 {
+            if !mut_space { flat.push(" "); mut_space = true }
+        } else {
+            std.text.push_scalar(mut flat, c)
+            mut_space = false
+        }
+    }
+    std.text.trim(flat)
+}
+
+priv fn timestamp_part(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let mut_digit: bool = false
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= '0' && b <= '9' { mut_digit = true; continue }
+        if b == ':' || b == '.' { continue }
+        return false
+    }
+    mut_digit
+}
+
+priv fn replace_all(s: str, needle: str, repl: str) -> str {
+    let parts: Vec<str> = std.text.split(s, needle)
+    std.text.join(parts, repl)
+}
+
+priv fn last_line_trimmed(s: str) -> str {
+    let lines: Vec<str> = std.text.lines(std.text.trim(s))
+    if lines.len() == 0 { "" } else { lines[lines.len() - 1].clone() }
+}
+
+priv fn cleanup_file(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+}
+
+/// command STT: writes the WAV to a temp file, expands `{wav}`/`{ac}`, runs the program, cleans
+/// its stdout. A non-zero exit fails with `<program> failed (<code>): <last stderr line>`.
+pub fn transcribe_command(cmd_args: Vec<str>, wav: Vec<u8>, ac: u64, total_ms: u64 = 60_000u64) -> Result<str, SpeechError>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } {
+    if cmd_args.len() == 0 { return .Err(SpeechError { status: 502u16, message: "empty stt command" }) }
+    let home: str = home_dir()
+    let base_cmd: Vec<str> = command_args(cmd_args, home)
+    let temp_dir: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let salt: str = try {
+        let raw_salt: Vec<u8> = std.sys.Random.bytes(8)?
+        std.enc.hex_str(raw_salt.view_of())
+    } catch {
+        err => return .Err(SpeechError { status: 502u16, message: "could not make a temp file: ${std.text.show(err)}" }),
+    }
+    let path: str = std.path.join(temp_dir, "kinoko-voice-${salt}.wav")
+    try {
+        std.sys.Fs.write(path.clone(), wav)?
+    } catch {
+        err => return .Err(SpeechError { status: 502u16, message: "could not write ${path}: ${std.text.show(err)}" }),
+    }
+    defer cleanup_file(path.clone())
+    let ac_s: str = "${ac}"
+    let argv: Vec<str> = Vec.with_capacity(base_cmd.len())
+    for a in base_cmd {
+        argv.push(replace_all(replace_all(a, "{wav}", path), "{ac}", ac_s))
+    }
+    let cmd: std.sys.Command = std.sys.command(argv[0].clone())
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i].clone()) }
+    std.sys.timeout(mut cmd, (if total_ms == 0 { 60_000u64 } else { total_ms }) * 1_000_000u64)
+    let output: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        err => return .Err(SpeechError { status: 502u16, message: "${argv[0]} could not run: ${std.text.show(err)}" }),
+    }
+    let code: i64 = match output.status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => 128 + number.to_i64(),
+        std.sys.Exit.Unknown => 1,
+    }
+    if code != 0 {
+        return .Err(SpeechError { status: 502u16, message: "${argv[0]} failed (${code}): ${last_line_trimmed(output.stderr.clone())}" })
+    }
+    .Ok(clean_stt_text(output.stdout))
+}
+
+/// OpenAI-compatible STT upload from WAV bytes; returns the cleaned text.
+pub fn transcribe_wav(stt: SttConfig, wav: Vec<u8>, boundary: str, total_ms: u64 = 60_000u64) -> Result<str, SpeechError>
+    needs { http.Client } {
+    let url: str = match stt.http {
+        .Some(u) => u,
+        .None => return .Err(SpeechError { status: 503u16, message: "no \"http\" in stt" }),
+    }
+    let file: MultipartFile = MultipartFile {
+        field: "file",
+        filename: "utterance.wav",
+        content_type: "audio/wav",
+        bytes: wav.clone(),
+    }
+    let raw: str = match transcribe(url, stt.key.clone(), stt.model.clone() ?? "whisper-1", file, stt.language.clone(), boundary, total_ms) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(clean_stt_text(raw))
+}
+
+/// Transcribes raw 16-bit mono PCM (`pcm`) at `rate` through either backend in `stt`.
+pub fn transcribe_voice(stt: SttConfig, pcm: Vec<u8>, rate: u32, boundary: str, total_ms: u64 = 60_000u64) -> Result<str, SpeechError>
+    needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } {
+    if stt.command is .Some(cmd) && cmd.len() > 0 {
+        let samples: u64 = pcm.len() / 2u64
+        let ac: u64 = audio_context(samples, rate.to_u64())
+        let wav: Vec<u8> = wav_encode(pcm.view_of(), rate)
+        return transcribe_command(cmd.clone(), wav, ac, total_ms)
+    }
+    if stt.http is .Some(_) {
+        let wav: Vec<u8> = wav_encode(pcm.view_of(), rate)
+        return transcribe_wav(stt, wav, boundary, total_ms)
+    }
+    .Err(SpeechError { status: 503u16, message: "no \"http\" or \"command\" in stt" })
+}
+

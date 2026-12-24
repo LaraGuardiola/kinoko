@@ -1,0 +1,359 @@
+// Self-signed local HTTPS identity for the hub, built on pkg/tls's X.509 writer:
+// P-256 root CA -> P-256 server leaf with SAN, chain PEM + PKCS#8 key PEM, SHA-256 base64url
+// fingerprint of the leaf DER, kept in <dir>/cert.pem and <dir>/key.pem (0700 dir, 0600 files).
+namespace integrations.certs
+
+pub struct Identity {
+    pub cn: str,
+    pub host: str,
+    pub cert_pem: str,
+    pub key_pem: str,
+    pub root_pem: str,
+    pub fingerprint: str,
+}
+
+priv fn random32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let v: Vec<u8> = std.sys.Random.bytes(32)?
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out, v.view_of())
+    out
+}
+
+priv fn random16() -> [u8; 16] needs { std.sys.Random } fails { std.os.Errno } {
+    let v: Vec<u8> = std.sys.Random.bytes(16)?
+    let out: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut out, v.view_of())
+    out
+}
+
+/// Base64url (unpadded) of SHA-256(DER): the value the phone app pins.
+pub fn fingerprint_of_der(der: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(der)
+    std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
+}
+
+/// A fresh P-256 CA and server leaf for `host` (DNS name or IP literal), valid from yesterday
+/// for ~20 years. Fails only on random/format/key-encoding problems.
+pub fn new_identity(cn: str, host: str, now: std.time.Timestamp) -> Identity
+    needs { std.sys.Random } fails { tls.CertWriteError, std.Malformed, std.os.Errno } {
+    let ca_key: [u8; 32] = random32()?
+    let leaf_key: [u8; 32] = random32()?
+    let ca_serial: [u8; 16] = random16()?
+    let leaf_serial: [u8; 16] = random16()?
+    let from_ns: i64 = now.ns - 86_400i64 * 1_000_000_000i64
+    // 20 years plus 5 leap days: 20*365 + 5 days in seconds.
+    let to_ns: i64 = now.ns + 631_152_000i64 * 1_000_000_000i64
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: from_ns },
+        not_after: std.time.Timestamp { ns: to_ns },
+    }
+    let root_der: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: cn.clone(),
+        key: ca_key,
+        serial: ca_serial,
+        validity,
+    })?
+    let leaf_der: Vec<u8> = tls.cert_leaf_p256(host, validity, root_der.view_of(), ca_key, leaf_key, leaf_serial)?
+    let root_der_bytes: Vec<u8> = root_der.clone()
+    let root_pem_bytes: Vec<u8> = tls.cert_pem(root_der_bytes.view_of())
+    let leaf_pem_bytes: Vec<u8> = tls.cert_pem(leaf_der.view_of())
+    let chain: Vec<u8> = Vec.with_capacity(leaf_pem_bytes.len() + root_pem_bytes.len())
+    chain.push_bytes(leaf_pem_bytes.view_of())
+    chain.push_bytes(root_pem_bytes.view_of())
+    let key_pem_bytes: Vec<u8> = tls.p256_pkcs8_pem(leaf_key)?
+    let fp: str = fingerprint_of_der(leaf_der.view_of())
+    let cert_pem: str = std.bytes.to_str(chain.view_of())?
+    let key_pem: str = std.bytes.to_str(key_pem_bytes.view_of())?
+    let root_pem: str = std.bytes.to_str(root_pem_bytes.view_of())?
+    std.crypto.Wipe.wipe_in_place(mut ca_key)
+    std.crypto.Wipe.wipe_in_place(mut leaf_key)
+    Identity { cn: cn.clone(), host: host.clone(), cert_pem, key_pem, root_pem, fingerprint: fp }
+}
+
+priv fn cert_blocks(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let current: str = ""
+    let inside: bool = false
+    for line in text.lines() {
+        if line.starts_with("-----BEGIN CERTIFICATE-----") {
+            current = line.clone()
+            current.push("\n")
+            inside = true
+        } else if inside {
+            current.push(line)
+            current.push("\n")
+            if line.starts_with("-----END CERTIFICATE-----") {
+                out.push(current.clone())
+                current = ""
+                inside = false
+            }
+        }
+    }
+    out
+}
+
+pub fn leaf_der(id: Identity) -> Option<Vec<u8>> {
+    let blocks: Vec<str> = cert_blocks(id.cert_pem.clone())
+    if blocks.len() == 0 { return .None }
+    first_pem_der(blocks[0].clone())
+}
+
+priv fn first_pem_der(block: str) -> Option<Vec<u8>> {
+    let body: str = ""
+    for line in block.lines() {
+        if line.starts_with("-----") || line.len() == 0 { continue }
+        body.push(line)
+    }
+    try {
+        .Some(std.enc.base64_decode_vec(std.bytes.of_str(body), std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn write_private(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 384u32)?
+    let bytes: [u8] = text
+    let wrote: Result<(), std.sys.IoError> = try {
+        let _ = f.write_all(bytes)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    match wrote {
+        .Ok(_) => (),
+        .Err(err) => {
+            f.abort()
+            fail err
+        },
+    }
+    f.commit()?
+}
+
+priv fn ensure_dir(dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    let parent: str = std.path.parent(dir) ?? ""
+    if parent.len() > 0 && !std.sys.Fs.exists(parent)? {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    try {
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .Exists => (),
+            _ => fail std.sys.io(kind, dir),
+        },
+    }
+}
+
+pub fn load_identity(dir: str, host: str) -> Option<Identity> needs { std.sys.Fs } {
+    let cert_file: str = std.path.join(dir, "cert.pem")
+    let key_file: str = std.path.join(dir, "key.pem")
+    let has: bool = (std.sys.Fs.exists(cert_file.clone()) ?? false)
+        && (std.sys.Fs.exists(key_file.clone()) ?? false)
+    if !has { return .None }
+    let cert: str = try {
+        std.sys.Fs.read_text(cert_file)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let key: str = try {
+        std.sys.Fs.read_text(key_file)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let blocks: Vec<str> = cert_blocks(cert.clone())
+    if blocks.len() == 0 { return .None }
+    let leaf_der: Vec<u8> = match first_pem_der(blocks[0].clone()) {
+        .Some(der) => der,
+        .None => return .None,
+    }
+    let root: str = if blocks.len() > 1 { blocks[1].clone() } else { blocks[0].clone() }
+    .Some(Identity {
+        cn: "kinoko",
+        host: host.clone(),
+        cert_pem: cert,
+        key_pem: key,
+        root_pem: root,
+        fingerprint: fingerprint_of_der(leaf_der.view_of()),
+    })
+}
+
+pub fn save_identity(id: Identity, dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_dir(dir)?
+    write_private(std.path.join(dir, "key.pem"), id.key_pem.clone())?
+    write_private(std.path.join(dir, "cert.pem"), id.cert_pem.clone())?
+}
+
+/// Loads `<dir>/cert.pem` + `key.pem` if both exist and parse, else makes and saves a new pair.
+pub fn identity_in(dir: str, cn: str, host: str, now: std.time.Timestamp) -> Identity
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, tls.CertWriteError, std.Malformed, std.os.Errno } {
+    match load_identity(dir, host.clone()) {
+        .Some(id) => id,
+        .None => {
+            let made: Identity = new_identity(cn, host, now)?
+            save_identity(made.clone(), dir)?
+            made
+        },
+    }
+}
+
+pub fn server_identity(id: Identity, names: Vec<str>) -> tls.ServerIdentity fails { tls.ServerConfigError } {
+    let cert_bytes: [u8] = id.cert_pem
+    let key_bytes: [u8] = id.key_pem
+    tls.ServerIdentity.from_pem(cert_bytes, key_bytes, names.clone())?
+}
+
+/// The pieces `selfSigned` returned in Kinoko: a self-signed P-256 certificate for `cn` (PEM and
+/// DER), its PKCS#8 key and the SHA-256 base64url fingerprint.
+pub struct SelfSigned {
+    pub cert: str,
+    pub key: str,
+    pub der: Vec<u8>,
+    pub fingerprint: str,
+}
+
+/// A fresh P-256 self-signed certificate for `cn`, valid from yesterday for ~20 years.
+pub fn self_signed(cn: str, now: std.time.Timestamp) -> SelfSigned
+    needs { std.sys.Random } fails { tls.CertWriteError, std.Malformed, std.os.Errno } {
+    let key: [u8; 32] = random32()?
+    let serial: [u8; 16] = random16()?
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - 86_400i64 * 1_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: now.ns + 631_152_000i64 * 1_000_000_000i64 },
+    }
+    let der: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: cn.clone(),
+        key,
+        serial,
+        validity,
+    })?
+    let pem_bytes: Vec<u8> = tls.cert_pem(der.view_of())
+    let key_bytes: Vec<u8> = tls.p256_pkcs8_pem(key)?
+    let cert: str = std.bytes.to_str(pem_bytes.view_of())?
+    let key_pem: str = std.bytes.to_str(key_bytes.view_of())?
+    let fp: str = fingerprint_of_der(der.view_of())
+    std.crypto.Wipe.wipe_in_place(mut key)
+    SelfSigned { cert, key: key_pem, der, fingerprint: fp }
+}
+
+/// The hub identity at Kinoko's fixed CN (`kinoko`) for `host`.
+pub fn identity(dir: str, host: str, now: std.time.Timestamp) -> Identity
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, tls.CertWriteError, std.Malformed, std.os.Errno } {
+    identity_in(dir, "kinoko", host, now)?
+}
+
+/// Whether a NIC name is one of the virtuals Kinoko leaves out of LAN addresses.
+priv fn virtual_nic(name: str) -> bool {
+    let prefixes: [str; 11] = ["lo", "docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "tailscale", "tun", "tap", "wg"]
+    for prefix in prefixes {
+        if name.starts_with(prefix) { return true }
+    }
+    name.starts_with("zt")
+}
+
+priv fn private_v4(ip: std.sys.Ipv4Addr) -> bool {
+    let o: [u8; 4] = ip.octets()
+    o[0] == 10u8 || (o[0] == 192u8 && o[1] == 168u8) || (o[0] == 172u8 && o[1] >= 16u8 && o[1] <= 31u8)
+}
+
+/// The local network addresses from (NIC name, addresses) pairs: private IPv4, not containers,
+/// VPNs or loopback, in input order. Mirrors `lanAddresses(interfaces)` for a fake interface map.
+pub fn lan_addresses_from(interfaces: Vec<(str, Vec<str>)>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..interfaces.len() {
+        let nic: str = interfaces[i].0.clone()
+        if virtual_nic(nic) { continue }
+        let addrs: Vec<str> = interfaces[i].1.clone()
+        for j in 0..addrs.len() {
+            let addr: str = addrs[j].clone()
+            let ip: Option<std.sys.Ipv4Addr> = try {
+                Option.Some(std.sys.Ipv4Addr.parse(addr)?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            match ip {
+                .Some(v) if private_v4(v) => out.push(v.text()),
+                _ => (),
+            }
+        }
+    }
+    out
+}
+
+/// This machine's private IPv4 LAN addresses from `std.sys.Net.local_addrs()`. (Blood's Net
+/// service exposes addresses without NIC names, so container/VPN ranges cannot be filtered by
+/// name here; pure code/tests can use `lan_addresses_from` with names.)
+pub fn lan_addresses() -> Vec<str> needs { std.sys.Net } {
+    let addrs: Vec<std.sys.Ipv4Addr> = std.sys.Net.local_addrs() ?? []
+    let out: Vec<str> = Vec.new()
+    for ip in addrs {
+        if private_v4(ip) { out.push(ip.text()) }
+    }
+    out
+}
+
+/// DNS names for a TLS identity: IP literals are dropped from SNI names (SNI has no IP form)
+/// and a DNS host is added when absent. The server falls back to its one identity without SNI.
+priv fn server_names(id: Identity, names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for name in names {
+        let ok: bool = try {
+            match tls.ServerName.parse(name.clone())? {
+                tls.ServerName.Dns { .. } => true,
+                _ => false,
+            }
+        } catch {
+            tls.BadServerName { .. } => false,
+        }
+        if ok && !out.contains(name) { out.push(name.clone()) }
+    }
+    let host_ok: bool = try {
+        match tls.ServerName.parse(id.host.clone())? {
+            tls.ServerName.Dns { .. } => true,
+            _ => false,
+        }
+    } catch {
+        tls.BadServerName { .. } => false,
+    }
+    if host_ok && !out.contains(id.host) { out.push(id.host.clone()) }
+    out
+}
+
+/// A `tls.TlsServer` for `id`, keeping DNS names only in SNI matching and falling back to the
+/// identity when there is no SNI (IP clients and pinned servers).
+pub fn tls_server(id: Identity, names: Vec<str>, alpn: Vec<str>) -> tls.TlsServer fails { tls.ServerConfigError } {
+    let cleaned: Vec<str> = server_names(id.clone(), names)
+    let si: tls.ServerIdentity = server_identity(id, cleaned)?
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [si],
+        fallback: .Some(0u64),
+        alpn: alpn.clone(),
+    })?
+}
+
+pub fn http_tls_server(id: Identity) -> tls.TlsServer fails { tls.ServerConfigError } {
+    tls_server(id, [], ["http/1.1"])?
+}
+
+/// The LAN listener's TLS config: the identity's host decides DNS vs IP SAN, HTTP/1.1 ALPN.
+pub fn lan_tls_server(id: Identity) -> tls.TlsServer fails { tls.ServerConfigError } {
+    tls_server(id, [], ["http/1.1"])?
+}
+
+/// Fingerprint as a browser shows it: base64url pin decoded and written `AB:CD:…` uppercase.
+pub fn fingerprint_hex(fingerprint: str) -> str {
+    let bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(fingerprint), std.enc.Base64.UrlNoPad)?
+    } catch {
+        std.Malformed { .. } => Vec.new(),
+    }
+    let out: str = ""
+    for i in 0..bytes.len() {
+        if i > 0 { out.push(":") }
+        std.text.push_hex_u64_upper(mut out, bytes[i].to_u64(), 2u64)
+    }
+    out
+}

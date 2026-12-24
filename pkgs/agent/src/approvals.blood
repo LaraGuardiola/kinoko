@@ -1,0 +1,138 @@
+/// Approval wait/answer flow (approvals.ts), stored in AgentState.
+namespace agent
+
+priv fn approval_key(call: core.ToolCall) -> str {
+    let args: std.json.Value = call.args.clone()
+    let command: Option<str> = match core.jsonx.object_get_str(args, "command") {
+        .Some(c) => .Some(c),
+        .None => core.jsonx.object_get_str(args, "cmd"),
+    }
+    let what: str = match command {
+        .Some(raw) => {
+            let words: Vec<str> = raw.trim().split_whitespace()
+            std.text.join(words, " ")
+        },
+        .None => core.jsonx.stringify(args),
+    }
+    "${call.name}\u{0}${what}"
+}
+
+priv fn is_remembered(a: std.sync.Shared<std.sync.Mutex<AgentState>>, call: core.ToolCall) -> bool {
+    let key: str = approval_key(call)
+    std.sync.Shared.with_mutex<AgentState, bool>(a, |mut st: AgentState| -> bool {
+        st.remembered.contains(key.clone())
+    })
+}
+
+/// Settles a waiting request; false when it is not waiting any more.
+priv fn answer_approval(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    id: str,
+    allow: bool,
+    by: core.ApprovalBy,
+    remember: bool,
+) -> bool {
+    std.sync.Shared.with_mutex<AgentState, bool>(a, |mut st: AgentState| -> bool {
+        let updated: Vec<PendingApproval> = Vec.with_capacity(st.approvals.len())
+        let found: bool = false
+        for p in st.approvals.clone() {
+            let row: PendingApproval = p.clone()
+            if row.id == id && !row.answered {
+                row.answered = true
+                row.allow = allow
+                row.by = by
+                row.remember = remember
+                if allow && remember && !st.remembered.contains(row.key.clone()) {
+                    st.remembered.push(row.key.clone())
+                }
+                found = true
+            }
+            updated.push(row)
+        }
+        st.approvals = updated
+        found
+    })
+}
+
+/// Asks the user about a call: None = allowed, Some(text) = result instead of running it.
+priv fn ask_approval(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    call: core.ToolCall,
+    reason: str,
+    cancel: std.tasks.CancelToken,
+) -> Option<str>
+    needs { Events, Extensions, std.sys.Random, std.tasks.Tasks } {
+    let id: str = new_id()
+    emit_event(a, core.AgentEvent.ApprovalRequest { id: id.clone(), call: call.clone(), reason: reason.clone() })
+    let timeout_ms: u64 = std.sync.Shared.with_mutex<AgentState, u64>(a, |mut st: AgentState| -> u64 { st.approval_timeout_ms })
+    let key: str = approval_key(call)
+    std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| {
+        st.approvals.push(PendingApproval { id: id.clone(), key: key.clone(), call: call.clone() })
+    })
+    let allow: bool = false
+    let by: core.ApprovalBy = core.ApprovalBy.Timeout
+    let answered: bool = false
+    let elapsed_ms: u64 = 0u64
+    while !answered {
+        let cancelled: bool = std.tasks.CancelToken.is_cancelled(cancel)
+        if cancelled {
+            allow = false
+            by = core.ApprovalBy.Abort
+            answered = true
+            break
+        }
+        if timeout_ms == 0u64 {
+            allow = false
+            by = core.ApprovalBy.Timeout
+            answered = true
+            break
+        }
+        let found: Option<(bool, core.ApprovalBy)> = std.sync.Shared.with_mutex<AgentState, Option<(bool, core.ApprovalBy)>>(
+            a,
+            |mut st: AgentState| -> Option<(bool, core.ApprovalBy)> {
+                for i in 0..st.approvals.len() {
+                    if st.approvals.get_view(i) is .Some(p) {
+                        if p.id == id && p.answered {
+                            return .Some((p.allow, p.by))
+                        }
+                    }
+                }
+                .None
+            },
+        )
+        if found is .Some((ok, who)) {
+            allow = ok
+            by = who
+            answered = true
+            break
+        }
+        if elapsed_ms >= timeout_ms {
+            allow = false
+            by = core.ApprovalBy.Timeout
+            answered = true
+            break
+        }
+        let _ = pause_ms(2u64)
+        elapsed_ms += 2u64
+    }
+    std.sync.Shared.with_mutex<AgentState, Option<PendingApproval>>(a, |mut st: AgentState| -> Option<PendingApproval> {
+        let out: Option<PendingApproval> = .None
+        let keep: Vec<PendingApproval> = Vec.new<PendingApproval>()
+        for p in st.approvals.clone() {
+            if p.id == id {
+                out = .Some(p.clone())
+            } else {
+                keep.push(p.clone())
+            }
+        }
+        st.approvals = keep
+        out
+    })
+    emit_event(a, core.AgentEvent.ApprovalEnd { id: id.clone(), allow, by })
+    if allow { return .None }
+    if by is core.ApprovalBy.Abort { return .Some("Aborted by user") }
+    if by is core.ApprovalBy.Timeout {
+        return .Some("ERROR: denied: nobody answered the approval request, it did not run")
+    }
+    .Some("ERROR: denied by the user: it did not run")
+}

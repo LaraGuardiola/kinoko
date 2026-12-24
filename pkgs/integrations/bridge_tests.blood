@@ -1,0 +1,59 @@
+namespace integrations.bridge_text
+
+priv fn bash_call(command: str) -> core.ToolCall {
+    let args: std.json.Value = core.jsonx.parse_opt("{\"command\":\"${command}\"}") ?? .Null
+    core.ToolCall { id: "c", name: "bash", args }
+}
+
+test "toHtml: fenced code, inline code and bold match Telegram HTML" {
+    assert to_html("Done: `x` <ok>\n```ts\nlet a = 1 < 2;\n```") == "Done: <code>x</code> &lt;ok&gt;\n<pre>let a = 1 &lt; 2;</pre>"
+    assert to_html("before\n```\ncode\n```\nafter") == "before\n<pre>code</pre>\nafter"
+    assert to_html("a **bold** and `x`") == "a <b>bold</b> and <code>x</code>"
+    assert to_html("```\ncode\n```") == "<pre>code</pre>"
+    assert to_html("no code **b** < & > `c`") == "no code <b>b</b> &lt; &amp; &gt; <code>c</code>"
+    // Unclosed fence stays text; empty bold/code markers stay literal.
+    assert to_html("```\nnot closed **b**") == "```\nnot closed <b>b</b>"
+    assert to_html("`` empty and ****") == "`` empty and ****"
+}
+
+test "duration formats seconds, minutes and hours" {
+    assert duration(0u64) == "0s"
+    assert duration(45_000u64) == "45s"
+    assert duration(130_000u64) == "2m 10s"
+    assert duration(3_900_000u64) == "1h 5m"
+}
+
+test "endedText: done, failed and limit, with the reply as HTML and cap" {
+    let info = AgentInfo { id: "a1", project: "kinoko", state: "idle" }
+    assert ended_text(info.clone(), "done", 0u64, "Done: `x` <ok>\n```ts\nlet a = 1 < 2;\n```") == "🍄 <b>kinoko</b> · done in 0s\n\nDone: <code>x</code> &lt;ok&gt;\n<pre>let a = 1 &lt; 2;</pre>"
+    assert ended_text(info.clone(), "error", 45_000u64, "", .Some("boom")) == "🍄 <b>kinoko</b> · failed: boom in 45s"
+    assert ended_text(info.clone(), "limit", 130_000u64, "", .Some("turns")) == "🍄 <b>kinoko</b> · stopped at a limit: turns in 2m 10s"
+    assert ended_text(info, "done", 1000u64, "   ") == "🍄 <b>kinoko</b> · done in 1s"
+}
+
+test "agentsText and stateWord reflect selection, approval, state and origin" {
+    let list: Vec<AgentInfo> = [
+        AgentInfo { id: "a1", project: "kinoko", state: "running", title: .Some("Fix tests") },
+        AgentInfo { id: "a2", project: "web", state: "idle", origin: "terminal" },
+        AgentInfo { id: "a3", project: "docs", state: "running", approval: .Some(AgentApproval { id: "q", call: bash_call("ls"), reason: "x" }) },
+    ]
+    let text: str = agents_text(list.clone(), .Some("a1"))
+    assert text == "▶ <b>kinoko</b> working · Fix tests\n· <b>web</b> idle (terminal)\n· <b>docs</b> waiting for you"
+    assert agents_text([], .None) == "No agents running. /new starts one."
+    assert state_word(AgentInfo { id: "x", project: "p", state: "exited" }) == "exited"
+}
+
+test "approvalText uses the bash command in pre and otherwise name plus JSON args" {
+    let call = bash_call("sudo ls")
+    assert approval_text("kinoko", call.clone(), "sudo needs confirmation") == "🔐 <b>kinoko</b> wants to run:\n<pre>sudo ls</pre>\nsudo needs confirmation"
+    let edit = core.ToolCall { id: "e", name: "edit", args: core.jsonx.parse_opt("{\"path\":\"a.txt\"}") ?? .Null }
+    assert approval_text("p", edit, "why") == "🔐 <b>p</b> wants to run:\n<pre>edit {\"path\":\"a.txt\"}</pre>\nwhy"
+}
+
+test "answeredText names who answered and handles timeout/abort" {
+    assert answered_text("asked", true, core.ApprovalBy.Telegram) == "asked\n\n✅ allowed here"
+    assert answered_text("asked", false, core.ApprovalBy.Tui) == "asked\n\n❌ denied from the terminal"
+    assert answered_text("asked", true, core.ApprovalBy.App) == "asked\n\n✅ allowed from the phone app"
+    assert answered_text("asked", false, core.ApprovalBy.Timeout) == "asked\n\n⌛ nobody answered: denied"
+    assert answered_text("asked", false, core.ApprovalBy.Abort) == "asked\n\n⏹ the run was stopped"
+}

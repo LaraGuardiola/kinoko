@@ -1,0 +1,42 @@
+namespace ktools;
+
+pub fn write_tool(args: std.json.Value, ctx: core.ToolContext) -> core.ToolResult needs { std.sys.Fs, TrackerStore } {
+    let path: str = match core.jsonx.object_get_str(args, "path") {
+        .Some(value) => value,
+        .None => return core.ToolResult { text: "ERROR: write: missing path (string)", ok: false },
+    };
+    let content: str = match core.jsonx.object_get_str(args, "content") {
+        .Some(value) => value,
+        .None => return core.ToolResult { text: "ERROR: write: missing content (string)", ok: false },
+    };
+    let abs: str = resolve_path(ctx.cwd, path);
+    let exists: bool = try { std.sys.Fs.exists(abs)? } catch { std.sys.IoError { .. } => false };
+    let text: str = content.clone();
+    if exists {
+        let before_opt: Option<str> = try {
+            Option.Some { value: std.sys.Fs.read_text(abs)? }
+        } catch {
+            std.sys.IoError { kind, .. } => return core.ToolResult { text: "ERROR: write: ${path}: ${kind.message()}", ok: false },
+            std.Malformed { .. } => return core.ToolResult { text: "ERROR: write refused: ${path} looks binary", ok: false },
+        };
+        let before: str = match before_opt { .Some(value) => value, .None => content.clone() };
+        if check_read(abs, Option.Some(before.clone())) is .Some(err) {
+            return core.ToolResult { text: err, ok: false }
+        };
+        text = with_endings(content, is_crlf(before))
+    };
+    try {
+        ensure_parent_dir(abs)?;
+        std.sys.Fs.write_atomic(abs, std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { kind, .. } => return core.ToolResult { text: "ERROR: write: ${path}: ${kind.message()}", ok: false },
+    };
+    remember(abs, text);
+    let lines: u64 = line_count(content);
+    let summary: str = "wrote ${lines} lines (${content.len} chars) to ${path}";
+    if content.len == 0u64 {
+        core.ToolResult { text: summary, ok: true }
+    } else {
+        core.ToolResult { text: summary, code: Option.Some { value: content.clone() }, ok: true }
+    }
+}

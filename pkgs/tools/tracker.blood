@@ -1,0 +1,108 @@
+namespace ktools;
+
+@derive(Copy, std.Eq)
+pub struct FileState {
+    pub mtime: std.time.Timestamp,
+    pub size: u64,
+    pub hash: u64,
+}
+
+/// Session-scoped read-before-change records. A Blood service carries the state because the
+/// language has no mutable globals; the default layer is `TrackerStore.Memory`.
+pub service TrackerStore {
+    fn get(path: str) -> Option<FileState>;
+    fn put(path: str, state: FileState);
+    fn remove(path: str);
+    fn clear();
+}
+
+pub layer TrackerStore.Memory: TrackerStore {
+    let store: std.sync.Shared<std.sync.Mutex<Map<str, FileState>>> = std.sync.Shared.new_mutex<Map<str, FileState>>(Map.new<str, FileState>());
+    fn get(path: str) -> Option<FileState> {
+        std.sync.Shared.with_mutex<Map<str, FileState>, Option<FileState>>(store, |mut m: Map<str, FileState>| -> Option<FileState> {
+            m.lookup(path)
+        })
+    }
+    fn put(path: str, state: FileState) {
+        std.sync.Shared.with_mutex<Map<str, FileState>, ()>(store, |mut m: Map<str, FileState>| {
+            let _ = m.insert(path.clone(), state);
+            ()
+        })
+    }
+    fn remove(path: str) {
+        std.sync.Shared.with_mutex<Map<str, FileState>, ()>(store, |mut m: Map<str, FileState>| {
+            let _ = m.remove(path.clone());
+            ()
+        })
+    }
+    fn clear() {
+        std.sync.Shared.with_mutex<Map<str, FileState>, ()>(store, |mut m: Map<str, FileState>| {
+            m = Map.new<str, FileState>();
+            ()
+        })
+    }
+}
+
+fn tracker_key(path: str) -> str {
+    if std.os.target() is .Windows { std.text.lower(path) } else { path.clone() }
+}
+
+pub fn tracker_reset() needs { TrackerStore } {
+    TrackerStore.clear()
+}
+
+pub fn tracker_get(path: str) -> Option<FileState> needs { TrackerStore } {
+    TrackerStore.get(tracker_key(path))
+}
+
+pub fn tracker_record(path: str, state: FileState) needs { TrackerStore } {
+    TrackerStore.put(tracker_key(path), state)
+}
+
+pub fn remember(path: str, text: str) needs { std.sys.Fs, TrackerStore } {
+    let st: Option<std.sys.Stat> = try {
+        Option.Some { value: std.sys.Fs.stat(path)? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    };
+    if st is Option.Some { value } {
+        tracker_record(path, FileState { mtime: value.modified, size: value.len, hash: hash_of(text) })
+    }
+}
+
+/// None = OK; Some(message) = the error string the tool returns. Pass the already-read text when
+/// available; `Option.None` reads the file to hash watched mtime moves.
+pub fn check_read(path: str, text: Option<str>) -> Option<str> needs { std.sys.Fs, TrackerStore } {
+    let seen: FileState = match tracker_get(path) {
+        .None => return Option.Some("ERROR: you must read this file before changing it — call read first"),
+        .Some(value) => value,
+    };
+    let st: Option<std.sys.Stat> = try {
+        Option.Some { value: std.sys.Fs.stat(path)? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    };
+    if st is Option.None { return Option.Some("ERROR: file disappeared since you read it — read it again") };
+    let cur: std.sys.Stat = match st { .Some(value) => value, .None => return Option.Some("ERROR: file disappeared since you read it — read it again") };
+    if cur.modified == seen.mtime && cur.len == seen.size { return Option.None };
+    let current_text: str = match text {
+        .Some(value) => value,
+        .None => {
+            let read_opt: Option<str> = try {
+                Option.Some { value: std.sys.Fs.read_text(path)? }
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+                std.Malformed { .. } => Option.None,
+            };
+            match read_opt {
+                .Some(value) => value,
+                .None => return Option.Some("ERROR: file changed on disk since you read it — read it again before changing it"),
+            }
+        },
+    };
+    if hash_of(current_text) != seen.hash {
+        return Option.Some("ERROR: file changed on disk since you read it — read it again before changing it")
+    };
+    tracker_record(path, FileState { mtime: cur.modified, size: cur.len, hash: seen.hash });
+    Option.None
+}

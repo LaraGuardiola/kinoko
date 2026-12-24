@@ -1,0 +1,206 @@
+namespace sse
+
+pub fn transient(status: u16) -> bool {
+    status == 408u16 || status == 409u16 || status == 425u16 || status == 429u16 || status >= 500u16
+}
+
+pub fn is_cancelled_error(err: http.ClientError) -> bool {
+    err is http.ClientError.Request { kind: http.RequestError.Cancelled, .. }
+}
+
+priv fn endpoint_url(base_url: str) -> str {
+    let root: str = base_url.trim()
+    loop {
+        if root.ends_with("/") {
+            root = root[0..root.len() - 1u64].clone()
+            continue
+        }
+        break
+    }
+    "$root/chat/completions"
+}
+
+priv fn host_of(url: str) -> str {
+    let trimmed: str = url.trim()
+    let scheme_at: Option<u64> = try {
+        Option.Some(std.text.find(trimmed, "://")?)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+    let start: u64 = match scheme_at {
+        .Some(at) => at + 3u64,
+        .None => 0u64,
+    }
+    let slash: Option<u64> = try {
+        Option.Some(std.text.find_from(trimmed, "/", start)?)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+    let end: u64 = match slash {
+        .Some(at) => at,
+        .None => trimmed.len(),
+    }
+    trimmed[start..end].clone()
+}
+
+priv fn elapsed_since(started_ns: u64) -> str needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let secs: u64 = if now >= started_ns { (now - started_ns) / 1_000_000_000u64 } else { 0u64 }
+    if secs < 60u64 {
+        "${secs}s"
+    } else {
+        let mins: u64 = secs / 60u64
+        let rem: u64 = secs % 60u64
+        if rem < 10u64 { "${mins}m0${rem}s" } else { "${mins}m${rem}s" }
+    }
+}
+
+priv fn handle_open_error(
+    err: http.ClientError,
+    opts: core.ProviderOptions,
+    req: core.ProviderRequest,
+    started: u64,
+    on_event: |core.StreamEvent| -> bool,
+) -> core.StreamResult
+    needs { std.sys.Clock, std.tasks.Tasks } {
+    if is_cancelled_error(err) || std.tasks.CancelToken.is_cancelled(req.cancel) {
+        let _ = on_event(core.StreamEvent.Done { stop: core.StopReason.Aborted, usage: Option.None })
+        return core.StreamResult { stop: core.StopReason.Aborted, usage: Option.None, tool_calls: [] }
+    }
+    let host: str = host_of(opts.base_url)
+    let waited: str = elapsed_since(started)
+    let message: str = "no answer from $host after $waited: $err (a server timeout, or the server stopped?)"
+    let _ = on_event(core.StreamEvent.Error { message, retry: true })
+    let _ = on_event(core.StreamEvent.Done { stop: core.StopReason.Error, usage: Option.None })
+    core.StreamResult { stop: core.StopReason.Error, usage: Option.None, tool_calls: [] }
+}
+
+pub fn stream_chat(
+    opts: core.ProviderOptions,
+    req: core.ProviderRequest,
+    on_event: |core.StreamEvent| -> bool,
+) -> core.StreamResult from {}
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    if std.tasks.CancelToken.is_cancelled(req.cancel) {
+        let _ = on_event(core.StreamEvent.Done { stop: core.StopReason.Aborted, usage: Option.None })
+        return core.StreamResult { stop: core.StopReason.Aborted, usage: Option.None, tool_calls: [] }
+    }
+    let started: u64 = std.sys.Clock.now()
+    let body_text: str = encode_body(req, opts)
+    let url: str = endpoint_url(opts.base_url)
+    let auth: str = "Bearer ${opts.api_key}"
+    let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+        Result.Ok(http.ClientRequest.post(url)
+            .with_header("Content-Type", "application/json")?
+            .with_header("Authorization", auth)?
+            .with_json_body(body_text)
+            .with_timeout(http.ClientTimeout { connect_ms: 0u64, headers_ms: 0u64, total_ms: 0u64, idle_ms: 0u64 }))
+    } catch {
+        err => Result.Err(err),
+    }
+    let request: http.ClientRequest = match req_res {
+        .Ok(r) => r,
+        .Err(err) => {
+            let message: str = "invalid request header: $err"
+            let _ = on_event(core.StreamEvent.Error { message, retry: false })
+            let _ = on_event(core.StreamEvent.Done { stop: core.StopReason.Error, usage: Option.None })
+            return core.StreamResult { stop: core.StopReason.Error, usage: Option.None, tool_calls: [] }
+        },
+    }
+    let config: http.StreamConfig = http.StreamConfig { allow_http: true, allow_private_ips: true }
+    let s: http.HttpStream = try {
+        http.HttpStream.open_with_cancel(request, config, req.cancel)?
+    } catch {
+        err => return handle_open_error(err, opts, req, started, on_event),
+    }
+    defer http.HttpStream.close(move s)
+    if !s.is_ok() {
+        let status: u16 = s.status()
+        let text: str = try {
+            s.read_all_text_with_cancel(req.cancel)?
+        } catch {
+            err => "could not read error body: $err",
+        }
+        if std.tasks.CancelToken.is_cancelled(req.cancel) {
+            let _ = on_event(core.StreamEvent.Done { stop: core.StopReason.Aborted, usage: Option.None })
+            return core.StreamResult { stop: core.StopReason.Aborted, usage: Option.None, tool_calls: [] }
+        }
+        let message: str = if text.len() > 0u64 { "HTTP $status: $text" } else { "HTTP $status: ${http.reason(status)}" }
+        let _ = on_event(core.StreamEvent.Error { message, retry: transient(status) })
+        let _ = on_event(core.StreamEvent.Done { stop: core.StopReason.Error, usage: Option.None })
+        return core.StreamResult { stop: core.StopReason.Error, usage: Option.None, tool_calls: [] }
+    }
+    let parser: http.SseParser = http.SseParser.new()
+    let state: StreamParser = StreamParser.new()
+    let stopped: bool = false
+    let read_res: Result<bool, http.ClientError> = try {
+        loop {
+            let maybe: Option<http.SseEvent> = s.next_sse_with_cancel(mut parser, req.cancel)?
+            match maybe {
+                .None => break Result.Ok(false),
+                .Some(ev) => {
+                    if ev.data == "[DONE]" { break Result.Ok(true) }
+                    if ev.data.len() == 0u64 { continue }
+                    let events: Vec<core.StreamEvent> = state.push_payload(ev.data)
+                    let keep: bool = true
+                    for e in move events {
+                        if !keep { break }
+                        if !on_event(e) { keep = false }
+                    }
+                    if !keep {
+                        stopped = true
+                        s.abort()
+                        break Result.Ok(false)
+                    }
+                },
+            }
+        }
+    } catch {
+        err => Result.Err(err),
+    }
+    match move read_res {
+        .Err(err) => {
+            if is_cancelled_error(err) || std.tasks.CancelToken.is_cancelled(req.cancel) {
+                let _ = on_event(core.StreamEvent.Done { stop: core.StopReason.Aborted, usage: Option.None })
+                return core.StreamResult { stop: core.StopReason.Aborted, usage: Option.None, tool_calls: [] }
+            }
+            let host: str = host_of(opts.base_url)
+            let waited: str = elapsed_since(started)
+            let message: str = "the connection to $host closed mid-reply after $waited: $err"
+            let _ = on_event(core.StreamEvent.Error { message, retry: true })
+            let _ = on_event(core.StreamEvent.Done { stop: core.StopReason.Error, usage: Option.None })
+            return core.StreamResult { stop: core.StopReason.Error, usage: Option.None, tool_calls: [] }
+        },
+        .Ok(_) => {
+            if stopped {
+                return core.StreamResult { stop: core.StopReason.Aborted, usage: Option.None, tool_calls: [] }
+            }
+            let flushed: Vec<core.StreamEvent> = state.flush()
+            for e in move flushed {
+                let _ = on_event(e)
+            }
+            let finished: Vec<core.StreamEvent> = state.finish()
+            let stop_reason: core.StopReason = core.StopReason.Error
+            let usage_opt: Option<core.Usage> = Option.None
+            let calls: Vec<core.ToolCall> = []
+            for e in move finished {
+                match e {
+                    core.StreamEvent.ToolCall { call } => {
+                        calls.push(call.clone())
+                        let _ = on_event(core.StreamEvent.ToolCall { call })
+                    },
+                    core.StreamEvent.Done { stop, usage } => {
+                        stop_reason = stop
+                        usage_opt = usage.clone()
+                        let _ = on_event(core.StreamEvent.Done { stop, usage })
+                    },
+                    core.StreamEvent.Error { message, retry } => {
+                        let _ = on_event(core.StreamEvent.Error { message, retry })
+                    },
+                    _ => (),
+                }
+            }
+            core.StreamResult { stop: stop_reason, usage: usage_opt, tool_calls: calls }
+        },
+    }
+}

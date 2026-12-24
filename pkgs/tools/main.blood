@@ -1,0 +1,21 @@
+namespace ktools;
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        scope {
+            let ctx: core.ToolContext = core.ToolContext { cwd: "", cancel: std.tasks.scope_token(), background: false };
+            let null_args: std.json.Value = core.jsonx.null_value();
+            let _ = run_tool("read", null_args, ctx);
+        };
+        let _specs: Vec<core.ToolSpec> = default_specs();
+        let _bg: core.BackgroundJob = bash_background("true", "");
+        let _restored: u64 = restore_tracker([], "");
+        tracker_reset();
+        let _mem: Vec<core.ToolSpec> = memory_specs();
+        let _ = memory_save_unavailable(core.jsonx.null_value());
+        let _ = memory_search_unavailable(core.jsonx.null_value());
+        let _ = diff_stat("");
+        let _ = try { budget("", 1u64, "")?; true } catch { std.sys.IoError { .. } => false };
+    };
+    0u8
+}

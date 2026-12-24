@@ -1,6 +1,6 @@
-# A release: pushing a tag v* (the same as package.json's version) checks, builds the binaries for
-# Linux, macOS and Windows, and publishes them with their SHA256SUMS and the CHANGELOG's section.
-# install.sh and install.ps1 download from here.
+# A release: pushing a tag v* (the same as package.blood's version) checks, builds the binaries
+# for Linux, macOS and Windows, and publishes them with their SHA256SUMS and the CHANGELOG's
+# section. install.sh and install.ps1 download from here.
 name: release
 
 on:
@@ -16,31 +16,52 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - { os: ubuntu-latest, target: linux-x64, ext: "" }
-          - { os: ubuntu-24.04-arm, target: linux-arm64, ext: "" }
-          - { os: macos-13, target: darwin-x64, ext: "" }
-          - { os: macos-latest, target: darwin-arm64, ext: "" }
-          - { os: windows-latest, target: windows-x64, ext: ".exe" }
+          - { os: ubuntu-latest, target: linux-x64, blood_target: "", ext: "" }
+          - { os: ubuntu-24.04-arm, target: linux-arm64, blood_target: "", ext: "" }
+          - { os: macos-latest, target: darwin-arm64, blood_target: "", ext: "" }
+          - { os: macos-latest, target: darwin-x64, blood_target: "macos-x64", ext: "" }
+          - { os: windows-latest, target: windows-x64, blood_target: "", ext: ".exe" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install Kino
-        shell: bash
-        run: cargo install --git https://github.com/LaraGuardiola/kino-runtime.git --bin kino
-      - run: kino install
-      - run: kino run check
-      - name: the tag is package.json's version
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Install Blood (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
-          version=$(sed -n 's/.*"version": "\([^"]*\)".*/\1/p' package.json | head -n 1)
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install-blood.sh
+          sh install-blood.sh --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Blood (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.ps1 -OutFile install-blood.ps1
+          pwsh -File install-blood.ps1 -Version 0.0.19
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Packages
+        run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test --engine native --release
+      - name: the tag is package.blood's version
+        shell: bash
+        run: |
+          version=$(sed -n 's/.*version: "\([^"]*\)".*/\1/p' package.blood | head -n 1)
           test "v$version" = "$GITHUB_REF_NAME"
       - name: binary
         shell: bash
         run: |
           mkdir -p dist
-          kino build --compile --outfile "dist/kinoko-${{ matrix.target }}${{ matrix.ext }}" src/main.ts
+          target="${{ matrix.blood_target }}"
+          if [ -n "$target" ]; then
+            blood build kinoko.main --target "$target" -o "dist/kinoko-${{ matrix.target }}${{ matrix.ext }}"
+          else
+            blood build kinoko.main -o "dist/kinoko-${{ matrix.target }}${{ matrix.ext }}"
+          fi
           if [ "$RUNNER_OS" = macOS ]; then codesign --force --sign - "dist/kinoko-${{ matrix.target }}"; fi
           ls -la dist
       - uses: actions/upload-artifact@v4

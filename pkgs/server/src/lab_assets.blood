@@ -1,0 +1,24 @@
+/// Embedded Kinoko Lab assets (generated); lookup by normalized lab-relative path.
+namespace server
+
+pub fn lab_embedded(path: str) -> Option<str> {
+    match path {
+        "factory.js" => .Some(lab_asset_factory_js()),
+        "index.html" => .Some(lab_asset_index_html()),
+        "lab.css" => .Some(lab_asset_lab_css()),
+        "machines.js" => .Some(lab_asset_machines_js()),
+        "mushroom-art.js" => .Some(lab_asset_mushroom_art_js()),
+        "page/board.js" => .Some(lab_asset_page_board_js()),
+        "page/contents.js" => .Some(lab_asset_page_contents_js()),
+        "page/dom.js" => .Some(lab_asset_page_dom_js()),
+        "page/drawer.js" => .Some(lab_asset_page_drawer_js()),
+        "page/hub.js" => .Some(lab_asset_page_hub_js()),
+        "page/icons.js" => .Some(lab_asset_page_icons_js()),
+        "page/main.js" => .Some(lab_asset_page_main_js()),
+        "page/mascot.js" => .Some(lab_asset_page_mascot_js()),
+        "prompt-parts.js" => .Some(lab_asset_prompt_parts_js()),
+        "tiles.js" => .Some(lab_asset_tiles_js()),
+        "words.js" => .Some(lab_asset_words_js()),
+        _ => .None,
+    }
+}

@@ -1,0 +1,612 @@
+/// RPC mode: JSONL over stdio, one object per line in both directions (src/rpc.ts).
+namespace kinoko;
+
+pub struct RpcPrompt {
+    pub id: Option<str> = .None,
+    pub text: str,
+    pub images: Vec<core.Image> = [],
+}
+
+pub struct RpcState {
+    active: bool = false,
+    last: Option<core.RunResult> = .None,
+    pending: Option<RpcPrompt> = .None,
+    events_done: bool = true,
+    model: Option<str> = .None,
+    session: Option<str> = .None,
+    cwd: Option<str> = .None,
+}
+
+/// Where replies and events go. A service so closures never live in struct fields.
+pub shareable service RpcWriter {
+    fn write(text: str);
+}
+
+pub layer RpcWriter.Stdio: RpcWriter needs { std.sys.Stdio } {
+    fn write(text: str) {
+        let _ = try {
+            std.sys.Stdio.write_out(std.bytes.of_str(text))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+/// Called when stdin closes (or rpc_close runs); main aborts the agent / exits here.
+pub service RpcLifecycle {
+    fn on_close();
+}
+
+pub layer RpcLifecycle.None: RpcLifecycle {
+    fn on_close() {}
+}
+
+pub struct RpcHost {
+    pub commands: Option<CommandHost> = .None,
+    priv agent: std.sync.Shared<std.sync.Mutex<agent.AgentState>>,
+    priv state: std.sync.Shared<std.sync.Mutex<RpcState>>,
+}
+
+priv fn rpc_new(agent_handle: std.sync.Shared<std.sync.Mutex<agent.AgentState>>) -> RpcHost {
+    let no_commands: Option<CommandHost> = .None
+    rpc_new_full(agent_handle, move no_commands, .None, .None, .None)
+}
+
+pub fn rpc_new_full(
+    agent_handle: std.sync.Shared<std.sync.Mutex<agent.AgentState>>,
+    move commands: Option<CommandHost>,
+    model: Option<str>,
+    session: Option<str>,
+    cwd: Option<str>,
+) -> RpcHost {
+    let st: RpcState = RpcState { model: model.clone(), session: session.clone(), cwd: cwd.clone() }
+    RpcHost {
+        commands,
+        agent: std.sync.Shared.share(agent_handle),
+        state: std.sync.Shared.new_mutex<RpcState>(st),
+    }
+}
+
+pub fn rpc_release(move rpc: RpcHost) {
+    match move rpc.commands {
+        .Some(host) => command_host_close(move host),
+        .None => (),
+    }
+    std.sync.Shared.release_mutex(move rpc.state)
+    std.sync.Shared.release_mutex(move rpc.agent)
+}
+
+pub fn rpc_close(move rpc: RpcHost) needs { RpcLifecycle } {
+    RpcLifecycle.on_close()
+    rpc_release(move rpc)
+}
+
+/// Stops relaying events (the prompt pump owns framing; nothing is subscribed here).
+pub fn rpc_dispose(rpc: RpcHost) {
+    let _ = rpc
+}
+
+pub fn rpc_set_model(rpc: RpcHost, model: Option<str>) {
+    std.sync.Shared.with_mutex<RpcState, ()>(rpc.state, |mut st: RpcState| { st.model = model.clone() })
+}
+
+pub fn rpc_set_session(rpc: RpcHost, session: Option<str>) {
+    std.sync.Shared.with_mutex<RpcState, ()>(rpc.state, |mut st: RpcState| { st.session = session.clone() })
+}
+
+pub fn rpc_set_cwd(rpc: RpcHost, cwd: Option<str>) {
+    std.sync.Shared.with_mutex<RpcState, ()>(rpc.state, |mut st: RpcState| { st.cwd = cwd.clone() })
+}
+
+priv fn rpc_share_agent(rpc: RpcHost) -> std.sync.Shared<std.sync.Mutex<agent.AgentState>> {
+    std.sync.Shared.share(rpc.agent)
+}
+
+priv fn rpc_share_state(rpc: RpcHost) -> std.sync.Shared<std.sync.Mutex<RpcState>> {
+    std.sync.Shared.share(rpc.state)
+}
+
+pub fn rpc_last_result(rpc: RpcHost) -> Option<core.RunResult> {
+    std.sync.Shared.with_mutex<RpcState, Option<core.RunResult>>(rpc.state, |mut st: RpcState| -> Option<core.RunResult> {
+        st.last.clone()
+    })
+}
+
+priv fn rpc_active(state: std.sync.Shared<std.sync.Mutex<RpcState>>) -> bool {
+    std.sync.Shared.with_mutex<RpcState, bool>(state, |mut st: RpcState| -> bool { st.active })
+}
+
+priv fn rpc_running_handles(
+    agent_handle: std.sync.Shared<std.sync.Mutex<agent.AgentState>>,
+    state: std.sync.Shared<std.sync.Mutex<RpcState>>,
+) -> bool {
+    if rpc_active(state) { return true }
+    agent.agent_state(agent_handle) is agent.AgentRunState.Running
+}
+
+pub fn rpc_running(rpc: RpcHost) -> bool {
+    rpc_running_handles(rpc.agent, rpc.state)
+}
+
+/// The state fields (running, model, messages, session?, cwd?) as JSON.
+pub fn rpc_state_json(rpc: RpcHost) -> std.json.Value {
+    state_json_handles(rpc.agent, rpc.state)
+}
+
+/// Relays any events already buffered on the agent (for runs started outside this RpcHost, such
+/// as a TUI linked to the hub). Own prompts are pumped automatically by rpc_prompt_task.
+pub fn rpc_flush_events(rpc: RpcHost) needs { RpcWriter } {
+    let events: Vec<core.AgentEvent> = agent.take_events(rpc.agent)
+    for ev in events { write_event(ev) }
+}
+
+priv fn agent_session_id(agent_handle: std.sync.Shared<std.sync.Mutex<agent.AgentState>>) -> Option<str> {
+    std.sync.Shared.with_mutex<agent.AgentState, Option<str>>(agent_handle, |mut st: agent.AgentState| -> Option<str> {
+        match st.session {
+            .Some(s) => .Some(store.session.Session.id(s)),
+            .None => .None,
+        }
+    })
+}
+
+priv fn state_json_handles(
+    agent_handle: std.sync.Shared<std.sync.Mutex<agent.AgentState>>,
+    state: std.sync.Shared<std.sync.Mutex<RpcState>>,
+) -> std.json.Value {
+    let (active, model_override, session_override, cwd_override): (bool, Option<str>, Option<str>, Option<str>) =
+        std.sync.Shared.with_mutex<RpcState, (bool, Option<str>, Option<str>, Option<str>)>(state, |mut st: RpcState| -> (bool, Option<str>, Option<str>, Option<str>) {
+            (st.active, st.model.clone(), st.session.clone(), st.cwd.clone())
+        })
+    let running: bool = active || (agent.agent_state(agent_handle) is agent.AgentRunState.Running)
+    let model: str = match model_override {
+        .Some(m) => m,
+        .None => agent.agent_model(agent_handle),
+    }
+    let messages: u64 = agent.agent_messages(agent_handle).len()
+    let session: Option<str> = match session_override {
+        .Some(s) => .Some(s),
+        .None => agent_session_id(agent_handle),
+    }
+    let out: std.json.ObjectBuilder = core.jsonx.builder()
+    out.push("running", core.jsonx.bool_value(running))
+    out.push("model", core.jsonx.str_value(model))
+    out.push("messages", core.jsonx.u64_value(messages))
+    if session is .Some(s) { out.push("session", core.jsonx.str_value(s)) }
+    if cwd_override is .Some(c) { out.push("cwd", core.jsonx.str_value(c)) }
+    out.finish()
+}
+
+priv fn reply_builder(kind: str, id: Option<str>) -> std.json.ObjectBuilder {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("type", core.jsonx.str_value(kind))
+    if id is .Some(v) { o.push("id", core.jsonx.str_value(v)) }
+    o
+}
+
+priv fn write_json(value: std.json.Value) needs { RpcWriter } {
+    RpcWriter.write("${core.jsonx.stringify(value)}\n")
+}
+
+priv fn write_error(id: Option<str>, detail: str) needs { RpcWriter } {
+    let o: std.json.ObjectBuilder = reply_builder("error", id)
+    o.push("detail", core.jsonx.str_value(detail))
+    write_json(o.finish())
+}
+
+priv fn write_ok_text(id: Option<str>, text: str) needs { RpcWriter } {
+    let o: std.json.ObjectBuilder = reply_builder("ok", id)
+    o.push("text", core.jsonx.str_value(text))
+    write_json(o.finish())
+}
+
+priv fn write_event(event: core.AgentEvent) needs { RpcWriter } {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("type", core.jsonx.str_value("event"))
+    o.push("event", core.agent_event_to_json(event))
+    write_json(o.finish())
+}
+
+priv fn parse_images(v: Option<std.json.Value>) -> Vec<core.Image> {
+    let out: Vec<core.Image> = Vec.new<core.Image>()
+    let .Some(value) = v else { return out }
+    let elems: Vec<std.json.Value> = core.jsonx.array_elems(value) ?? []
+    for item in elems {
+        if core.jsonx.object_get_str(item, "mime") is .Some(mime) {
+            if core.jsonx.object_get_str(item, "data") is .Some(data) {
+                out.push(core.Image { mime, data })
+            }
+        }
+    }
+    out
+}
+
+priv fn messages_json(messages: Vec<core.Message>) -> std.json.Value {
+    let arr: std.json.Value = core.jsonx.array()
+    for m in messages { let _ = core.jsonx.push_item(mut arr, core.message_to_json(m)) }
+    arr
+}
+
+priv fn reason_name(r: core.RunReason) -> str {
+    core.run_reason_name(r)
+}
+
+priv fn agent_error_detail(e: agent.AgentError) -> str {
+    match e {
+        agent.AgentError.AlreadyRunning => "a run is already in progress",
+        agent.AgentError.Session { detail } => detail.clone(),
+        agent.AgentError.MissingClient => "missing client",
+    }
+}
+
+/// Handles one raw line synchronously. Returns true when a prompt was accepted and its
+/// `rpc_prompt_task` must be run (by serve_stdio in a task, or rpc_handle right away).
+pub fn rpc_dispatch(
+    rpc: RpcHost,
+    line: str,
+) -> bool needs {
+    RpcWriter,
+    CatalogOps,
+    CommandActions,
+    agent.Provider,
+    agent.Extensions,
+    agent.Events,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(core.jsonx.parse(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(cmd) = parsed_opt else {
+        write_error(.None, "not JSON: ${slice_for_detail(line)}")
+        return false
+    }
+    if !(cmd is .Object { .. }) {
+        write_error(.None, "expected {\"type\": \"...\", \"text\": \"...\"}")
+        return false
+    }
+    let id: Option<str> = core.jsonx.object_get_str(cmd, "id")
+    let kind_opt: Option<str> = core.jsonx.object_get_str(cmd, "type")
+    let .Some(kind) = kind_opt else {
+        write_error(id, "expected {\"type\": \"...\", \"text\": \"...\"}")
+        return false
+    }
+    if kind == "prompt" {
+        if rpc_running(rpc) {
+            write_error(id, "a run is in progress: use steer or follow_up")
+            return false
+        }
+        let raw_text: str = core.jsonx.object_get_str(cmd, "text") ?? ""
+        let text: str = raw_text.trim()
+        if text.len() == 0u64 {
+            write_error(id, "prompt needs text")
+            return false
+        }
+        let images: Vec<core.Image> = parse_images(core.jsonx.object_get(cmd, "images"))
+        let job: RpcPrompt = RpcPrompt { id: id.clone(), text: text, images }
+        std.sync.Shared.with_mutex<RpcState, ()>(rpc.state, |mut st: RpcState| {
+            st.active = true
+            st.pending = .Some(job.clone())
+            st.events_done = false
+        })
+        write_ok_text(id, "started")
+        return true
+    }
+    if kind == "steer" || kind == "follow_up" {
+        let raw_text: str = core.jsonx.object_get_str(cmd, "text") ?? ""
+        let text: str = raw_text.trim()
+        if text.len() == 0u64 {
+            write_error(id, if kind == "steer" { "steer needs text" } else { "follow_up needs text" })
+            return false
+        }
+        if !rpc_running(rpc) {
+            write_error(id, "no run in progress")
+            return false
+        }
+        let images: Vec<core.Image> = parse_images(core.jsonx.object_get(cmd, "images"))
+        if kind == "steer" {
+            agent.steer(rpc.agent, text, images)
+            write_ok_text(id, "steering")
+        } else {
+            agent.follow_up(rpc.agent, text, images)
+            write_ok_text(id, "follow up queued")
+        }
+        return false
+    }
+    if kind == "abort" {
+        agent.abort(rpc.agent)
+        write_ok_text(id, "aborting")
+        return false
+    }
+    if kind == "get_state" {
+        let o: std.json.ObjectBuilder = reply_builder("ok", id)
+        o.push("state", state_json_handles(rpc.agent, rpc.state))
+        write_json(o.finish())
+        return false
+    }
+    if kind == "get_messages" {
+        let o: std.json.ObjectBuilder = reply_builder("ok", id)
+        o.push("messages", messages_json(agent.agent_messages(rpc.agent)))
+        write_json(o.finish())
+        return false
+    }
+    if kind == "approve" {
+        let request_opt: Option<str> = core.jsonx.object_get_str(cmd, "request")
+        let allow_opt: Option<bool> = core.jsonx.object_get_bool(cmd, "allow")
+        let .Some(request) = request_opt else {
+            write_error(id, "approve needs request and allow")
+            return false
+        }
+        let .Some(allow) = allow_opt else {
+            write_error(id, "approve needs request and allow")
+            return false
+        }
+        let by_raw: str = core.jsonx.object_get_str(cmd, "by") ?? ""
+        let by: core.ApprovalBy = if by_raw == "telegram" {
+            core.ApprovalBy.Telegram
+        } else if by_raw == "tui" {
+            core.ApprovalBy.Tui
+        } else {
+            core.ApprovalBy.App
+        }
+        let remember: bool = core.jsonx.object_get_bool(cmd, "remember") ?? false
+        let opts: agent.ApproveOptions = agent.ApproveOptions { by: .Some(by), remember }
+        let settled: bool = agent.approve(rpc.agent, request, allow, opts)
+        if settled {
+            write_ok_text(id, if allow { "allowed" } else { "denied" })
+        } else {
+            write_error(id, "not waiting: already answered")
+        }
+        return false
+    }
+    if kind == "inspect" {
+        let what_raw: str = core.jsonx.object_get_str(cmd, "what") ?? ""
+        let what: agent.Inspectable = if what_raw == "request" {
+            agent.Inspectable.Request
+        } else if what_raw == "system" {
+            agent.Inspectable.System
+        } else if what_raw == "tools" {
+            agent.Inspectable.Tools
+        } else {
+            write_error(id, "inspect needs what: request, system or tools")
+            return false
+        }
+        match agent.inspect(rpc.agent, what) {
+            .Some(data) => {
+                let o: std.json.ObjectBuilder = reply_builder("ok", id)
+                o.push("data", data)
+                write_json(o.finish())
+            },
+            .None => write_error(id, "nothing sent to the model yet"),
+        }
+        return false
+    }
+    if kind == "get_commands" {
+        let o: std.json.ObjectBuilder = reply_builder("ok", id)
+        match rpc.commands {
+            .Some(host) => o.push("commands", command_list_json(host)),
+            .None => o.push("commands", core.jsonx.array()),
+        }
+        write_json(o.finish())
+        return false
+    }
+    if kind == "command" {
+        match rpc.commands {
+            .None => {
+                write_error(id, "no commands here")
+                return false
+            },
+            .Some(host) => {
+                let name: str = core.jsonx.object_get_str(cmd, "name") ?? ""
+                let arg: str = core.jsonx.object_get_str(cmd, "arg") ?? ""
+                if rpc_running(rpc) && name == "new" {
+                    write_error(id, "a run is going: stop it first, then /new")
+                    return false
+                }
+                let ran: Result<CommandResult, CommandError> = try {
+                    Result<CommandResult, CommandError>.Ok(run_command(host, name, arg, 300_000u64)?)
+                } catch {
+                    e => Result<CommandResult, CommandError>.Err(e),
+                }
+                match ran {
+                    .Ok(result) => {
+                        let o: std.json.ObjectBuilder = reply_builder("ok", id)
+                        o.push("result", command_result_to_json(result))
+                        write_json(o.finish())
+                    },
+                    .Err(e) => write_error(id, e.detail),
+                }
+                return false
+            },
+        }
+    }
+    write_error(id, "unknown command: ${kind}")
+    false
+}
+
+priv fn slice_for_detail(line: str) -> str {
+    if line.len() <= 80u64 { return line.clone() }
+    let at: u64 = std.text.floor_char_boundary(line, 80u64)
+    line[0u64..at].clone()
+}
+
+priv fn rpc_pause(ms: u64) -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.millis(ms.to_i64()))?
+        true
+    } catch {
+        std.tasks.Cancelled { .. } => false,
+    }
+}
+
+/// Runs the accepted prompt (stored in RpcState.pending), pumps its events to RpcWriter, and
+/// writes the final ok/error reply. Call in a task for concurrent control, or directly.
+pub fn rpc_prompt_task(
+    agent_handle: std.sync.Shared<std.sync.Mutex<agent.AgentState>>,
+    state: std.sync.Shared<std.sync.Mutex<RpcState>>,
+) needs {
+    RpcWriter,
+    agent.Provider,
+    agent.ToolHost,
+    agent.Extensions,
+    agent.Events,
+    agent.UsageHook,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    let job_opt: Option<RpcPrompt> = std.sync.Shared.with_mutex<RpcState, Option<RpcPrompt>>(state, |mut st: RpcState| -> Option<RpcPrompt> {
+        std.mem.take(mut st.pending)
+    })
+    let .Some(job) = job_opt else {
+        std.sync.Shared.with_mutex<RpcState, ()>(state, |mut st: RpcState| { st.active = false })
+        return
+    }
+    std.sync.Shared.with_mutex<RpcState, ()>(state, |mut st: RpcState| { st.events_done = false })
+    let call_res: Result<core.RunResult, agent.AgentError> = scope {
+        let pump = fork {
+            let owned_agent = std.sync.Shared.share(agent_handle)
+            let owned_state = std.sync.Shared.share(state)
+            loop {
+                let events: Vec<core.AgentEvent> = agent.take_events(owned_agent)
+                for ev in events { write_event(ev) }
+                let done: bool = std.sync.Shared.with_mutex<RpcState, bool>(owned_state, |mut st: RpcState| -> bool {
+                    st.events_done
+                })
+                if done {
+                    let rest: Vec<core.AgentEvent> = agent.take_events(owned_agent)
+                    for ev in rest { write_event(ev) }
+                    break
+                }
+                let _ = rpc_pause(1u64)
+            }
+            std.sync.Shared.release_mutex(move owned_agent)
+            std.sync.Shared.release_mutex(move owned_state)
+        }
+        let res: Result<core.RunResult, agent.AgentError> = try {
+            Result<core.RunResult, agent.AgentError>.Ok(agent.prompt(agent_handle, job.text.clone(), job.images.clone())?)
+        } catch {
+            e => Result<core.RunResult, agent.AgentError>.Err(e),
+        }
+        std.sync.Shared.with_mutex<RpcState, ()>(state, |mut st: RpcState| { st.events_done = true })
+        let _: () = std.tasks.Task.join_ok(move pump)
+        res
+    }
+    match call_res {
+        .Ok(result) => {
+            std.sync.Shared.with_mutex<RpcState, ()>(state, |mut st: RpcState| {
+                st.active = false
+                st.last = .Some(result.clone())
+            })
+            let o: std.json.ObjectBuilder = reply_builder("ok", job.id)
+            o.push("text", core.jsonx.str_value(reason_name(result.reason)))
+            o.push("state", state_json_handles(agent_handle, state))
+            write_json(o.finish())
+        },
+        .Err(err) => {
+            std.sync.Shared.with_mutex<RpcState, ()>(state, |mut st: RpcState| { st.active = false })
+            write_error(job.id, agent_error_detail(err))
+        },
+    }
+}
+
+/// Handles one line completely, blocking on a prompt (the synchronous convenience entry).
+pub fn rpc_handle(
+    rpc: RpcHost,
+    line: str,
+) needs {
+    RpcWriter,
+    CatalogOps,
+    CommandActions,
+    agent.Provider,
+    agent.ToolHost,
+    agent.Extensions,
+    agent.Events,
+    agent.UsageHook,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    let prompt: bool = rpc_dispatch(rpc, line)
+    if prompt { rpc_prompt_task(rpc.agent, rpc.state) }
+}
+
+priv fn read_stdio_line(mut reader: std.io.StdinLineReader) -> Option<str> needs { std.sys.Stdio } {
+    let res: Result<Option<str>, std.sys.IoError> = try {
+        Result<Option<str>, std.sys.IoError>.Ok(reader.next_line()?)
+    } catch {
+        std.sys.IoError { .. } => Result<Option<str>, std.sys.IoError>.Ok(.None),
+        std.Malformed { .. } => Result<Option<str>, std.sys.IoError>.Ok(.None),
+        std.io.TooLong { .. } => Result<Option<str>, std.sys.IoError>.Ok(.None),
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+/// Reads stdin lines; non-prompt commands run inline while each prompt runs in a task so abort,
+/// steer, approve and state queries keep flowing. EOF calls RpcLifecycle.on_close.
+pub fn serve_stdio(
+    move rpc: RpcHost,
+) needs {
+    RpcWriter,
+    RpcLifecycle,
+    CatalogOps,
+    CommandActions,
+    agent.Provider,
+    agent.ToolHost,
+    agent.Extensions,
+    agent.Events,
+    agent.UsageHook,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let agent_h = std.sync.Shared.share(rpc.agent)
+    let state_h = std.sync.Shared.share(rpc.state)
+    scope {
+        let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options {
+            max_line_bytes: 33_554_432u64,
+            buffer_bytes: 65_536u64,
+        })
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            let line_opt: Option<str> = read_stdio_line(mut reader)
+            let .Some(line) = line_opt else { break }
+            let trimmed: str = line.trim()
+            if trimmed.len() == 0u64 { continue }
+            if rpc_dispatch(rpc, trimmed) {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let owned_agent = std.sync.Shared.share(agent_h)
+                    let owned_state = std.sync.Shared.share(state_h)
+                    rpc_prompt_task(owned_agent, owned_state)
+                    std.sync.Shared.release_mutex(move owned_agent)
+                    std.sync.Shared.release_mutex(move owned_state)
+                }
+                tasks.push_linear(move t)
+            }
+        }
+        RpcLifecycle.on_close()
+        for t in move tasks {
+            std.tasks.Task.join_ok<()>(move t)
+        }
+    }
+    std.sync.Shared.release_mutex(move agent_h)
+    std.sync.Shared.release_mutex(move state_h)
+    rpc_release(move rpc)
+}

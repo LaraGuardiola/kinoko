@@ -1,0 +1,333 @@
+/// Side panel layout: plan on top, working-tree changes below, pure rendering.
+namespace tui
+
+pub const PANEL_BG: str = "\u{1b}[48;2;32;34;48m"
+const PANEL_ADD: str = "\u{1b}[38;2;158;206;106m"
+const PANEL_DEL: str = "\u{1b}[38;2;240;113;120m"
+const PANEL_RULE: str = "\u{1b}[38;2;65;72;104m"
+pub const WIDE_SHARE_NUM: u64 = 2u64
+pub const WIDE_SHARE_DEN: u64 = 3u64
+pub const WIDE_COLS: u64 = 140u64
+const MIN_PANEL_COLS: u64 = 100u64
+
+pub struct FileChange {
+    pub path: str
+    pub added: u64
+    pub removed: u64
+    pub binary: bool = false
+    pub fresh: bool = false
+}
+
+pub struct TreeState {
+    pub files: Vec<FileChange>
+    pub head: Option<str> = .None
+}
+
+pub struct PanelFacts {
+    pub todos: Vec<Todo>
+    pub changes: Option<Vec<FileChange>>
+    pub head: Option<str> = .None
+}
+
+@derive(Copy)
+pub struct PlanView {
+    pub expanded: bool = false
+    pub scroll: u64 = 0u64
+}
+
+pub fn wide_enough(cols: u64, share: Option<f64>) -> bool {
+    if cols < MIN_PANEL_COLS { return false }
+    match share {
+        .Some(s) => s >= (WIDE_SHARE_NUM.to_f64() / WIDE_SHARE_DEN.to_f64()) - 0.005,
+        .None => cols >= WIDE_COLS,
+    }
+}
+
+pub fn panel_width(cols: u64) -> u64 {
+    let w: u64 = (cols.to_f64() * 0.27 + 0.5).to_u64()
+    let clamped: u64 = if w < 36u64 { 36u64 } else if w > 60u64 { 60u64 } else { w }
+    clamped
+}
+
+fn repeat(glyph: str, n: u64) -> str {
+    let out: str = std.text.with_capacity(glyph.len * n + 16u64)
+    for _i in 0..n { out.push(glyph) }
+    out
+}
+
+fn spread(left: str, right: str, inner: u64) -> str {
+    let lw: u64 = render.visible_length(left)
+    let rw: u64 = render.visible_length(right)
+    if inner > lw + rw {
+        let gap: u64 = inner - lw - rw
+        let out: str = left.clone()
+        for _i in 0..gap { out.push(" ") }
+        out.push(right)
+        out
+    } else { left.clone() }
+}
+
+pub fn short_path(path: str, max: u64) -> str {
+    if path.len <= max { return path.clone() }
+    let parts: Vec<str> = path.split("/")
+    if parts.len() > 1u64 {
+        for i in 1..parts.len() {
+            let tail: str = "…/${join_from(parts.view_of(), i, "/")}"
+            if tail.len <= max { return tail }
+        }
+    }
+    let name: str = join_from(parts.view_of(), parts.len() - 1u64, "/")
+    if name.len <= max { return name }
+    let keep: u64 = if max > 1u64 { max - 1u64 } else { 0u64 }
+    let from: u64 = if name.len > keep { name.len - keep } else { 0u64 }
+    "…${name[from..name.len]}"
+}
+
+fn join_from(parts: [str], from: u64, sep: str) -> str {
+    let out: str = ""
+    for i in from..parts.len() {
+        if i > from { out.push(sep) }
+        out.push(parts[i])
+    }
+    out
+}
+
+fn counts(added: u64, removed: u64) -> str {
+    let out: str = ""
+    if added > 0u64 || removed == 0u64 {
+        out.push("${PANEL_ADD}+${added}${render.ANSI_RESET}")
+    }
+    if removed > 0u64 {
+        if out.len > 0u64 { out.push(" ") }
+        out.push("${PANEL_DEL}−${removed}${render.ANSI_RESET}")
+    }
+    out
+}
+
+fn dim_dirs(path: str) -> str {
+    let slash: i64 = -1i64
+    for i in 0..path.len {
+        if path.byte(i) == 47u8 { slash = i.to_i64() }
+    }
+    if slash < 0i64 { path.clone() }
+    else {
+        let at: u64 = (slash + 1i64).to_u64()
+        "${render.ANSI_DIM}${path[0..at]}${render.ANSI_RESET}${path[at..path.len]}"
+    }
+}
+
+fn plan_header(todos: Vec<Todo>, inner: u64, expanded: bool) -> str {
+    let done: u64 = count_status(todos.clone(), .Done)
+    let count: str = if todos.len() == 0u64 { "" } else { "${render.ANSI_DIM}${done}/${todos.len()}${render.ANSI_RESET}" }
+    let keys: str = if expanded { " ${render.ANSI_DIM}↑↓ scroll · ctrl+o fold${render.ANSI_RESET}" } else { "" }
+    spread("${render.ANSI_BOLD}${ORANGE}Plan${render.ANSI_RESET}${keys}", count, inner)
+}
+
+fn count_status(todos: Vec<Todo>, st: TodoStatus) -> u64 {
+    let n: u64 = 0u64
+    for t in todos { if t.status == st { n += 1u64 } }
+    n
+}
+
+fn progress_bar(todos: Vec<Todo>, inner: u64) -> str {
+    if todos.len() == 0u64 { return "" }
+    let done: u64 = (count_status(todos.clone(), .Done).to_f64() / todos.len().to_f64() * inner.to_f64() + 0.5).to_u64()
+    "${PANEL_ADD}${repeat("━", done)}${PANEL_RULE}${repeat("━", inner - done)}${render.ANSI_RESET}"
+}
+
+fn plan_items(todos: Vec<Todo>, inner: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    if todos.len() == 0u64 {
+        out.push(["${render.ANSI_DIM}no plan yet${render.ANSI_RESET}"])
+        return out
+    }
+    for t in todos {
+        let mark: str = match t.status {
+            .Done => "${PANEL_ADD}✓${render.ANSI_RESET}",
+            .InProgress => "${render.ANSI_TOOL_DOT}●${render.ANSI_RESET}",
+            .Pending => "${render.ANSI_DIM}○${render.ANSI_RESET}",
+        }
+        let style: str = match t.status {
+            .Done => render.ANSI_DIM,
+            .InProgress => "${render.ANSI_BOLD}${render.ANSI_CREAM}",
+            .Pending => "",
+        }
+        let lines: Vec<str> = render.wrap_words(t.text, if inner > 2u64 { inner - 2u64 } else { 1u64 }, "")
+        let item: Vec<str> = []
+        for i in 0..lines.len() {
+            if i == 0u64 {
+                item.push("${mark} ${style}${lines[i]}${render.ANSI_RESET}")
+            } else {
+                item.push("  ${style}${lines[i]}${render.ANSI_RESET}")
+            }
+        }
+        out.push(item)
+    }
+    out
+}
+
+fn tasks(n: u64, which: str) -> str {
+    "${n} ${which} ${if n == 1u64 { "task" } else { "tasks" }}"
+}
+
+pub fn split_room(plan: u64, changes: u64, room: u64) -> (u64, u64) {
+    if plan + changes <= room { return (plan, changes) }
+    let half: u64 = (room + 1u64) / 2u64
+    if plan <= half { return (plan, room - plan) }
+    if changes <= room - half { return (room - changes, changes) }
+    (half, room - half)
+}
+
+fn fit_plan(items: Vec<Vec<str>>, todos: Vec<Todo>, room: u64) -> Vec<str> {
+    let all: Vec<str> = []
+    for it in items { for line in it { all.push(line.clone()) } }
+    if all.len() <= room { return all }
+    let first: i64 = -1i64
+    for i in 0..todos.len() {
+        if !(todos[i].status is .Done) { first = i.to_i64(); break }
+    }
+    let start_i: i64 = if first < 0i64 { items.len().to_i64() } else { first } - 1i64
+    let start: u64 = if start_i < 0i64 { 0u64 } else { start_i.to_u64() }
+    let shown: Vec<str> = []
+    let taken: u64 = 0u64
+    for idx in start..items.len() {
+        let item: Vec<str> = items[idx].clone()
+        if shown.len() + item.len() > room - 1u64 { break }
+        for line in item { shown.push(line.clone()) }
+        taken += 1u64
+    }
+    if taken == 0u64 && start < items.len() {
+        let room_left: u64 = if room > 1u64 { room - 1u64 } else { 0u64 }
+        let item: Vec<str> = items[start].clone()
+        for i in 0..std.num.min<u64>(item.len(), room_left) { shown.push(item[i].clone()) }
+    }
+    let hidden: u64 = items.len() - std.num.max<u64>(1u64, taken)
+    shown.push("${render.ANSI_DIM}… ${tasks(hidden, "more")} · ctrl+o${render.ANSI_RESET}")
+    shown
+}
+
+fn scroll_plan(items: Vec<Vec<str>>, room: u64, scroll: u64) -> Vec<str> {
+    if items.len() == 0u64 { return [] }
+    let max_start: u64 = if items.len() > 1u64 { items.len() - 1u64 } else { 0u64 }
+    let start: u64 = std.num.min<u64>(scroll, max_start)
+    let rows: Vec<str> = []
+    if start > 0u64 { rows.push("${render.ANSI_DIM}↑ ${tasks(start, "earlier")}${render.ANSI_RESET}") }
+    let end: u64 = start
+    while end < items.len() {
+        let item: Vec<str> = items[end].clone()
+        let last: bool = end == items.len() - 1u64
+        let need: u64 = item.len() + if last { 0u64 } else { 1u64 }
+        if rows.len() + need > room && end > start { break }
+        for line in item { rows.push(line.clone()) }
+        end += 1u64
+    }
+    if end < items.len() { rows.push("${render.ANSI_DIM}↓ ${tasks(items.len() - end, "more")}${render.ANSI_RESET}") }
+    if rows.len() > room { rows = rows.slice(0u64, room) }
+    rows
+}
+
+pub fn max_scroll(todos: Vec<Todo>, width: u64, height: u64) -> u64 {
+    let items: Vec<Vec<str>> = plan_items(todos, if width > 2u64 { width - 2u64 } else { 1u64 })
+    let room: u64 = if height > 7u64 { height - 7u64 } else { 0u64 }
+    let used: u64 = 0u64
+    let start: u64 = items.len()
+    while start > 0u64 {
+        let len: u64 = items[start - 1u64].len()
+        if used + len > room { break }
+        used += len
+        start -= 1u64
+    }
+    if start <= 1u64 { 0u64 } else { start }
+}
+
+fn changes_header(changes: Option<Vec<FileChange>>, inner: u64, head: Option<str>) -> str {
+    let title: str = "${render.ANSI_BOLD}${ORANGE}Changes${render.ANSI_RESET}"
+    match head {
+        .Some(h) => title.push(" ${render.ANSI_DIM}${h}${render.ANSI_RESET}"),
+        .None => (),
+    }
+    match changes {
+        .Some(list) => {
+            if list.len() == 0u64 { return title }
+            let added: u64 = 0u64
+            let removed: u64 = 0u64
+            for c in list { added += c.added; removed += c.removed }
+            let files: str = "${render.ANSI_DIM}${list.len()} ${if list.len() == 1u64 { "file" } else { "files" }}${render.ANSI_RESET}"
+            spread(title, "${files} ${counts(added, removed)}", inner)
+        },
+        .None => title,
+    }
+}
+
+fn change_rows(changes: Option<Vec<FileChange>>, inner: u64) -> Vec<str> {
+    match changes {
+        .None => ["${render.ANSI_DIM}not a git repository${render.ANSI_RESET}"],
+        .Some(list) => {
+            if list.len() == 0u64 { return ["${render.ANSI_DIM}no changes${render.ANSI_RESET}"] }
+            let out: Vec<str> = []
+            for c in list {
+                let stats: str = if c.binary {
+                    "${render.ANSI_DIM}${if c.fresh { "new " } else { "" }}bin${render.ANSI_RESET}"
+                } else {
+                    "${if c.fresh { "${render.ANSI_DIM}new${render.ANSI_RESET} " } else { "" }}${counts(c.added, c.removed)}"
+                }
+                let sw: u64 = render.visible_length(stats)
+                let room: u64 = if inner > sw + 1u64 { inner - sw - 1u64 } else { 4u64 }
+                out.push(spread(dim_dirs(short_path(c.path.clone(), room)), stats, inner))
+            }
+            out
+        },
+    }
+}
+
+fn fit_list(rows: Vec<str>, room: u64, what: str) -> Vec<str> {
+    if rows.len() <= room { return rows.clone() }
+    let keep: u64 = if room > 1u64 { room - 1u64 } else { 0u64 }
+    let shown: Vec<str> = rows.slice(0u64, std.num.min<u64>(keep, rows.len()))
+    let hidden: u64 = rows.len() - shown.len()
+    shown.push("${render.ANSI_DIM}… ${hidden} more ${what}${render.ANSI_RESET}")
+    shown
+}
+
+fn paint(content: str, inner: u64) -> str {
+    let fitted: str = render.clip_ansi(content, inner)
+    let body: str = std.text.replace(fitted, render.ANSI_RESET, "${render.ANSI_RESET}${PANEL_BG}")
+    let pad: u64 = if inner > render.visible_length(fitted) { inner - render.visible_length(fitted) } else { 0u64 }
+    "${PANEL_BG} ${body}${repeat(" ", pad)} ${render.ANSI_RESET}"
+}
+
+pub fn panel_rows(facts: PanelFacts, width: u64, height: u64, view: PlanView) -> Vec<str> {
+    let inner: u64 = if width > 2u64 { width - 2u64 } else { 1u64 }
+    let items: Vec<Vec<str>> = plan_items(facts.todos.clone(), inner)
+    let bar: Vec<str> = if facts.todos.len() > 0u64 { [progress_bar(facts.todos.clone(), inner)] } else { [] }
+    let rule: str = "${PANEL_RULE}${repeat("─", inner)}${render.ANSI_RESET}"
+    let rows: Vec<str> = []
+    if view.expanded && facts.todos.len() > 0u64 {
+        let room: u64 = if height > 6u64 { height - 6u64 } else { 1u64 }
+        rows.push("")
+        rows.push(plan_header(facts.todos.clone(), inner, true))
+        for b in bar { rows.push(b.clone()) }
+        for r in scroll_plan(items, room, view.scroll) { rows.push(r.clone()) }
+        rows.push(rule)
+        rows.push(changes_header(facts.changes.clone(), inner, facts.head.clone()))
+    } else {
+        let changes: Vec<str> = change_rows(facts.changes.clone(), inner)
+        let plan_len: u64 = 0u64
+        for it in items { plan_len += it.len() }
+        let fixed: u64 = if facts.todos.len() > 0u64 { 6u64 } else { 5u64 }
+        let room_total: u64 = if height > fixed { height - fixed } else { 2u64 }
+        let (plan_room, change_room) = split_room(plan_len, changes.len(), std.num.max<u64>(2u64, room_total))
+        rows.push("")
+        rows.push(plan_header(facts.todos.clone(), inner, false))
+        for b in bar { rows.push(b.clone()) }
+        for r in fit_plan(items, facts.todos.clone(), plan_room) { rows.push(r.clone()) }
+        rows.push(rule)
+        rows.push(changes_header(facts.changes.clone(), inner, facts.head.clone()))
+        let file_word: str = if changes.len() == 1u64 { "file" } else { "files" }
+        for r in fit_list(changes, change_room, file_word) { rows.push(r.clone()) }
+    }
+    while rows.len() < height { rows.push("") }
+    let out: Vec<str> = []
+    for i in 0..std.num.min<u64>(height, rows.len()) { out.push(paint(rows[i].clone(), inner)) }
+    out
+}

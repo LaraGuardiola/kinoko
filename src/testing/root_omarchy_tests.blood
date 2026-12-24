@@ -1,0 +1,282 @@
+namespace kinoko.support_tests;
+
+priv fn ro_put(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = try { std.path.parent(path.clone())? } catch { std.NotFound { .. } => "." }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+priv fn ro_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn ro_read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn ro_ms(iso: str) -> i64 fails { std.Malformed } {
+    let ts: std.time.Timestamp = std.time.parse_rfc3339(iso)?
+    ts.ns / 1_000_000i64
+}
+
+priv fn ro_fresh_home(root: str, name: str, with_omarchy: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home: str = std.path.join(root.clone(), name)
+    std.sys.Fs.make_dir_all(std.path.join(home.clone(), ".kinoko/sessions/project"))?
+    if with_omarchy {
+        std.sys.Fs.make_dir_all(std.path.join(home.clone(), ".local/state/omarchy/agents/usage"))?
+    }
+    home
+}
+
+priv fn ro_session(home: str, id: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir: str = std.path.join(home, ".kinoko/sessions/project")
+    let real_path: str = std.path.join(dir, "${id}.jsonl")
+    ro_put(real_path.clone(), text)?
+    real_path
+}
+
+priv fn ro_record_path(home: str) -> str {
+    std.path.join(home, ".local/state/omarchy/agents/usage/kinoko.json")
+}
+
+priv fn ro_near(a: f64, b: f64, eps: f64) -> bool {
+    let d: f64 = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+test "omarchy usage: tokens by day/model, savings, recent, active, icon placement" (seed: u64) {
+    let _ = seed
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-omarchy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.join(dir, "root")?
+        std.sys.Fs.make_dir_all(root.clone())?
+        let home: str = ro_fresh_home(root, "h1", true)?
+        let now: i64 = ro_ms("2026-12-14T20:00:00Z")?
+        let y10: i64 = ro_ms("2026-12-13T10:00:00Z")?
+        let y11: i64 = ro_ms("2026-12-13T11:00:00Z")?
+        let t12: i64 = ro_ms("2026-12-14T12:00:00Z")?
+        let raw: str = "{\"type\":\"session\",\"meta\":{\"id\":\"s1\",\"created\":${y10},\"cwd\":\"/p\",\"model\":\"qwen4-35b-a3b\"}}\n{\"type\":\"message\",\"at\":${y11},\"message\":{\"id\":\"u1\",\"role\":\"user\",\"content\":\"hola\"}}\n{\"type\":\"message\",\"at\":${y11},\"message\":{\"id\":\"a1\",\"role\":\"assistant\",\"content\":\"hi\",\"usage\":{\"input\":400000,\"output\":50000,\"cacheRead\":100000}}}\n{\"type\":\"model\",\"model\":\"qwen4-swift-q4ks\",\"baseUrl\":\"http://127.0.0.1:8085/v1\"}\n{\"type\":\"message\",\"at\":${t12},\"message\":{\"id\":\"a2\",\"role\":\"assistant\",\"content\":\"today\",\"usage\":{\"input\":1000000,\"output\":200000,\"cacheRead\":700000}}}\n{\"type\":\"message\",\"at\":${t12},\"message\":{\"id\":\"t1\",\"role\":\"tool\",\"content\":\"ok\",\"toolCallId\":\"x\"}}\n"
+        let _ = ro_session(home.clone(), "s1", raw)?
+        kinoko.publish_omarchy_usage(home.clone(), now)?
+
+        let rec: std.json.Value = core.jsonx.parse(ro_read(ro_record_path(home.clone()))?)?
+        assert core.jsonx.object_get_i64(rec, "schemaVersion") == .Some(1i64)
+        assert core.jsonx.object_get_str(rec, "id") == .Some("kinoko")
+        assert core.jsonx.object_get_str(rec, "name") == .Some("Kinoko")
+        assert core.jsonx.object_get_bool(rec, "ready") == .Some(true)
+        assert core.jsonx.object_get_bool(rec, "hasLocalStats") == .Some(true)
+        assert core.jsonx.object_get_bool(rec, "hasPromptStats") == .Some(true)
+        assert core.jsonx.object_get_str(rec, "tierLabel") == .Some("Local · Qwen4 35B")
+        assert core.jsonx.object_get_i64(rec, "todayPrompts") == .Some(1i64)
+        assert core.jsonx.object_get_i64(rec, "todaySessions") == .Some(1i64)
+        assert core.jsonx.object_get_i64(rec, "todayTotalTokens") == .Some(1200000i64)
+        assert core.jsonx.lookup_i64(rec, "todayTokensByModel.qwen4-swift-q4ks") == .Some(1200000i64)
+        assert core.jsonx.object_get_i64(rec, "totalPrompts") == .Some(2i64)
+        assert core.jsonx.object_get_i64(rec, "totalSessions") == .Some(1i64)
+        assert core.jsonx.object_get_i64(rec, "activeDays") == .Some(2i64)
+        assert core.jsonx.lookup_str(rec, "activeDates.0") == .Some("2026-12-13")
+        assert core.jsonx.lookup_str(rec, "activeDates.1") == .Some("2026-12-14")
+        assert core.jsonx.lookup_i64(rec, "modelUsage.qwen4-35b-a3b.inputTokens") == .Some(300000i64)
+        assert core.jsonx.lookup_i64(rec, "modelUsage.qwen4-35b-a3b.outputTokens") == .Some(50000i64)
+        assert core.jsonx.lookup_i64(rec, "modelUsage.qwen4-35b-a3b.cacheReadInputTokens") == .Some(100000i64)
+        assert core.jsonx.lookup_i64(rec, "modelUsage.qwen4-35b-a3b.cacheCreationInputTokens") == .Some(0i64)
+        assert core.jsonx.lookup_i64(rec, "modelUsage.qwen4-swift-q4ks.inputTokens") == .Some(300000i64)
+        assert core.jsonx.lookup_i64(rec, "modelUsage.qwen4-swift-q4ks.outputTokens") == .Some(200000i64)
+        assert core.jsonx.lookup_i64(rec, "modelUsage.qwen4-swift-q4ks.cacheReadInputTokens") == .Some(700000i64)
+        assert core.jsonx.lookup_i64(rec, "recentDays.5.messageCount") == .Some(450000i64)
+        assert core.jsonx.lookup_i64(rec, "recentDays.6.messageCount") == .Some(1200000i64)
+        if core.jsonx.object_get(rec, "recentDays") is .Some(rd) {
+            assert core.jsonx.array_len(rd) == .Some(7u64)
+        } else { assert false }
+        assert core.jsonx.lookup_str(rec, "savings.model") == .Some("qwen4-35b-a3b")
+        assert core.jsonx.lookup_str(rec, "savings.currency") == .Some("USD")
+        let today_usd: f64 = core.jsonx.lookup_f64(rec, "savings.savedTodayUsd") ?? 0.0
+        assert ro_near(today_usd, 0.0921, 0.00005)
+        let all_usd: f64 = core.jsonx.lookup_f64(rec, "savings.savedUsd") ?? 0.0
+        assert all_usd > today_usd
+        assert core.jsonx.object_get_i64(rec, "limits") is .Some(_) || core.jsonx.array_len(core.jsonx.object_get(rec, "limits") ?? .Null) == .Some(0u64)
+        let updated: str = core.jsonx.object_get_str(rec, "updatedAt") ?? ""
+        assert updated.starts_with("2026-12-14T20:00:00")
+
+        // icon placed into existing cloned plugin on publish
+        let plugin: str = std.path.join(home.clone(), ".config/omarchy/plugins/enterprise.agents")
+        std.sys.Fs.make_dir_all(std.path.join(plugin.clone(), "assets"))?
+        ro_put(std.path.join(plugin.clone(), "manifest.json"), "{\"id\":\"enterprise.agents\",\"omarchy\":{\"clonedFrom\":\"omarchy.agents\"}}\n")?
+        kinoko.publish_omarchy_usage(home.clone(), now)?
+        assert ro_read(std.path.join(std.path.join(plugin.clone(), "assets"), "kinoko.svg"))? == kinoko.KINOKO_ICON_SVG
+    }
+}
+
+test "omarchy usage: fallback created day, missing Omarchy, cache after append, queue" (seed: u64) {
+    let _ = seed
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-omarchy2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.join(dir, "root")?
+        std.sys.Fs.make_dir_all(root.clone())?
+
+        // older session without timestamps falls back to session creation day
+        let h1: str = ro_fresh_home(root.clone(), "h1", true)?
+        let created: i64 = ro_ms("2026-12-14T09:00:00Z")?
+        let raw: str = "{\"type\":\"session\",\"meta\":{\"id\":\"s2\",\"created\":${created},\"cwd\":\"/p\",\"model\":\"/models/Qwen3.6-35B.gguf\"}}\n{\"type\":\"message\",\"message\":{\"id\":\"a1\",\"role\":\"assistant\",\"content\":\"old\",\"usage\":{\"input\":10000,\"output\":2000}}}\n"
+        let _ = ro_session(h1.clone(), "s2", raw)?
+        kinoko.publish_omarchy_usage(h1.clone(), ro_ms("2026-12-14T20:00:00Z")?)?
+        let rec: std.json.Value = core.jsonx.parse(ro_read(ro_record_path(h1.clone()))?)?
+        assert core.jsonx.object_get_i64(rec, "todayPrompts") == .Some(1i64)
+        if core.jsonx.object_get(rec, "modelUsage") is .Some(mu) {
+            if core.jsonx.object_keys(mu) is .Some(keys) { assert keys == ["Qwen3.6-35B"] } else { assert false }
+        } else { assert false }
+
+        // does nothing when Omarchy is not installed
+        let h2: str = ro_fresh_home(root.clone(), "h2", false)?
+        let _ = ro_session(h2.clone(), "s3", "{\"type\":\"session\",\"meta\":{\"id\":\"s3\",\"created\":${created},\"cwd\":\"/p\",\"model\":\"m\"}}\n{\"type\":\"message\",\"at\":${created},\"message\":{\"id\":\"a\",\"role\":\"assistant\",\"content\":\"x\",\"usage\":{\"input\":5,\"output\":2}}}\n")?
+        kinoko.publish_omarchy_usage(h2.clone(), ro_ms("2026-12-14T20:00:00Z")?)?
+        assert !ro_exists(ro_record_path(h2.clone()))
+
+        // appended reply picked up; cache file written
+        let h3: str = ro_fresh_home(root.clone(), "h3", true)?
+        let at9: i64 = ro_ms("2026-12-14T09:00:00Z")?
+        let at10: i64 = ro_ms("2026-12-14T10:00:00Z")?
+        let at11: i64 = ro_ms("2026-12-14T11:00:00Z")?
+        let at12: i64 = ro_ms("2026-12-14T12:00:00Z")?
+        let path: str = ro_session(h3.clone(), "s4", "{\"type\":\"session\",\"meta\":{\"id\":\"s4\",\"created\":${at9},\"cwd\":\"/p\",\"model\":\"qwen4-35b-a3b\"}}\n{\"type\":\"message\",\"at\":${at9},\"message\":{\"id\":\"a1\",\"role\":\"assistant\",\"content\":\"one\",\"usage\":{\"input\":1000,\"output\":100}}}\n")?
+        kinoko.queue_omarchy_usage(h3.clone(), at10)
+        let rec1: std.json.Value = core.jsonx.parse(ro_read(ro_record_path(h3.clone()))?)?
+        assert core.jsonx.object_get_i64(rec1, "totalPrompts") == .Some(1i64)
+        let appended: str = "{\"type\":\"message\",\"at\":${at11},\"message\":{\"id\":\"a2\",\"role\":\"assistant\",\"content\":\"two\",\"usage\":{\"input\":2000,\"output\":300}}}\n"
+        ro_put(path.clone(), "${ro_read(path.clone())?}${appended}")?
+        kinoko.publish_omarchy_usage(h3.clone(), at12)?
+        let rec2: std.json.Value = core.jsonx.parse(ro_read(ro_record_path(h3.clone()))?)?
+        assert core.jsonx.object_get_i64(rec2, "totalPrompts") == .Some(2i64)
+        assert core.jsonx.object_get_i64(rec2, "todayPrompts") == .Some(2i64)
+        assert core.jsonx.object_get_i64(rec2, "todayTotalTokens") == .Some(3400i64)
+        assert ro_exists(std.path.join(h3.clone(), ".cache/kinoko/omarchy-usage-cache.json"))
+    }
+}
+
+priv fn ro_icon_root(root: str, name: str, with_omarchy: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home: str = std.path.join(root.clone(), name)
+    std.sys.Fs.make_dir_all(home.clone())?
+    if with_omarchy { std.sys.Fs.make_dir_all(std.path.join(home.clone(), ".config/omarchy/plugins"))? }
+    home
+}
+
+priv fn ro_add_plugin(home: str, folder: str, manifest: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir: str = std.path.join(std.path.join(std.path.join(std.path.join(home.clone(), ".config"), "omarchy"), "plugins"), folder)
+    std.sys.Fs.make_dir_all(std.path.join(dir.clone(), "assets"))?
+    ro_put(std.path.join(dir.clone(), "manifest.json"), manifest)?
+    ro_put(std.path.join(dir.clone(), "Panel.qml"), "// custom panel\n")?
+    dir
+}
+
+test "omarchy icon: SVG constant, cloned plugins, update, clone behavior, note, symlink" (seed: u64) {
+    let _ = seed
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let svg_disk: str = ro_read("assets/kinoko.svg")?
+        assert kinoko.KINOKO_ICON_SVG == svg_disk
+        assert kinoko.KINOKO_ICON_SVG.contains("viewBox=\"23 25 62 63\"")
+
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-icon")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.join(dir, "root")?
+        std.sys.Fs.make_dir_all(root.clone())?
+
+        // missing Omarchy does nothing and never calls clone
+        let h0: str = ro_icon_root(root.clone(), "h0", false)?
+        let calls0: Vec<str> = Vec.new<str>()
+        let r0: kinoko.OmarchyIconResult = kinoko.install_omarchy_icon_with(
+            kinoko.OmarchyIconOptions { home: .Some(h0.clone()), allow_clone: true },
+            { h => { calls0.push(h.clone()); true } },
+        )?
+        assert r0.installed.len() == 0u64 && r0.unchanged.len() == 0u64 && !r0.cloned && calls0.len() == 0u64
+
+        // cloned plugins found; other plugins and dot folders ignored; second run unchanged
+        let h1: str = ro_icon_root(root.clone(), "h1", true)?
+        let agents: str = ro_add_plugin(h1.clone(), "enterprise.agents", "{\"id\":\"enterprise.agents\",\"omarchy\":{\"clonedFrom\":\"omarchy.agents\"}}")?
+        let monitor: str = ro_add_plugin(h1.clone(), "enterprise.monitor", "{\"id\":\"enterprise.monitor\",\"omarchy\":{\"clonedFrom\":\"omarchy.monitor\"}}")?
+        let temp: str = ro_add_plugin(h1.clone(), ".clone.abc", "{\"id\":\"temp.agents\",\"omarchy\":{\"clonedFrom\":\"omarchy.agents\"}}")?
+        let calls1: Vec<str> = Vec.new<str>()
+        let expected: str = std.path.join(std.path.join(agents.clone(), "assets"), "kinoko.svg")
+        let r1: kinoko.OmarchyIconResult = kinoko.install_omarchy_icon_with(
+            kinoko.OmarchyIconOptions { home: .Some(h1.clone()), allow_clone: true },
+            { h => { calls1.push(h.clone()); true } },
+        )?
+        assert r1.installed == [expected.clone()] && r1.unchanged.len() == 0u64 && !r1.cloned
+        assert ro_read(expected.clone())? == kinoko.KINOKO_ICON_SVG
+        assert ro_read(std.path.join(agents.clone(), "Panel.qml"))? == "// custom panel\n"
+        assert !ro_exists(std.path.join(std.path.join(monitor.clone(), "assets"), "kinoko.svg"))
+        assert !ro_exists(std.path.join(std.path.join(temp.clone(), "assets"), "kinoko.svg"))
+        assert calls1.len() == 0u64
+        let r1b: kinoko.OmarchyIconResult = kinoko.install_omarchy_icon_with(
+            kinoko.OmarchyIconOptions { home: .Some(h1.clone()), allow_clone: true },
+            { h => { let _ = h; false } },
+        )?
+        assert r1b.installed.len() == 0u64 && r1b.unchanged == [expected]
+
+        // outdated asset is updated
+        let h2: str = ro_icon_root(root.clone(), "h2", true)?
+        let user_agents: str = ro_add_plugin(h2.clone(), "user.agents", "{\"id\":\"user.agents\",\"omarchy\":{\"clonedFrom\":\"omarchy.agents\"}}")?
+        let dest2: str = std.path.join(std.path.join(user_agents.clone(), "assets"), "kinoko.svg")
+        ro_put(dest2.clone(), "<svg>old</svg>")?
+        let r2: kinoko.OmarchyIconResult = kinoko.install_omarchy_icon_with(
+            kinoko.OmarchyIconOptions { home: .Some(h2.clone()) },
+            { h => { let _ = h; false } },
+        )?
+        assert r2.installed == [dest2.clone()] && r2.unchanged.len() == 0u64 && !r2.cloned
+        assert ro_read(dest2)? == kinoko.KINOKO_ICON_SVG
+
+        // clone behavior with stock dir; no clone without allow_clone; clone callback creates plugin
+        let h3: str = ro_icon_root(root.clone(), "h3", true)?
+        let stock: str = std.r#test.TempDir.join(dir, "stock-agents")?
+        std.sys.Fs.make_dir_all(stock.clone())?
+        let calls3: Vec<str> = Vec.new<str>()
+        let silent: kinoko.OmarchyIconResult = kinoko.install_omarchy_icon_with(
+            kinoko.OmarchyIconOptions { home: .Some(h3.clone()), allow_clone: false, stock_dir: .Some(stock.clone()) },
+            { h => { calls3.push(h.clone()); true } },
+        )?
+        assert silent.installed.len() == 0u64 && silent.unchanged.len() == 0u64 && !silent.cloned && calls3.len() == 0u64
+
+        let created_dir: str = std.path.join(h3.clone(), ".config/omarchy/plugins/alice.agents")
+        let calls3b: Vec<str> = Vec.new<str>()
+        let r3: kinoko.OmarchyIconResult = kinoko.install_omarchy_icon_with(
+            kinoko.OmarchyIconOptions { home: .Some(h3.clone()), allow_clone: true, stock_dir: .Some(stock.clone()) },
+            { h => {
+                calls3b.push(h.clone())
+                ro_put(std.path.join(created_dir.clone(), "manifest.json"), "{\"id\":\"alice.agents\",\"omarchy\":{\"clonedFrom\":\"omarchy.agents\"}}") ?? ()
+                std.sys.Fs.make_dir_all(std.path.join(created_dir.clone(), "assets")) ?? ()
+                true
+            } },
+        )?
+        assert calls3b.len() == 1u64
+        let dest3: str = std.path.join(std.path.join(created_dir.clone(), "assets"), "kinoko.svg")
+        assert r3.installed == [dest3.clone()] && r3.cloned
+        assert ro_read(dest3)? == kinoko.KINOKO_ICON_SVG
+
+        // note when cloning fails
+        let h4: str = ro_icon_root(root.clone(), "h4", true)?
+        let stock4: str = std.r#test.TempDir.join(dir, "stock4")?
+        std.sys.Fs.make_dir_all(stock4.clone())?
+        let r4: kinoko.OmarchyIconResult = kinoko.install_omarchy_icon_with(
+            kinoko.OmarchyIconOptions { home: .Some(h4.clone()), allow_clone: true, stock_dir: .Some(stock4.clone()) },
+            { h => { let _ = h; false } },
+        )?
+        assert r4.installed.len() == 0u64 && !r4.cloned
+        assert match r4.note { .Some(n) => n.contains("omarchy plugin clone omarchy.agents"), .None => false }
+
+        // symlinked cloned plugin directory
+        let h5: str = ro_icon_root(root.clone(), "h5", true)?
+        let target: str = std.path.join(h5.clone(), "external-agents-plugin")
+        ro_put(std.path.join(target.clone(), "manifest.json"), "{\"id\":\"linked.agents\",\"omarchy\":{\"clonedFrom\":\"omarchy.agents\"}}")?
+        std.sys.Fs.make_dir_all(std.path.join(target.clone(), "assets"))?
+        let link: str = std.path.join(h5.clone(), ".config/omarchy/plugins/linked.agents")
+        let _ = std.sys.Fs.symlink(target.clone(), link.clone())?
+        let r5: kinoko.OmarchyIconResult = kinoko.install_omarchy_icon_with(
+            kinoko.OmarchyIconOptions { home: .Some(h5.clone()) },
+            { h => { let _ = h; false } },
+        )?
+        let dest5: str = std.path.join(std.path.join(link.clone(), "assets"), "kinoko.svg")
+        assert r5.installed == [dest5]
+        assert ro_read(std.path.join(std.path.join(target.clone(), "assets"), "kinoko.svg"))? == kinoko.KINOKO_ICON_SVG
+    }
+}

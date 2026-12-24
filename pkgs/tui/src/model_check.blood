@@ -1,0 +1,86 @@
+/// Model health check at start: is the configured model one the endpoint serves?
+namespace tui
+
+pub fn model_name(id: str) -> str {
+    let file: str = id.clone()
+    let cut: Option<u64> = last_sep(id)
+    if cut is .Some(at) && at + 1u64 < id.len() { file = id[at + 1u64..id.len()].clone() }
+    let lower: str = std.text.ascii_lower_str(file)
+    let trimmed: str = file.clone()
+    let exts: [str; 5] = [".gguf", ".safetensors", ".bin", ".pt", ".onnx"]
+    for ext in exts {
+        if lower.ends_with(ext) {
+            trimmed = file[0..file.len() - ext.len()].clone()
+            break
+        }
+    }
+    // Strip -00001-of-00002 suffix if present
+    let dash: Option<u64> = find_split_suffix(trimmed)
+    match dash {
+        .Some(at) => trimmed[0..at].clone(),
+        .None => trimmed,
+    }
+}
+
+fn last_sep(s: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 47u8 || b == 92u8 { found = .Some(i) }
+    }
+    found
+}
+
+fn find_split_suffix(s: str) -> Option<u64> {
+    let n: u64 = s.len()
+    if n < 12u64 { return .None }
+    // pattern -NNNNN-of-NNNNN
+    let dash: u64 = n
+    for i in 0..n {
+        if s.byte(i) == 45u8 { dash = i }
+    }
+    if dash >= n { return .None }
+    let rest: str = s[dash + 1u64..n].clone()
+    let parts: Vec<str> = rest.split("-of-")
+    if parts.len() != 2u64 { return .None }
+    if parts[0].len() == 5u64 && parts[1].len() == 5u64 && all_digits(parts[0]) && all_digits(parts[1]) {
+        return .Some(dash)
+    }
+    .None
+}
+
+fn all_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+pub fn mismatch_note(model: str, served: Vec<str>, host: str) -> Option<str> {
+    if model == "" || served.len() == 0u64 { return .None }
+    if served.contains(model) { return .None }
+    let out: str = model_name(model)
+    out.push(" is not what ")
+    out.push(host)
+    out.push(" serves: ")
+    if served.len() == 1u64 {
+        out.push("it serves ")
+        out.push(model_name(served[0]))
+    } else {
+        out.push("it serves ")
+        let lim: u64 = std.num.min<u64>(3u64, served.len())
+        for i in 0..lim {
+            if i > 0u64 { out.push(", ") }
+            out.push(model_name(served[i]))
+        }
+        if served.len() > 3u64 {
+            out.push(" and ")
+            std.text.push_u64(mut out, served.len() - 3u64)
+            out.push(" more")
+        }
+    }
+    out.push(". In /models, D on the right one makes it the default.")
+    .Some(out)
+}

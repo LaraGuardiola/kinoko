@@ -1,0 +1,299 @@
+/// Pasted/attached images: registry with [Image #N] placeholders, media sniffing, path parsing,
+/// file loading and clipboard image tools. Ported from images.ts.
+namespace kterm;
+
+pub const MAX_IMAGE_BYTES: u64 = 3_750_000u64;
+
+@derive(Copy, Eq, Show)
+pub enum MimeKind { Png, Jpeg, Gif, Webp }
+
+pub enum ImageResult {
+    Ok { image: core.Image },
+    Err { message: str },
+}
+
+pub enum FileImageResult {
+    Missing,
+    Loaded { image: core.Image },
+    Error { message: str },
+}
+
+pub fn sniff_mime(bytes: [u8]) -> Option<MimeKind> {
+    if bytes.len >= 4u64 && bytes[0] == 0x89u8 && bytes[1] == 0x50u8 && bytes[2] == 0x4eu8 && bytes[3] == 0x47u8 {
+        return Option.Some(.Png)
+    }
+    if bytes.len >= 3u64 && bytes[0] == 0xffu8 && bytes[1] == 0xd8u8 && bytes[2] == 0xffu8 {
+        return Option.Some(.Jpeg)
+    }
+    if bytes.len >= 3u64 && bytes[0] == 0x47u8 && bytes[1] == 0x49u8 && bytes[2] == 0x46u8 {
+        return Option.Some(.Gif)
+    }
+    if bytes.len >= 12u64 && bytes[0] == 0x52u8 && bytes[1] == 0x49u8 && bytes[2] == 0x46u8 && bytes[3] == 0x46u8
+        && bytes[8] == 0x57u8 && bytes[9] == 0x45u8 && bytes[10] == 0x42u8 && bytes[11] == 0x50u8 {
+        return Option.Some(.Webp)
+    }
+    Option.None
+}
+
+pub fn mime_str(k: MimeKind) -> str {
+    match k {
+        .Png => "image/png",
+        .Jpeg => "image/jpeg",
+        .Gif => "image/gif",
+        .Webp => "image/webp",
+    }
+}
+
+pub fn too_large(size: u64) -> str {
+    let out: str = "image too large ("
+    let mb: f64 = size.to_f64() / 1_000_000.0
+    std.text.push_f64(mut out, mb, 1u8)
+    out.push(" MB, max 3.8 MB)")
+    out
+}
+
+priv fn encode_image(bytes: [u8], mime: str) -> core.Image {
+    let data: str = std.enc.base64_str(bytes, std.enc.Base64.Standard)
+    core.Image { mime: mime.clone(), data }
+}
+
+/// Bytes to an Image, or why not.
+pub fn to_image(bytes: [u8]) -> ImageResult {
+    if bytes.len == 0u64 { return .Err { message: "no image in the clipboard" } }
+    let mime_opt: Option<MimeKind> = sniff_mime(bytes)
+    match mime_opt {
+        .None => .Err { message: "not a PNG, JPEG, GIF or WebP image" },
+        .Some(k) => {
+            if bytes.len > MAX_IMAGE_BYTES { return .Err { message: too_large(bytes.len) } }
+            .Ok { image: encode_image(bytes, mime_str(k)) }
+        },
+    }
+}
+
+/// The images of a session, by number. Numbers only grow, so #2 always means the same image.
+pub struct ImageRegistry {
+    images: std.Map<u64, core.Image> = std.Map.new<u64, core.Image>()
+    next: u64 = 1u64
+}
+
+pub fn ImageRegistry.new() -> ImageRegistry { ImageRegistry {} }
+
+priv fn clone_image(img: core.Image) -> core.Image {
+    core.Image { mime: img.mime.clone(), data: img.data.clone() }
+}
+
+/// Continues the numbering of a resumed session.
+pub fn ImageRegistry.start_after(mut r: ImageRegistry, count: u64) {
+    if count + 1u64 > r.next { r.next = count + 1u64 }
+}
+
+pub fn ImageRegistry.add(mut r: ImageRegistry, move img: core.Image) -> str {
+    let n: u64 = r.next
+    r.next += 1u64
+    r.images.insert(n, move img)
+    let out: str = std.text.with_capacity(20u64)
+    out.push("[Image #")
+    std.text.push_u64(mut out, n)
+    out.push("]")
+    out
+}
+
+/// The images the text still refers to, in order of first mention.
+pub fn ImageRegistry.attached(r: ImageRegistry, text: str) -> Vec<core.Image> {
+    let seen: Vec<u64> = []
+    let out: Vec<core.Image> = []
+    let at: u64 = 0u64
+    let n: u64 = text.len
+    while at < n {
+        let hit: Option<u64> = std.text.find_sub_in(text, at, n, "[Image #")
+        let start: u64 = match hit { .Some(v) => v + 8u64, .None => break }
+        let end: u64 = start
+        while end < n && text.byte(end) >= 48u8 && text.byte(end) <= 57u8 { end += 1u64 }
+        if end > start && end < n && text.byte(end) == 93u8 {
+            let num_str: str = text[start..end].clone()
+            let num: u64 = std.text.parse_u64(num_str) ?? 0u64
+            if num > 0u64 && !seen.contains(num) {
+                if r.images.lookup(num) is .Some(img) {
+                    seen.push(num)
+                    out.push(clone_image(img))
+                }
+            }
+            at = end + 1u64
+        } else {
+            at = start
+        }
+    }
+    out
+}
+
+priv fn is_windows_path(text: str) -> bool {
+    if text.len >= 3u64 && text.byte(1u64) == 58u8 && (text.byte(2u64) == 92u8 || text.byte(2u64) == 47u8) {
+        let c: u8 = text.byte(0u64)
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+    }
+    text.len >= 2u64 && text.byte(0u64) == 92u8 && text.byte(1u64) == 92u8
+}
+
+priv fn unescape_backslashes(text: str) -> str {
+    let out: str = std.text.with_capacity(text.len)
+    let i: u64 = 0u64
+    while i < text.len {
+        if text.byte(i) == 92u8 && i + 1u64 < text.len {
+            out.push(text[i + 1u64..i + 2u64])
+            i += 2u64
+        } else {
+            out.push(text[i..i + 1u64])
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn hexval(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { Option.Some(b - 48u8) }
+    else if b >= 'a' && b <= 'f' { Option.Some(b - 87u8) }
+    else if b >= 'A' && b <= 'F' { Option.Some(b - 55u8) }
+    else { Option.None }
+}
+
+priv fn percent_decode(text: str) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity(text.len)
+    let i: u64 = 0u64
+    while i < text.len {
+        if text.byte(i) == 37u8 && i + 2u64 < text.len {
+            let h1: Option<u8> = hexval(text.byte(i + 1u64))
+            let h2: Option<u8> = hexval(text.byte(i + 2u64))
+            if h1 is .Some(a) && h2 is .Some(b) {
+                bytes.push((a << 4u8) | b)
+                i += 3u64
+                continue
+            }
+        }
+        bytes.push(text.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn ends_with_image_ext(text: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(text)
+    lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")
+        || lower.ends_with(".gif") || lower.ends_with(".webp")
+}
+
+/// The path in a paste, when the whole paste is one image file; otherwise None.
+pub fn image_path_of(paste: str, home: str) -> Option<str> {
+    let text: str = std.text.trim(paste)
+    if text.len == 0u64 { return Option.None }
+    if std.text.find_byte_in(text, 0u64, text.len, 10u8) < text.len { return Option.None }
+    let trimmed: str = if text.len >= 2u64 && ((text.byte(0u64) == 39u8 && text.byte(text.len - 1u64) == 39u8)
+        || (text.byte(0u64) == 34u8 && text.byte(text.len - 1u64) == 34u8) ) {
+        text[1u64..text.len - 1u64].clone()
+    } else { text.clone() }
+    let cleaned: str = if is_windows_path(trimmed) { trimmed.clone() } else { unescape_backslashes(trimmed) }
+    let path: str = if cleaned.starts_with("file://") {
+        let decoded: str = percent_decode(cleaned[7u64..cleaned.len].clone())
+        if decoded.len >= 3u64 && decoded.byte(0u64) == 47u8 && decoded.byte(2u64) == 58u8 {
+            let c: u8 = decoded.byte(1u64)
+            if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+                decoded[1u64..decoded.len].clone()
+            } else { decoded }
+        } else { decoded }
+    } else { cleaned }
+    let expanded: str = if path.starts_with("~/") {
+        let out: str = std.text.with_capacity(home.len + path.len)
+        out.push(home)
+        out.push(path[1u64..path.len])
+        out
+    } else { path }
+    if ends_with_image_ext(expanded) { Option.Some(expanded) } else { Option.None }
+}
+
+/// Reads an image file; Missing when the path is not a file, Error when too large/not an image.
+pub fn image_from_file(path: str, cwd: str, home: str) -> FileImageResult needs { std.sys.Fs } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let full: str = if path.starts_with("/") || is_windows_path(path) {
+        path.clone()
+    } else {
+        let p: str = if path.starts_with("~/") {
+            let o: str = std.text.with_capacity(home.len + path.len)
+            o.push(home)
+            o.push(path[1u64..path.len])
+            o
+        } else { path.clone() }
+        std.path.join_in(flavor, cwd, p)
+    }
+    let stat_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(full.clone())?) } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match stat_opt {
+        .None => return .Missing,
+        .Some(st) => {
+            if st.kind is .Dir { return .Missing }
+            if st.len > MAX_IMAGE_BYTES { return .Error { message: too_large(st.len) } }
+        },
+    }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(full)? } catch {
+        std.sys.IoError { .. } => return .Missing,
+    }
+    match to_image(bytes.view_of()) {
+        .Ok { image } => .Loaded { image },
+        .Err { message } => .Error { message },
+    }
+}
+
+priv fn run_tool(args: Vec<str>, limit: u64) -> Option<Vec<u8>> needs { std.sys.Process } {
+    if args.len() == 0u64 { return Option.None }
+    let cmd: std.sys.Command = std.sys.command(args[0].clone())
+    for i in 1..args.len() { std.sys.arg(mut cmd, args[i].clone()) }
+    cmd.stderr = std.sys.Stream.Null
+    let out: std.sys.BytesOutput = try { std.sys.run_bytes(cmd, limit)? } catch {
+        std.sys.IoError { .. } => return Option.None,
+    }
+    if out.status is std.sys.Exit.Code { code } && code == 0u8 {
+        Option.Some(out.stdout)
+    } else { Option.None }
+}
+
+const CLIPBOARD_TYPES: [str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"]
+
+/// The image in the system clipboard: wl-paste on Wayland, xclip on X11.
+pub fn clipboard_image(wayland: bool, x11: bool) -> ImageResult needs { std.sys.Process } {
+    if !wayland && !x11 { return .Err { message: "no clipboard here (needs Wayland or X11)" } }
+    let listed: Option<Vec<u8>> = if wayland {
+        run_tool([ "wl-paste", "--list-types" ], 1_048_576u64)
+    } else {
+        run_tool([ "xclip", "-selection", "clipboard", "-t", "TARGETS", "-o" ], 1_048_576u64)
+    }
+    let bytes_list: Vec<u8> = match listed {
+        .Some(v) => v,
+        .None => return .Err { message: if wayland {
+            "could not read the clipboard: is wl-paste (wl-clipboard) installed?"
+        } else {
+            "could not read the clipboard: is xclip installed?"
+        } },
+    }
+    let listed_text: str = std.text.from_utf8_lossy(bytes_list.view_of())
+    let lines: Vec<str> = listed_text.split("\n")
+    let chosen: str = ""
+    for t in 0..CLIPBOARD_TYPES.len {
+        let want: str = CLIPBOARD_TYPES[t]
+        for i in 0..lines.len() {
+            if std.text.trim(lines[i]) == want {
+                chosen = want.clone()
+                break
+            }
+        }
+        if chosen.len() > 0u64 { break }
+    }
+    if chosen.len() == 0u64 { return .Err { message: "no image in the clipboard" } }
+    let got: Option<Vec<u8>> = if wayland {
+        run_tool([ "wl-paste", "--no-newline", "--type", chosen ], MAX_IMAGE_BYTES)
+    } else {
+        run_tool([ "xclip", "-selection", "clipboard", "-t", chosen, "-o" ], MAX_IMAGE_BYTES)
+    }
+    match got {
+        .None => .Err { message: "could not read the clipboard image" },
+        .Some(bytes) => to_image(bytes.view_of()),
+    }
+}

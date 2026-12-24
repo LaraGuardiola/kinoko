@@ -1,0 +1,214 @@
+/// Project/session discovery and path/folder completion for the phone UI.
+namespace server
+
+pub struct SessionSummary {
+    pub id: str,
+    pub title: str,
+    pub updated: u64,
+}
+
+pub struct ProjectSummary {
+    pub cwd: str,
+    pub name: str,
+    pub updated: u64,
+    pub sessions: Vec<SessionSummary>,
+}
+
+pub fn expand_home(path: str, home: str) -> str needs { std.sys.Fs } {
+    let p: str = std.text.trim(path)
+    if p == "~" { return home.clone() }
+    if p.starts_with("~/") {
+        let rest: str = p[2u64..p.len()].clone()
+        return std.path.join(home, rest)
+    }
+    std.path.resolve(p) ?? home.clone()
+}
+
+pub fn folders(typed: str, home: str, limit: u64 = 50u64) -> Vec<str> needs { std.sys.Fs } {
+    let t: str = std.text.trim(typed)
+    let full: str = expand_home(if t.len() == 0u64 { "~" } else { t.clone() }, home)
+    let inside: bool = t.ends_with("/") || t == "~" || t.len() == 0u64
+    let parent: str = if inside { full.clone() } else { std.path.parent(full) ?? home.clone() }
+    let prefix: str = if inside {
+        ""
+    } else {
+        let name: str = std.path.file_name(full) ?? ""
+        std.text.lower(name)
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(parent)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+    }
+    let out: Vec<str> = []
+    let hidden_ok: bool = prefix.starts_with(".")
+    for e in entries {
+        let is_dir: bool = (e.kind is std.sys.FileKind.Dir) || (e.kind is std.sys.FileKind.Symlink)
+        if !is_dir { continue }
+        let name: str = e.name.clone()
+        if !hidden_ok && name.starts_with(".") { continue }
+        let lower: str = std.text.lower(name)
+        if prefix.len() == 0u64 || lower.starts_with(prefix) {
+            out.push(std.path.join(parent, name))
+        }
+    }
+    out.sort()
+    if out.len() > limit { out.truncate(limit) }
+    out
+}
+
+priv fn head_of_session(path: str) -> Option<(str, str, str)> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let lines: Vec<str> = std.text.split(text, "\n")
+    let id: str = ""
+    let cwd: str = ""
+    let title: str = ""
+    let n: u64 = std.num.min<u64>(lines.len(), 200u64)
+    for i in 0..n {
+        let line: str = std.text.trim(lines[i].clone())
+        if line.len() == 0u64 { continue }
+        let v_opt: Option<std.json.Value> = parse(line)
+        let .Some(v) = v_opt else { continue }
+        if (field_str(v, "type") ?? "") == "session" {
+            match field(v, "meta") {
+                .Some(meta) => {
+                    if id.len() == 0u64 { id = field_str(meta, "id") ?? "" }
+                    if cwd.len() == 0u64 { cwd = field_str(meta, "cwd") ?? "" }
+                },
+                .None => (),
+            }
+        }
+        if (field_str(v, "type") ?? "") == "message" {
+            match field(v, "message") {
+                .Some(m) => {
+                    let role: str = field_str(m, "role") ?? ""
+                    let content: str = field_str(m, "content") ?? ""
+                    if role == "user" && !content.starts_with("[kinoko]") {
+                        let first: str = std.text.split(content, "\n").get(0u64) ?? ""
+                        title = if first.len() > 100u64 { first[0..100u64].clone() } else { first }
+                        break
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    if cwd.len() == 0u64 { return .None }
+    .Some((id, cwd, title))
+}
+
+priv fn is_throwaway(cwd: str) -> bool {
+    cwd == "/tmp" || cwd.starts_with("/tmp/") || cwd == "/var/tmp" || cwd.starts_with("/var/tmp/")
+}
+
+pub fn projects(sessions_dir: str, limit: u64 = 20u64, per_project: u64 = 8u64) -> Vec<ProjectSummary>
+    needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(sessions_dir)?
+    } catch {
+        std.sys.IoError { .. } => return Vec.new<ProjectSummary>(),
+    }
+    let out: Vec<ProjectSummary> = []
+    for dir in entries {
+        if !(dir.kind is std.sys.FileKind.Dir) { continue }
+        let project_dir: str = std.path.join(sessions_dir, dir.name)
+        let files: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(project_dir)?
+        } catch {
+            std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+        }
+        let session_list: Vec<SessionSummary> = []
+        let cwd: str = ""
+        let updated: u64 = 0u64
+        // Collect .jsonl files with mtime newest first (insertion sort, small lists).
+        let paths: Vec<str> = []
+        let mtimes: Vec<u64> = []
+        for f in files {
+            if !(f.kind is std.sys.FileKind.File) { continue }
+            if !f.name.ends_with(".jsonl") { continue }
+            let p: str = std.path.join(project_dir, f.name)
+            let m: u64 = try {
+                let st: std.sys.Stat = std.sys.Fs.stat(p)?
+                st.modified.ns.to_u64() / 1_000_000u64
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+            paths.push(p)
+            mtimes.push(m)
+        }
+        let n: u64 = paths.len()
+        for i in 0..n {
+            for j in 0..(n - 1u64) {
+                if mtimes[j] < mtimes[j + 1u64] {
+                    mtimes.swap(j, j + 1u64)
+                    paths.swap(j, j + 1u64)
+                }
+            }
+        }
+        let take: u64 = std.num.min<u64>(per_project, n)
+        for i in 0..take {
+            let p: str = paths[i].clone()
+            let m: u64 = mtimes[i]
+            match head_of_session(p) {
+                .Some((sid, scwd, title)) => {
+                    if cwd.len() == 0u64 { cwd = scwd }
+                    if updated == 0u64 { updated = m }
+                    if sid.len() > 0u64 && title.len() > 0u64 {
+                        session_list.push(SessionSummary { id: sid, title, updated: m })
+                    }
+                },
+                .None => (),
+            }
+        }
+        if cwd.len() == 0u64 || is_throwaway(cwd) { continue }
+        let exists: bool = try {
+            let st: std.sys.Stat = std.sys.Fs.stat(cwd)?
+            st.kind is std.sys.FileKind.Dir
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists { continue }
+        out.push(ProjectSummary { cwd: cwd.clone(), name: base_name(cwd), updated, sessions: session_list })
+    }
+    // Sort by updated desc.
+    let m: u64 = out.len()
+    for i in 0..m {
+        for j in 0..(m - 1u64) {
+            if out[j].updated < out[j + 1u64].updated { out.swap(j, j + 1u64) }
+        }
+    }
+    if out.len() > limit { out.truncate(limit) }
+    out
+}
+
+pub fn projects_json(sessions_dir: str) -> std.json.Value needs { std.sys.Fs } {
+    let arr: std.json.Value = jarr()
+    for p in projects(sessions_dir) {
+        let o: std.json.ObjectBuilder = jobj()
+        o.push("cwd", jstr(p.cwd))
+        o.push("name", jstr(p.name))
+        o.push("updated", ju64(p.updated))
+        let sarr: std.json.Value = jarr()
+        for s in p.sessions {
+            let so: std.json.ObjectBuilder = jobj()
+            so.push("id", jstr(s.id))
+            so.push("title", jstr(s.title))
+            so.push("updated", ju64(s.updated))
+            jpush(mut sarr, so.finish())
+        }
+        o.push("sessions", sarr)
+        jpush(mut arr, o.finish())
+    }
+    arr
+}
+
+pub fn folders_json(folders_paths: Vec<str>) -> std.json.Value {
+    let arr: std.json.Value = jarr()
+    for f in folders_paths { jpush(mut arr, jstr(f)) }
+    arr
+}

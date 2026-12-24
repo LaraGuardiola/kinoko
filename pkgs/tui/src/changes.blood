@@ -1,0 +1,155 @@
+/// Working tree changes for the side panel: parse git numstat and read git asynchronously-ish.
+namespace tui
+
+pub fn parse_numstat(out: str) -> Vec<FileChange> {
+    let out_list: Vec<FileChange> = []
+    let lines: Vec<str> = out.split("\n")
+    for line in lines {
+        if line.len == 0u64 { continue }
+        let parts: Vec<str> = line.split("\t")
+        if parts.len() < 3u64 { continue }
+        let added_raw: str = parts[0].clone()
+        let removed_raw: str = parts[1].clone()
+        let path: str = std.text.join(parts.slice(2u64, parts.len()), "\t")
+        if path == "" { continue }
+        if added_raw == "-" {
+            out_list.push(FileChange { path, added: 0u64, removed: 0u64, binary: true, fresh: false })
+        } else {
+            let added: u64 = std.num.parse_u64(added_raw) ?? 0u64
+            let removed: u64 = std.num.parse_u64(removed_raw) ?? 0u64
+            out_list.push(FileChange { path, added, removed, binary: false, fresh: false })
+        }
+    }
+    out_list
+}
+
+fn git_run(args: Vec<str>, cwd: str) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("git")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.quotepath=off")
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    std.sys.in_dir(mut cmd, cwd)
+    cmd.stderr = std.sys.Stream.Null
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.timeout_ns = 10_000_000_000u64
+    let res: Option<std.sys.Output> = try { .Some(std.sys.Process.run(cmd)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.sys.Nonzero { .. } => .None,
+    }
+    match res {
+        .None => .None,
+        .Some(out) => {
+            if out.status is std.sys.Exit.Code { code } && code == 0u8 { .Some(out.stdout.clone()) }
+            else { .None }
+        },
+    }
+}
+
+fn lines_count_file(path: str) -> Option<(u64, bool)> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match st {
+        .None => .None,
+        .Some(meta) => {
+            if meta.len > 1_000_000u64 { return .None }
+            let data_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match data_opt {
+                .None => .None,
+                .Some(bytes) => {
+                    for b in bytes { if b == 0u8 { return .None } }
+                    let text: str = std.text.from_utf8_lossy(bytes.view_of())
+                    if text == "" { return .Some((0u64, false)) }
+                    let n: u64 = 0u64
+                    for i in 0..text.len { if text.byte(i) == 10u8 { n += 1u64 } }
+                    if !text.ends_with("\n") { n += 1u64 }
+                    .Some((n, false))
+                },
+            }
+        },
+    }
+}
+
+fn merge_changes(lists: Vec<Vec<FileChange>>) -> Vec<FileChange> {
+    let out_list: Vec<FileChange> = []
+    for list in lists {
+        for ch in list {
+            let idx: i64 = -1i64
+            for i in 0..out_list.len() { if out_list[i].path == ch.path { idx = i.to_i64(); break } }
+            if idx < 0i64 {
+                out_list.push(ch.clone())
+            } else {
+                let at: u64 = idx.to_u64()
+                let cur: FileChange = out_list[at].clone()
+                out_list[at] = FileChange { path: cur.path.clone(), added: cur.added + ch.added, removed: cur.removed + ch.removed, binary: cur.binary || ch.binary, fresh: cur.fresh || ch.fresh }
+            }
+        }
+    }
+    out_list
+}
+
+pub fn git_changes(cwd: str) -> Option<TreeState> needs { std.sys.Process, std.sys.Fs } {
+    let root_raw: Option<str> = git_run(["rev-parse", "--show-toplevel"], cwd)
+    let .Some(root_text) = root_raw else { return .None }
+    let root: str = std.text.trim(root_text)
+    if root == "" { return .None }
+    let head_opt: Option<str> = match git_run(["rev-parse", "--short", "HEAD"], root) {
+        .Some(h) => {
+            let t: str = std.text.trim(h)
+            if t.len > 0u64 { .Some(t) } else { .None }
+        },
+        .None => .None,
+    }
+    let tracked: Vec<FileChange> = match git_run(["diff", "HEAD", "--numstat", "--no-renames"], root) {
+        .Some(out) => parse_numstat(out),
+        .None => {
+            let staged: Vec<FileChange> = match git_run(["diff", "--cached", "--numstat", "--no-renames"], root) { .Some(o) => parse_numstat(o), .None => [] }
+            let unstaged: Vec<FileChange> = match git_run(["diff", "--numstat", "--no-renames"], root) { .Some(o) => parse_numstat(o), .None => [] }
+            merge_changes([staged, unstaged])
+        },
+    }
+    let mut_untracked: Vec<str> = match git_run(["ls-files", "--others", "--exclude-standard"], root) {
+        .Some(o) => {
+            let list: Vec<str> = []
+            for line in o.split("\n") { if line != "" { list.push(line.clone()) } }
+            list
+        },
+        .None => [],
+    }
+    let fresh: Vec<FileChange> = []
+    let root_base: str = root.clone()
+    for i in 0..mut_untracked.len() {
+        let path: str = std.mem.take(mut mut_untracked[i])
+        let full: str = std.path.join(root_base, path)
+        match lines_count_file(full) {
+            .Some((n, _)) => fresh.push(FileChange { path, added: n, removed: 0u64, binary: false, fresh: true }),
+            .None => fresh.push(FileChange { path, added: 0u64, removed: 0u64, binary: true, fresh: true }),
+        }
+    }
+    let all: Vec<FileChange> = []
+    for c in tracked { all.push(c.clone()) }
+    for c in fresh { all.push(c.clone()) }
+    let files: Vec<FileChange> = []
+    for c in all {
+        if c.path.starts_with(".kinoko/") || c.path.contains("/.kinoko/") { continue }
+        files.push(c.clone())
+    }
+    sort_paths(mut files)
+    .Some(TreeState { files, head: head_opt })
+}
+
+fn sort_paths(mut files: Vec<FileChange>) {
+    let i: u64 = 1u64
+    while i < files.len() {
+        let cur: FileChange = files[i].clone()
+        let j: u64 = i
+        while j > 0u64 && files[j - 1u64].path > cur.path {
+            files[j] = files[j - 1u64].clone()
+            j -= 1u64
+        }
+        files[j] = cur
+        i += 1u64
+    }
+}

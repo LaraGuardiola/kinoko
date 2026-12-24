@@ -1,0 +1,8 @@
+/// The shipped Blood example extension: registers tool `hello` and command `/hello` over the
+/// Kinoko JSONL extension protocol.
+Package {
+    name: "ext_hello"
+    src: "."
+    entry: "hello_ext.main"
+    caps: [.Stdio]
+}

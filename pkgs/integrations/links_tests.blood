@@ -1,0 +1,18 @@
+namespace integrations.links
+
+test "pairing links percent-encode url and code and carry optional LAN pin" {
+    let basic: str = pair_link("https://host.ts.net:8443", "abc", .None, .None)
+    assert basic == "kinoko://pair?u=https%3A%2F%2Fhost.ts.net%3A8443&c=abc"
+    let lan: str = pair_link("https://host.ts.net:8443", "abc", .Some("https://192.168.1.42:8443"), .Some("fp_abc-123"))
+    assert lan == "kinoko://pair?u=https%3A%2F%2Fhost.ts.net%3A8443&c=abc&l=https%3A%2F%2F192.168.1.42%3A8443&f=fp_abc-123"
+    // Without both LAN pieces absent, l/f are omitted.
+    let half: str = pair_link("https://h", "c", .Some("https://l"), .None)
+    assert half == "kinoko://pair?u=https%3A%2F%2Fh&c=c"
+}
+
+test "lab link and public URL omit port 443" {
+    assert lab_link("http://127.0.0.1:7878", "code_1") == "http://127.0.0.1:7878/lab?c=code_1"
+    assert public_url("m.ts.net", 443u16) == "https://m.ts.net"
+    assert public_url("m.ts.net", 8443u16) == "https://m.ts.net:8443"
+    assert encode("a b/c?d=e&f") == "a%20b%2Fc%3Fd%3De%26f"
+}

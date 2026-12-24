@@ -1,0 +1,333 @@
+/// Out-of-process Blood extension protocol host side.
+///
+/// A Blood extension is an executable implementing JSON Lines over stdin/stdout:
+///   host -> ext: one request object {"protocol":1,"op":"register"|"hook"|"tool"|"command"|
+///                "renderer"|"key","name":...,"session":..., ...}
+///   ext -> host: zero or more action requests {"type":"action","id":N,"op":"send"|"status"|"log",...}
+///                each answered on ext stdin with {"type":"action_result","id":N,"ok":...}
+///   ext -> host: exactly one final {"type":"response","ok":bool,"result":..., "error":...}
+/// Requests/actions are single-line JSON. The extension process is per request (stateless across
+/// calls); the host supplies the current session in every request so handlers can use it.
+namespace kinoko;
+
+pub const EXT_PROTOCOL_VERSION: u64 = 1u64;
+pub const EXT_DEFAULT_TIMEOUT_MS: u64 = 10_000u64;
+const EXT_READ_SLICE_NS: u64 = 20_000_000u64;
+
+/// The host operations an extension may call synchronously from its handler actions.
+/// Provide a layer (TUI/serve/RPC attaches its implementation; tests use a recorder;
+/// ExtUiHost.None makes send return false and status do nothing).
+pub shareable service ExtUiHost {
+    fn send(text: str, as_mode: str) -> bool;
+    fn status(text: Option<str>);
+    /// Starts a shell command as a background job (None where jobs are unavailable or refused).
+    fn background(command: str, cwd: str) -> Option<core.BackgroundJob>;
+}
+
+pub layer ExtUiHost.None: ExtUiHost {
+    fn send(text: str, as_mode: str) -> bool {
+        let _ = text
+        let _ = as_mode
+        false
+    }
+    fn status(text: Option<str>) {
+        let _ = text
+    }
+    fn background(command: str, cwd: str) -> Option<core.BackgroundJob> {
+        let _ = command
+        let _ = cwd
+        Option.None
+    }
+}
+
+pub struct ExtProgram {
+    pub program: str,
+    pub args: Vec<str>,
+}
+
+pub struct PluginResult {
+    pub ok: bool,
+    pub responded: bool,
+    pub result: std.json.Value,
+    pub error: str,
+    pub logs: Vec<str>,
+}
+
+fn plugin_fail(error: str, logs: Vec<str>) -> PluginResult {
+    PluginResult { ok: false, responded: false, result: .Null, error: error.clone(), logs: logs.clone() }
+}
+
+fn take_line(mut pending: std.bytes.Bytes) -> Option<str> {
+    let view: [u8] = pending.view_of()
+    let nl: u64 = std.bytes.find_byte(view, 0u64, view.len, 10u8)
+    if nl >= view.len { return Option.None }
+    let line: str = std.text.from_utf8_lossy(view[0u64..nl])
+    let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    if nl + 1u64 < view.len { rest.push_bytes(view[nl + 1u64..view.len]) }
+    pending.clear()
+    pending.push_bytes(rest.view_of())
+    Option.Some { value: line }
+}
+
+fn action_result_json(action: std.json.Value, ok: bool, error: str) -> std.json.Value {
+    action_result_value(action, ok, error, .Null)
+}
+
+fn action_result_value(action: std.json.Value, ok: bool, error: str, result: std.json.Value) -> std.json.Value {
+    let b: std.json.ObjectBuilder = core.jsonx.builder()
+    b.push("type", core.jsonx.str_value("action_result"))
+    b.push("id", core.jsonx.object_get(action, "id") ?? core.jsonx.null_value())
+    b.push("ok", core.jsonx.bool_value(ok))
+    if error.len > 0u64 { b.push("error", core.jsonx.str_value(error)) }
+    if !result.is_null() { b.push("result", result) }
+    b.finish()
+}
+
+/// Spawns the extension executable for one request and runs the JSONL action/response loop.
+/// Cancellation aborts the process group promptly; timeout_ms == 0 means no deadline.
+priv fn run_plugin(
+    program: str,
+    program_args: Vec<str>,
+    request: std.json.Value,
+    timeout_ms: u64,
+    cancel: Option<std.tasks.CancelToken>,
+) -> PluginResult needs { std.sys.Process, std.tasks.Tasks, ExtUiHost } {
+    let logs: Vec<str> = Vec.new()
+    if program.len == 0u64 { return plugin_fail("empty extension program", logs) }
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in program_args { std.sys.arg(mut cmd, a.clone()) }
+    let timeout_ns: u64 = timeout_ms * 1_000_000u64
+    if timeout_ms > 0u64 { std.sys.timeout(mut cmd, timeout_ns) }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let where: str = if path.len > 0u64 { ": ${path}" } else { "" }
+            return plugin_fail("could not start extension: ${kind.message()}${where}", logs)
+        },
+    }
+    let req_text: str = core.jsonx.stringify(request)
+    let wire: std.bytes.Bytes = std.bytes.Bytes.with_capacity(req_text.len + 1u64)
+    wire.push_str(req_text)
+    wire.push_byte(10u8)
+    let write_ok: bool = try {
+        child.write_all(wire.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !write_ok {
+        child.abort()
+        return plugin_fail("could not write request to extension", logs)
+    }
+
+    let start_ns: u64 = std.perf.now_ns()
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let response: std.json.Value = .Null
+    let response_ok: bool = false
+    let response_error: str = ""
+    let got_response: bool = false
+    let error: str = ""
+    let timed_out: bool = false
+    let aborted: bool = false
+    let has_deadline: bool = timeout_ms > 0u64
+
+    while !got_response && error.len == 0u64 && !timed_out && !aborted {
+        match cancel {
+            .Some(tok) => if std.tasks.CancelToken.is_cancelled(tok) { aborted = true; break },
+            .None => (),
+        }
+        let now: u64 = std.perf.now_ns()
+        if has_deadline && now - start_ns >= timeout_ns { timed_out = true; break }
+        let step_ns: u64 = if has_deadline {
+            let rem: u64 = timeout_ns - (now - start_ns)
+            if rem < EXT_READ_SLICE_NS { rem } else { EXT_READ_SLICE_NS }
+        } else { EXT_READ_SLICE_NS }
+        chunk.clear()
+        let rr: std.Result<u64, std.sys.IoError> = try {
+            std.Result.Ok { value: child.read_stdout_within(mut chunk, step_ns)? }
+        } catch {
+            e => std.Result.Err { error: e },
+        }
+        match rr {
+            .Ok { value: n } => {
+                if n == 0u64 { break }
+                pending.push_bytes(chunk.view_of())
+                let more_lines: bool = true
+                while more_lines && !got_response && error.len == 0u64 {
+                    let line_opt: Option<str> = take_line(mut pending)
+                    let line: str = match line_opt {
+                        .Some(v) => v,
+                        .None => { more_lines = false; continue },
+                    }
+                    let parsed: Option<std.json.Value> = try {
+                        Option.Some { value: std.json.Value.parse(line)? }
+                    } catch {
+                        std.json.Bad { .. } => Option.None {},
+                    }
+                    let msg: std.json.Value = match parsed {
+                        .Some(v) => v,
+                        .None => continue,
+                    }
+                    let kind: str = core.jsonx.object_get_str(msg, "type") ?? ""
+                    if kind == "action" {
+                        let op: str = core.jsonx.object_get_str(msg, "op") ?? ""
+                        let ok: bool = true
+                        let mut_err: str = ""
+                        let mut_bg: std.json.Value = .Null
+                        if op == "send" {
+                            let text: str = core.jsonx.object_get_str(msg, "text") ?? ""
+                            let as_mode: str = core.jsonx.object_get_str(msg, "as") ?? "prompt"
+                            let sent: bool = ExtUiHost.send(text, as_mode)
+                            let ack: std.json.Value = action_result_json(msg, sent, "")
+                            let body: str = core.jsonx.stringify(ack)
+                            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len + 1u64)
+                            b.push_str(body)
+                            b.push_byte(10u8)
+                            let w_ok: bool = try { child.write_all(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                            if !w_ok { error = "could not write action result to extension"; break }
+                            continue
+                        } else if op == "status" {
+                            let text_opt: Option<str> = match core.jsonx.object_get(msg, "text") {
+                                .Some(v) => v.as_str(),
+                                .None => Option.None,
+                            }
+                            ExtUiHost.status(text_opt)
+                        } else if op == "log" {
+                            if core.jsonx.object_get_str(msg, "text") is .Some(text) { logs.push(text) }
+                        } else if op == "background" {
+                            let command: str = core.jsonx.object_get_str(msg, "command") ?? ""
+                            let cwd: str = core.jsonx.object_get_str(msg, "cwd") ?? ""
+                            match ExtUiHost.background(command, cwd) {
+                                .Some(job) => {
+                                    let rb: std.json.ObjectBuilder = core.jsonx.builder()
+                                    rb.push("id", core.jsonx.u64_value(job.id))
+                                    rb.push("pid", core.jsonx.u64_value(job.pid.to_u64()))
+                                    rb.push("log", core.jsonx.str_value(job.log))
+                                    mut_bg = rb.finish()
+                                },
+                                .None => { ok = false; mut_err = "background jobs are not available here" },
+                            }
+                        } else {
+                            ok = false
+                            mut_err = "unknown action: ${op}"
+                        }
+                        let ack: std.json.Value = action_result_value(msg, ok, mut_err.clone(), mut_bg.clone())
+                        let body: str = core.jsonx.stringify(ack)
+                        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len + 1u64)
+                        b.push_str(body)
+                        b.push_byte(10u8)
+                        let w_ok: bool = try { child.write_all(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                        if !w_ok { error = "could not write action result to extension"; break }
+                    } else if kind == "response" {
+                        response_ok = core.jsonx.object_get_bool(msg, "ok") ?? false
+                        response = core.jsonx.object_get(msg, "result") ?? .Null
+                        response_error = core.jsonx.object_get_str(msg, "error") ?? ""
+                        got_response = true
+                    }
+                }
+            },
+            .Err { error: e } => match e.kind {
+                std.sys.IoKind.TimedOut => {
+                    if has_deadline && std.perf.now_ns() - start_ns >= timeout_ns { timed_out = true } else { continue }
+                },
+                std.sys.IoKind.Other { code } => if code == std.os.EINTR { continue } else { error = e.kind.message() },
+                _ => error = e.kind.message(),
+            },
+        }
+    }
+
+    if got_response && error.len == 0u64 {
+        let _closed: Option<std.sys.Output> = try { Option.Some { value: child.close()? } } catch { std.sys.IoError { .. } => Option.None }
+        return PluginResult { ok: response_ok, responded: true, result: response, error: response_error, logs }
+    }
+    if aborted {
+        child.abort()
+        return plugin_fail("Aborted by user", logs)
+    }
+    if timed_out {
+        child.abort()
+        return plugin_fail("timed out after ${timeout_ms}ms", logs)
+    }
+    child.abort()
+    if error.len == 0u64 { error = "extension exited without a response" }
+    plugin_fail(error, logs)
+}
+
+pub fn tool_spec_to_json(t: core.ToolSpec) -> std.json.Value {
+    let b: std.json.ObjectBuilder = core.jsonx.builder()
+    b.push("name", core.jsonx.str_value(t.name))
+    b.push("description", core.jsonx.str_value(t.description))
+    b.push("schema", t.schema)
+    b.finish()
+}
+
+pub fn tool_spec_from_json(v: std.json.Value) -> Option<core.ToolSpec> {
+    let .Some(name) = core.jsonx.object_get_str(v, "name") else { return .None }
+    let description: str = core.jsonx.object_get_str(v, "description") ?? ""
+    let schema: std.json.Value = core.jsonx.object_get(v, "schema") ?? .Null
+    Option.Some(core.ToolSpec { name, description, schema })
+}
+
+pub fn provider_request_to_json(req: core.ProviderRequest) -> std.json.Value {
+    let b: std.json.ObjectBuilder = core.jsonx.builder()
+    b.push("model", core.jsonx.str_value(req.model))
+    b.push("system", core.jsonx.str_value(req.system))
+    let msgs: std.json.Value = core.jsonx.array()
+    for m in req.messages { let _ = core.jsonx.push_item(mut msgs, core.message_to_json(m)) }
+    b.push("messages", msgs)
+    let tools_arr: std.json.Value = core.jsonx.array()
+    for t in req.tools { let _ = core.jsonx.push_item(mut tools_arr, tool_spec_to_json(t)) }
+    b.push("tools", tools_arr)
+    match req.effort {
+        .Some(v) => b.push("effort", core.jsonx.str_value(v)),
+        .None => b.push("effort", core.jsonx.null_value()),
+    }
+    match req.budget {
+        .Some(v) => b.push("budget", core.jsonx.i64_value(v)),
+        .None => b.push("budget", core.jsonx.null_value()),
+    }
+    b.finish()
+}
+
+pub fn apply_provider_request_result(mut req: core.ProviderRequest, v: std.json.Value) {
+    if !v.is_object() { return }
+    if core.jsonx.object_get_str(v, "model") is .Some(m) { req.model = m }
+    if core.jsonx.object_get_str(v, "system") is .Some(s) { req.system = s }
+    if core.jsonx.object_get(v, "messages") is .Some(mv) {
+        if core.jsonx.array_elems(mv) is .Some(items) {
+            let out: Vec<core.Message> = Vec.new()
+            let valid: bool = true
+            for item in items {
+                if core.message_from_json(item) is .Some(m) { out.push(m) } else { valid = false }
+            }
+            if valid { req.messages = out }
+        }
+    }
+    if core.jsonx.object_get(v, "tools") is .Some(tv) {
+        if core.jsonx.array_elems(tv) is .Some(items) {
+            let out: Vec<core.ToolSpec> = Vec.new()
+            let valid: bool = true
+            for item in items {
+                if tool_spec_from_json(item) is .Some(t) { out.push(t) } else { valid = false }
+            }
+            if valid { req.tools = out }
+        }
+    }
+    match core.jsonx.object_get(v, "effort") {
+        .Some(ev) => if ev.is_null() { req.effort = .None } else if ev.as_str() is .Some(s) { req.effort = .Some(s) },
+        .None => (),
+    }
+    match core.jsonx.object_get(v, "budget") {
+        .Some(bv) => if bv.is_null() { req.budget = .None } else if bv.as_i64() is .Some(n) { req.budget = .Some(n) },
+        .None => (),
+    }
+}

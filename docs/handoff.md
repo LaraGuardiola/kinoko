@@ -1,11 +1,17 @@
 # Handoff: where kinoko stands, and what comes next
 
+Updated 2026-12-23: **Kinoko is now written in Blood** on branch `feat/written-in-blood`
+(workspace `workspace.blood`, packages under `pkgs/`, root CLI `src/main.blood`, Blood binary
+`kinoko-out/kinoko`). The Kino/TypeScript sources, tests and configs were removed; the post-quantum
+KinokoDB (`ML-KEM-768` + X25519 hybrid, encrypted `KBDB` container) and the native Blood extension
+protocol replace the Kino pieces. Old notes below are historical.
+
 Written 2026-10-14, at v0.3.0; updated 2026-10-15 at v0.4.0, for a new context picking the work up cold. Read this, then
 AGENTS.md (the rules), then the last entries of docs/PROGRESS.md (what each branch did and did NOT do).
 
 ## The project in one paragraph
 
-kinoko is a small coding-agent harness (TUI, print and rpc modes) on Kino and strict TypeScript,
+kinoko is a small coding-agent harness (TUI, print and rpc modes) written in Blood,
 zero runtime dependencies. Six core tools; everything else is an extension. `kinoko serve` is a hub
 that runs agents for the Android app (kinoko-android) over a WebSocket, through Tailscale away
 from home or the LAN at home. The owner uses it daily with local models (llama.cpp on this
@@ -34,10 +40,10 @@ Each repo has its own AGENTS.md. kinoko-android: `./gradlew testDebugUnitTest as
   kinoko (the model runs whatever is in it); instructions go in `how`. Pin writes with
   `if_version`; they often mark rows done themselves, so read before writing.
 - **Talk to them in Spanish**, short and concrete; code, commits and docs in English.
-- After every runtime change: `kino run check` (must exit 0; do not pipe it through `tail`, that
-  hides failures), an entry in docs/PROGRESS.md, and
-  `kino run build && install -m 755 kinoko-out/kinoko ~/.local/bin/kinoko` (the `kinoko` on this
-  machine is that binary). A running `kinoko serve` keeps the old binary until restarted: say so.
+- After every runtime change: `blood check && blood lint && blood test --engine native --release`
+  (must all pass; lint must exit 0 with zero warnings), an entry in docs/PROGRESS.md, and
+  `blood build kinoko.main -o kinoko-out/kinoko && install -m 755 kinoko-out/kinoko ~/.local/bin/kinoko`
+  (the `kinoko` on this machine is that binary). A running `kinoko serve` keeps the old binary until restarted: say so.
 - Releases are cut when they ask ("crea la 0.x.y"): bump package.json, a CHANGELOG section,
   branch `release/vX.Y.Z`, merge, tag, push the tag, watch the workflow with `gh run watch`.
 

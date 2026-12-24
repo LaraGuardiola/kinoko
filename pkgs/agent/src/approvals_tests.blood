@@ -1,0 +1,312 @@
+namespace agent
+
+priv layer ExtAsk: Extensions {
+    fn session_start(cwd: str, model: str, mode: str) { let _ = cwd; let _ = model; let _ = mode }
+    fn context(messages: Vec<core.Message>) -> Vec<core.Message> { messages.clone() }
+    fn before_provider_request(mut request: core.ProviderRequest) { let _ = request }
+    fn before_tool(call: core.ToolCall, cancel: std.tasks.CancelToken) -> ExtToolGate {
+        let _ = cancel
+        let cmd: str = core.jsonx.object_get_str(call.args, "command") ?? ""
+        if cmd.starts_with("sudo") {
+            return ExtToolGate { call: call.clone(), decision: core.GateDecision.Ask, reason: .Some("sudo needs confirmation"), by: .Some("ext") }
+        }
+        ExtToolGate { call: call.clone() }
+    }
+    fn tool_result(name: str, output: str) -> str { let _ = name; output.clone() }
+    fn turn_end(message: core.Message) { let _ = message }
+    fn compact(before: u64, after: u64) { let _ = before; let _ = after }
+    fn run_end(result: core.RunResult) { let _ = result }
+    fn agent_event(event: core.AgentEvent) { let _ = event }
+    fn interrupt() {}
+}
+
+priv layer ExtBlock: Extensions {
+    fn session_start(cwd: str, model: str, mode: str) { let _ = cwd; let _ = model; let _ = mode }
+    fn context(messages: Vec<core.Message>) -> Vec<core.Message> { messages.clone() }
+    fn before_provider_request(mut request: core.ProviderRequest) { let _ = request }
+    fn before_tool(call: core.ToolCall, cancel: std.tasks.CancelToken) -> ExtToolGate {
+        let _ = cancel
+        ExtToolGate { call: call.clone(), decision: core.GateDecision.Block, reason: .Some("hardline"), by: .Some("hardline") }
+    }
+    fn tool_result(name: str, output: str) -> str { let _ = name; output.clone() }
+    fn turn_end(message: core.Message) { let _ = message }
+    fn compact(before: u64, after: u64) { let _ = before; let _ = after }
+    fn run_end(result: core.RunResult) { let _ = result }
+    fn agent_event(event: core.AgentEvent) { let _ = event }
+    fn interrupt() {}
+}
+
+priv fn wait_approval_id(a: std.sync.Shared<std.sync.Mutex<AgentState>>, nth: u64) -> str needs { std.tasks.Tasks } {
+    while true {
+        let events: Vec<core.AgentEvent> = events_snapshot(a)
+        let ids: Vec<str> = []
+        for ev in events {
+            match ev {
+                core.AgentEvent.ApprovalRequest { id, .. } => ids.push(id.clone()),
+                _ => (),
+            }
+        }
+        if ids.len() > nth { return ids.get_cloned(nth) ?? "" }
+        let _ = pause_ms(2u64)
+    }
+    ""
+}
+
+priv fn approval_events(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> Vec<(str, bool, str)> {
+    let events: Vec<core.AgentEvent> = events_snapshot(a)
+    let out: Vec<(str, bool, str)> = []
+    for ev in events {
+        match ev {
+            core.AgentEvent.ApprovalEnd { id, allow, by } => out.push((id.clone(), allow, core.approval_by_name(by))),
+            _ => (),
+        }
+    }
+    out
+}
+
+test "allow runs the tool; request names call and reason; first answer wins" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, ExtAsk, TestLog.Mem, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        FakeCtl.script([call_turn("bash", obj1("command", "sudo ls"), "c1"), answer_turn("done")])
+        let result: core.RunResult = scope {
+            let driver = fork {
+                let owned = std.sync.Shared.share(a)
+                let id: str = wait_approval_id(owned, 0u64)
+                let first: bool = approve(owned, id, true, ApproveOptions { by: .Some(core.ApprovalBy.App), remember: false })
+                let second: bool = approve(owned, id, false, ApproveOptions {})
+                if first && !second { TestLog.push("ok") } else { TestLog.push("bad") }
+                std.sync.Shared.release_mutex(move owned)
+            }
+            let r_res: Result<core.RunResult, AgentError> = try {
+                Result<core.RunResult, AgentError>.Ok(prompt(a, "go", [])?)
+            } catch {
+                e => Result<core.RunResult, AgentError>.Err(e)
+            }
+            let _: () = std.tasks.Task.join_ok(move driver)
+            r_res?
+        }
+        assert result.reason is core.RunReason.Done
+        assert (TestLog.take().get_cloned(0u64) ?? "") == "ok"
+        assert FakeCtl.tool_calls().len() == 1u64
+        let events: Vec<core.AgentEvent> = events_snapshot(a)
+        let ask: Option<core.AgentEvent> = .None
+        for ev in events {
+            match ev {
+                core.AgentEvent.ApprovalRequest { id: _, call, reason } => {
+                    assert reason == "sudo needs confirmation"
+                    assert core.jsonx.object_get_str(call.args, "command") == .Some("sudo ls")
+                    ask = .Some(core.AgentEvent.ApprovalRequest { id: "x", call: call.clone(), reason: reason.clone() })
+                },
+                _ => (),
+            }
+        }
+        assert ask is .Some(_)
+        let ends: Vec<(str, bool, str)> = approval_events(a)
+        assert ends.len() == 1u64
+        assert (ends.get_cloned(0u64) ?? ("", false, "")).1
+        assert (ends.get_cloned(0u64) ?? ("", false, "")).2 == "app"
+    }
+}
+
+test "deny gives an ERROR result and the tool never runs" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, ExtAsk, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([call_turn("bash", obj1("command", "sudo rm x"), "c1"), answer_turn("done")])
+        let _: core.RunResult = scope {
+            let driver = fork {
+                let owned = std.sync.Shared.share(a)
+                let id: str = wait_approval_id(owned, 0u64)
+                let _ = approve(owned, id, false, ApproveOptions {})
+                std.sync.Shared.release_mutex(move owned)
+            }
+            let r_res: Result<core.RunResult, AgentError> = try {
+                Result<core.RunResult, AgentError>.Ok(prompt(a, "go", [])?)
+            } catch {
+                e => Result<core.RunResult, AgentError>.Err(e)
+            }
+            let _: () = std.tasks.Task.join_ok(move driver)
+            r_res?
+        }
+        assert FakeCtl.tool_calls().len() == 0u64
+        assert (tool_texts(a).get_cloned(0u64) ?? "") == "ERROR: denied by the user: it did not run"
+    }
+}
+
+test "abort mid-wait denies within 100 ms with Aborted by user" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, ExtAsk, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        FakeCtl.script([call_turn("bash", obj1("command", "sudo ls"), "c1")])
+        let at: u64 = now_ns()
+        let result: core.RunResult = scope {
+            let driver = fork {
+                let owned = std.sync.Shared.share(a)
+                let _id: str = wait_approval_id(owned, 0u64)
+                abort(owned)
+                std.sync.Shared.release_mutex(move owned)
+            }
+            let r_res: Result<core.RunResult, AgentError> = try {
+                Result<core.RunResult, AgentError>.Ok(prompt(a, "go", [])?)
+            } catch {
+                e => Result<core.RunResult, AgentError>.Err(e)
+            }
+            let _: () = std.tasks.Task.join_ok(move driver)
+            r_res?
+        }
+        assert result.reason is core.RunReason.Aborted
+        assert now_ns() - at < 100_000_000u64
+        assert FakeCtl.tool_calls().len() == 0u64
+        assert (tool_texts(a).get_cloned(0u64) ?? "") == "Aborted by user"
+        let ends: Vec<(str, bool, str)> = approval_events(a)
+        assert ends.len() == 1u64
+        assert !(ends.get_cloned(0u64) ?? ("", true, "")).1
+        assert (ends.get_cloned(0u64) ?? ("", false, "")).2 == "abort"
+    }
+}
+
+test "the timeout denies: 20 ms and 0 (nobody to ask)" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, ExtAsk, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts { approval_timeout_ms: 20u64 })
+        defer close_agent(move a)
+        let _ = take_events(a)
+        FakeCtl.script([call_turn("bash", obj1("command", "sudo ls"), "c1"), answer_turn("done")])
+        let _ = prompt(a, "go", [])?
+        assert (tool_texts(a).get_cloned(0u64) ?? "").starts_with("ERROR: denied")
+        let ends: Vec<(str, bool, str)> = approval_events(a)
+        assert ends.len() == 1u64
+        assert (ends.get_cloned(0u64) ?? ("", true, "")).2 == "timeout"
+    }
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, ExtAsk, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts { approval_timeout_ms: 0u64 })
+        defer close_agent(move a)
+        FakeCtl.script([call_turn("bash", obj1("command", "sudo ls"), "c1"), answer_turn("done")])
+        let _ = prompt(a, "go", [])?
+        assert FakeCtl.tool_calls().len() == 0u64
+    }
+}
+
+test "remember allows the same command for this session; restart forgets" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, ExtAsk, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        FakeCtl.script([
+            call_turn("bash", obj1("command", "sudo  ls"), "c1"),
+            call_turn("bash", obj1("command", "sudo ls"), "c2"),
+            call_turn("bash", obj1("command", "sudo pwd"), "c3"),
+            answer_turn("done"),
+        ])
+        let _: core.RunResult = scope {
+            let driver = fork {
+                let owned = std.sync.Shared.share(a)
+                let id0: str = wait_approval_id(owned, 0u64)
+                let _ = approve(owned, id0, true, ApproveOptions { remember: true })
+                let id1: str = wait_approval_id(owned, 1u64)
+                let _ = approve(owned, id1, true, ApproveOptions {})
+                std.sync.Shared.release_mutex(move owned)
+            }
+            let r_res: Result<core.RunResult, AgentError> = try {
+                Result<core.RunResult, AgentError>.Ok(prompt(a, "go", [])?)
+            } catch {
+                e => Result<core.RunResult, AgentError>.Err(e)
+            }
+            let _: () = std.tasks.Task.join_ok(move driver)
+            r_res?
+        }
+        assert FakeCtl.tool_calls().len() == 3u64
+        let events: Vec<core.AgentEvent> = events_snapshot(a)
+        let asks: u64 = 0u64
+        for ev in events {
+            if ev is core.AgentEvent.ApprovalRequest { asks += 1u64 }
+        }
+        assert asks == 2u64
+        restart(a, .None)?
+        FakeCtl.script([
+            call_turn("bash", obj1("command", "sudo ls"), "c4"),
+            answer_turn("done"),
+        ])
+        let _ = scope {
+            let driver = fork {
+                let owned = std.sync.Shared.share(a)
+                let id2: str = wait_approval_id(owned, 2u64)
+                let _ = approve(owned, id2, false, ApproveOptions {})
+                std.sync.Shared.release_mutex(move owned)
+            }
+            let r_res: Result<core.RunResult, AgentError> = try {
+                Result<core.RunResult, AgentError>.Ok(prompt(a, "again", [])?)
+            } catch {
+                e => Result<core.RunResult, AgentError>.Err(e)
+            }
+            let _: () = std.tasks.Task.join_ok(move driver)
+            r_res?
+        }
+        assert FakeCtl.tool_calls().len() == 0u64
+    }
+}
+
+test "every tool call ends with exactly one result whatever the answer" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, ExtAsk, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([
+            call_turn("bash", obj1("command", "sudo a"), "c1"),
+            call_turn("bash", obj1("command", "ls"), "c2"),
+            call_turn("bash", obj1("command", "sudo b"), "c3"),
+            answer_turn("done"),
+        ])
+        let _: core.RunResult = scope {
+            let driver = fork {
+                let owned = std.sync.Shared.share(a)
+                let id0: str = wait_approval_id(owned, 0u64)
+                let _ = approve(owned, id0, false, ApproveOptions {})
+                let id1: str = wait_approval_id(owned, 1u64)
+                let _ = approve(owned, id1, true, ApproveOptions {})
+                std.sync.Shared.release_mutex(move owned)
+            }
+            let r_res: Result<core.RunResult, AgentError> = try {
+                Result<core.RunResult, AgentError>.Ok(prompt(a, "go", [])?)
+            } catch {
+                e => Result<core.RunResult, AgentError>.Err(e)
+            }
+            let _: () = std.tasks.Task.join_ok(move driver)
+            r_res?
+        }
+        let ids: Vec<str> = tool_ids(a)
+        assert ids.len() == 3u64
+        assert (ids.get_cloned(0u64) ?? "") == "c1" && (ids.get_cloned(1u64) ?? "") == "c2" && (ids.get_cloned(2u64) ?? "") == "c3"
+        let results: Vec<str> = tool_texts(a)
+        assert results.len() == 3u64
+        assert (results.get_cloned(0u64) ?? "") == "ERROR: denied by the user: it did not run"
+        assert (results.get_cloned(1u64) ?? "") == "ran"
+        assert (results.get_cloned(2u64) ?? "") == "ran"
+    }
+}
+
+test "auto approve runs asks unasked; block still blocks" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, ExtAsk, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        set_auto_approve(a, true)
+        let _ = take_events(a)
+        FakeCtl.script([call_turn("bash", obj1("command", "sudo ls"), "c1"), answer_turn("done")])
+        let _ = prompt(a, "go", [])?
+        assert FakeCtl.tool_calls().len() == 1u64
+        let events: Vec<core.AgentEvent> = events_snapshot(a)
+        let asked: u64 = 0u64
+        for ev in events { if ev is core.AgentEvent.ApprovalRequest { asked += 1u64 } }
+        assert asked == 0u64
+    }
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, ExtBlock, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        set_auto_approve(a, true)
+        FakeCtl.script([call_turn("bash", obj1("command", "rm -rf /"), "c1"), answer_turn("done")])
+        let _ = prompt(a, "go", [])?
+        assert FakeCtl.tool_calls().len() == 0u64
+        assert (tool_texts(a).get_cloned(0u64) ?? "") == "hardline"
+    }
+}

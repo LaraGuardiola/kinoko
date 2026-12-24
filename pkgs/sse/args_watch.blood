@@ -1,0 +1,157 @@
+namespace sse
+
+// Port of kinoko/src/providers/partial-args.ts: which complete string fields of
+// a streaming tool call's JSON arguments have arrived so far.
+
+@derive(Copy)
+priv enum KeyStep {
+    NoMatch,
+    Incomplete,
+    KeyDone { end: u64 },
+}
+
+@derive(Copy)
+priv enum ColonStep {
+    NoMatch,
+    Incomplete,
+    ValueDone { start: u64, end: u64 },
+}
+
+priv enum PairStep {
+    NoMatch,
+    Incomplete,
+    Matched { key: str, value: Option<str>, end: u64 },
+}
+
+priv fn args_is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn args_is_word(b: u8) -> bool {
+    args_is_alpha(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn args_skip_ws(s: str, from: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i >= s.len() { break i }
+        let b: u8 = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            continue(i + 1u64)
+        }
+        break i
+    }
+}
+
+priv fn args_find_quote(s: str, from: u64) -> Option<u64> {
+    try {
+        Option.Some(std.text.find_from(s, "\"", from)?)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn args_parse_key(s: str, quote: u64) -> KeyStep {
+    let i: u64 = quote + 1u64
+    if i >= s.len() { return .Incomplete }
+    if !args_is_alpha(s.byte(i)) { return .NoMatch }
+    i = i + 1u64
+    loop {
+        if i >= s.len() { break .Incomplete }
+        let b: u8 = s.byte(i)
+        if b == 34u8 { break .KeyDone { end: i + 1u64 } }
+        if args_is_word(b) {
+            i = i + 1u64
+            continue
+        }
+        break .NoMatch
+    }
+}
+
+priv fn args_parse_after_key(s: str, from: u64) -> ColonStep {
+    let i: u64 = args_skip_ws(s, from)
+    if i >= s.len() { return .Incomplete }
+    if s.byte(i) != 58u8 { return .NoMatch }
+    i = args_skip_ws(s, i + 1u64)
+    if i >= s.len() { return .Incomplete }
+    if s.byte(i) != 34u8 { return .NoMatch }
+    let vstart: u64 = i
+    i = i + 1u64
+    loop {
+        if i >= s.len() { break .Incomplete }
+        let b: u8 = s.byte(i)
+        if b == 92u8 {
+            if i + 1u64 >= s.len() { break .Incomplete }
+            i = i + 2u64
+            continue
+        }
+        if b == 34u8 { break .ValueDone { start: vstart, end: i + 1u64 } }
+        i = i + 1u64
+    }
+}
+
+priv fn args_decode_str(raw: str) -> Option<str> {
+    try {
+        Option.Some(std.json.decode<str>(raw)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+priv fn args_parse_pair(s: str, from: u64) -> PairStep {
+    let scan: u64 = from
+    loop {
+        match args_find_quote(s, scan) {
+            .None => break .NoMatch,
+            .Some(quote) => match args_parse_key(s, quote) {
+                .NoMatch => { scan = quote + 1u64; continue }
+                .Incomplete => break .Incomplete,
+                .KeyDone { end } => match args_parse_after_key(s, end) {
+                    .NoMatch => { scan = quote + 1u64; continue }
+                    .Incomplete => break .Incomplete,
+                    .ValueDone { start, end: value_end } => {
+                        let key: str = s[quote + 1u64..end - 1u64].clone()
+                        let raw: str = s[start..value_end].clone()
+                        break .Matched { key, value: args_decode_str(raw), end: value_end }
+                    },
+                },
+            },
+        }
+    }
+}
+
+pub struct ArgsWatcher {
+    text: str,
+    from: u64,
+    fields: Map<str, str>,
+}
+
+pub fn ArgsWatcher.new() -> ArgsWatcher {
+    ArgsWatcher { text: "", from: 0u64, fields: Map.new<str, str>() }
+}
+
+pub fn ArgsWatcher.push(mut w: ArgsWatcher, piece: str) -> Option<Map<str, str>> {
+    w.text.push(piece)
+    if !piece.contains("\"") { return .None }
+    let found: bool = false
+    loop {
+        if w.from >= w.text.len() { break }
+        match args_parse_pair(w.text, w.from) {
+            .NoMatch => break,
+            .Incomplete => break,
+            .Matched { key, value, end } => {
+                w.from = end
+                match value {
+                    .Some(text) => {
+                        if !w.fields.contains(key) {
+                            w.fields.insert(key, text)
+                            found = true
+                        }
+                    },
+                    .None => (),
+                }
+                continue
+            },
+        }
+    }
+    if found { Option.Some(w.fields.clone()) } else { Option.None }
+}

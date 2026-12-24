@@ -1,0 +1,977 @@
+/// Headless App tests: prompts, streaming, tools, queue/interrupt, keys, menus, pages, side
+/// panel, approvals, replay, shell and models/thinking flows.
+namespace tui
+
+fn test_opts() -> TuiOptions {
+    TuiOptions {
+        cwd: "/tmp/project",
+        home: "/home/u",
+        model: "test-model",
+        endpoint: "http://127.0.0.1:8080/v1",
+        context_window: 1000u64,
+        thinking_label: "LOW · 2048",
+        thinking_name: .Some("low"),
+        place: "~/project (main)",
+        viewport_rows: .Some(23u64),
+        viewport_cols: .Some(80u64),
+        history: ["earlier prompt"],
+    }
+}
+
+fn drain(mut a: App) -> str {
+    let parts: Vec<str> = a.take_writes()
+    std.text.join(parts, "")
+}
+
+fn plain(text: str) -> str {
+    render.strip_ansi(text)
+}
+
+fn cmd_kind(cmd: TuiCommand) -> str {
+    match cmd {
+        .Prompt { .. } => "prompt",
+        .Steer { .. } => "steer",
+        .FollowUp { .. } => "followup",
+        .Abort => "abort",
+        .UnqueueLast => "unqueue_last",
+        .UnqueueAll => "unqueue_all",
+        .SendNow => "send_now",
+        .Approve { .. } => "approve",
+        .CompactNow => "compact",
+        .SetThinking { .. } => "set_thinking",
+        .Fork => "fork",
+        .NewSession { .. } => "new_session",
+        .LoadSession { .. } => "load_session",
+        .HandOver { .. } => "handover",
+        .Copy { .. } => "copy",
+        .RefreshPlace => "refresh_place",
+        .RefreshSide => "refresh_side",
+        .UseModel { .. } => "use_model",
+        .SaveModel { .. } => "save_model",
+        .RemoveModel { .. } => "remove_model",
+        .DefaultModel { .. } => "default_model",
+        .DiscoverModels { .. } => "discover",
+        .CatalogChange { .. } => "catalog",
+        .CatalogLoad { .. } => "catalog_load",
+        .LoadIntegrations => "load_integrations",
+        .ApplyProfile { .. } => "apply_profile",
+        .ExtensionKey { .. } => "extension_key",
+        .ExtensionInterrupt => "extension_interrupt",
+        .RunExtensionCommand { .. } => "run_extension",
+        .SaveHistory { .. } => "save_history",
+        .PasteImage => "paste_image",
+        .StopJob { .. } => "stop_job",
+        .TelegramToken { .. } => "telegram_token",
+        .TelegramToggle { .. } => "telegram_toggle",
+        .TelegramDisconnect => "telegram_disconnect",
+        .RequestFiles { .. } => "request_files",
+        .Quit => "quit",
+    }
+}
+
+fn kinds(cmds: Vec<TuiCommand>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in cmds { out.push(cmd_kind(c)) }
+    out
+}
+
+fn assistant_message(content: str, input: u64, output: u64, cache: u64) -> core.Message {
+    core.Message {
+        id: "m",
+        role: .Assistant,
+        content: content.clone(),
+        usage: .Some(core.Usage { input, output, cache_read: .Some(cache), cache_write: .None, cost: .None }),
+    }
+}
+
+test "resize re-renders assistant source and tool blocks at the new width" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        let tool: ToolView = ToolView {
+            id: .Some("t1"),
+            name: "bash",
+            args: "echo hi",
+            output: "tool-output-1234567890",
+        }
+        a.print_block_ex(.Tool, tool_block(tool.clone(), false, 82u64), .None, .Some("tool:t1"), .Some(tool))
+        a.print_source(.Assistant, "```python\nprint(\"hello world\")\n```", .None, .None)
+        assert a.transcript.len() == 2u64
+        assert a.transcript[0u64].source == ""
+        assert a.transcript[1u64].source.contains("print")
+        let _ = drain(mut a)
+        a.resize(140u64, 35u64)
+        let out: str = plain(drain(mut a))
+        assert out.len() > 0u64
+        assert a.transcript.len() == 2u64
+        assert a.print_width() > 78u64
+    }
+}
+
+test "submitted prompt and completed answer remain visible; commands and status follow" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        a.feed("show me\r")
+        assert a.running
+        let first: str = drain(mut a)
+        assert first.contains("${render.ANSI_USER}show me${render.ANSI_RESET}")
+        let cmds: Vec<TuiCommand> = a.take_commands()
+        assert kinds(cmds.clone()).contains("prompt")
+        let found_prompt: bool = false
+        for c in cmds {
+            match c {
+                .Prompt { text, images } => { assert text == "show me"; assert images.len() == 0u64; found_prompt = true },
+                _ => (),
+            }
+        }
+        assert found_prompt
+        a.on_event(core.AgentEvent.MessageDelta { delta: "here is the answer" })
+        a.render()
+        let mid: str = drain(mut a)
+        assert plain(mid).contains("here is the answer")
+        a.on_event(core.AgentEvent.MessageEnd { message: assistant_message("here is the answer", 1200u64, 40u64, 300u64) })
+        let end: str = drain(mut a)
+        assert plain(end).contains("here is the answer")
+        a.on_event(core.AgentEvent.RunEnd { reason: .Done, dropped: .None, detail: .None })
+        assert !a.running
+        let line: str = a.status_line()
+        assert line.starts_with("IDLE")
+        assert line.contains("test-model")
+        assert line.contains("1,240/1,000 tok 124%")
+        assert line.contains("↑ 1,200 ↓ 40")
+        assert line.contains("cache 25%")
+        let _ = a.take_commands()
+    }
+}
+
+test "streaming thinking, answer and tool blocks close in order above the live region" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        a.feed("go\r")
+        let _ = a.take_commands()
+        let _ = drain(mut a)
+        a.on_event(core.AgentEvent.ThinkingDelta { delta: "ponder " })
+        a.on_event(core.AgentEvent.ThinkingDelta { delta: "more" })
+        a.render()
+        let w1: str = drain(mut a)
+        assert plain(w1).contains("ponder more")
+        a.on_event(core.AgentEvent.MessageDelta { delta: "answer one" })
+        a.render()
+        let w2: str = drain(mut a)
+        assert plain(w2).contains("ponder more")
+        a.on_event(core.AgentEvent.MessageEnd { message: core.Message { id: "m1", role: .Assistant, content: "answer one" } })
+        let w3: str = drain(mut a)
+        assert plain(w3).contains("answer one")
+        let call: core.ToolCall = core.ToolCall { id: "c1", name: "bash", args: core.jsonx.parse("{\"command\":\"ls\"}") ?? std.json.Value.Null }
+        a.on_event(core.AgentEvent.ToolPending { name: "bash", args: .Some(pending_map("command", "ls")), index: .None })
+        let w4: str = drain(mut a)
+        assert plain(w4).contains("bash ls")
+        a.on_event(core.AgentEvent.ToolStart { call: call.clone() })
+        a.on_event(core.AgentEvent.ToolOutput { call: call.clone(), output: "one\ntwo\nthree\nfour", diff: .None, code: .None, images: [] })
+        a.on_event(core.AgentEvent.ToolEnd { call: call.clone() })
+        let w5: str = drain(mut a)
+        assert plain(w5).contains("● bash ls")
+        assert plain(w5).contains("one")
+        assert plain(w5).contains("… 1 more lines (click to expand)")
+        let cmds: Vec<TuiCommand> = a.take_commands()
+        assert kinds(cmds).contains("refresh_place")
+        assert kinds(cmds).contains("refresh_side")
+        assert !a.side_on() || a.side.todos.len() == 0u64
+    }
+}
+
+fn pending_map(k: str, v: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert(k.clone(), v.clone())
+    m
+}
+
+test "steer, follow-up, queue pull/cancel and interruption semantics" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        a.feed("first\r")
+        let _ = a.take_commands()
+        let _ = drain(mut a)
+        a.feed("steer one\r")
+        let cmds1: Vec<TuiCommand> = a.take_commands()
+        assert kinds(cmds1).contains("steer")
+        assert a.queued.len() == 1u64 && a.queued[0].kind is .Steer && a.queued[0].text == "steer one"
+        a.feed("follow me")
+        a.feed("\u{1b}[13;3u")
+        let cmds2: Vec<TuiCommand> = a.take_commands()
+        assert kinds(cmds2).contains("followup")
+        assert a.queued.len() == 2u64 && a.queued[1].kind is .FollowUp && a.queued[1].text == "follow me"
+        assert a.editor_text() == ""
+        // Alt+Up pulls the newest queued message back into the editor before what is typed.
+        a.feed("typing")
+        a.feed("\u{1b}[1;3A")
+        assert a.editor_text() == "follow me\ntyping"
+        assert a.queued.len() == 1u64 && a.queued[0].text == "steer one"
+        let cmds3: Vec<TuiCommand> = a.take_commands()
+        assert kinds(cmds3).contains("unqueue_last")
+        // Alt+C cancels all queued messages back into the editor.
+        a.feed("\u{1b}c")
+        assert a.editor_text() == "steer one\nfollow me\ntyping"
+        assert a.queued.len() == 0u64
+        assert kinds(a.take_commands()).contains("unqueue_all")
+        // Alt+X sends the waiting steer now.
+        a.feed("another\r")
+        let _ = a.take_commands()
+        a.feed("\u{1b}x")
+        assert kinds(a.take_commands()).contains("send_now")
+    }
+}
+
+test "Esc aborts a run; queued messages come back and marker alerts" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        a.feed("first\r")
+        let _ = a.take_commands()
+        a.feed("queued one\r")
+        a.feed("queued two\r")
+        let _ = a.take_commands()
+        assert a.queued.len() == 2u64
+        a.feed("\u{1b}")
+        a.poll_keys()
+        assert kinds(a.take_commands()).contains("abort")
+        a.on_event(core.AgentEvent.RunEnd { reason: .Aborted, dropped: .Some(["queued one", "queued two"]), detail: .None })
+        assert !a.running
+        assert a.marker_text().contains("queued messages are back")
+        assert a.editor_text() == "queued one\nqueued two"
+        assert a.queued.len() == 0u64
+        let _ = drain(mut a)
+    }
+}
+
+test "Ctrl-C ladder: abort, clear editor, quit" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        a.feed("go\r")
+        let _ = a.take_commands()
+        a.feed("\u{3}")
+        assert kinds(a.take_commands()).contains("abort")
+        a.on_event(core.AgentEvent.RunEnd { reason: .Aborted, dropped: .None, detail: .None })
+        let _ = a.take_commands()
+        let _ = drain(mut a)
+        a.feed("draft text")
+        a.feed("\u{3}")
+        assert a.editor_text() == ""
+        let cleared_cmds: Vec<TuiCommand> = a.take_commands()
+        assert !kinds(cleared_cmds.clone()).contains("quit")
+        assert !kinds(cleared_cmds).contains("abort")
+        a.feed("\u{3}")
+        assert a.quit
+        assert kinds(a.take_commands()).contains("quit")
+        // Ctrl-D quits only on an empty editor.
+        let b: App = App.new(test_opts())
+        b.feed("x")
+        b.feed("\u{4}")
+        assert !b.quit && b.editor_text() == "x"
+        b.feed("\u{3}")
+        b.feed("\u{4}")
+        assert b.quit
+    }
+}
+
+test "Shift+Enter and Ctrl-J make a newline; Alt+Enter after idle submits" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        a.feed("first")
+        a.feed("\u{1b}\r")
+        a.feed("second")
+        assert a.editor_text() == "first\nsecond"
+        assert !a.running
+        a.feed("\u{1b}[13;2u")
+        assert a.editor_text() == "first\nsecond\n"
+        a.feed("third")
+        let _ = a.take_commands()
+        let _ = drain(mut a)
+        a.feed("\r")
+        let cmds: Vec<TuiCommand> = a.take_commands()
+        assert kinds(cmds).contains("prompt")
+    }
+}
+
+test "history up/down recalls earlier prompts" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        assert a.editor_text() == ""
+        a.feed("\u{1b}[A") // Up at empty start -> history prev
+        assert a.editor_text() == "earlier prompt"
+        a.feed(" inside")
+        assert a.editor_text() == "earlier prompt inside"
+        a.feed("\r")
+        let cmds: Vec<TuiCommand> = a.take_commands()
+        assert kinds(cmds).contains("prompt")
+        assert kinds(cmds).contains("save_history")
+        assert a.editor_text() == ""
+        a.feed("\u{1b}[A")
+        assert a.editor_text() == "earlier prompt inside"
+    }
+}
+
+test "slash root filters, opens help/model/thinking and unknown commands stay off the model" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        a.feed("/")
+        let frame: str = drain(mut a)
+        assert plain(frame).contains("thinking")
+        assert plain(frame).contains("models")
+        a.feed("he")
+        let _ = drain(mut a)
+        a.feed("\r")
+        let help: str = drain(mut a)
+        assert plain(help).contains("Alt+Up")
+        assert plain(help).contains("/thinking")
+        assert a.editor_text() == ""
+        let _ = a.take_commands()
+        a.feed("/model now\r")
+        let model_out: str = drain(mut a)
+        assert plain(model_out).contains("model: test-model")
+        a.feed("/bogus\r")
+        let bad: str = drain(mut a)
+        assert plain(bad).contains("unknown command /bogus")
+        assert a.commands.len() == 0u64
+    }
+}
+
+test "thinking page picks a profile and emits SetThinking with budget" {
+    provide { render.FenceHooks.None } {
+        let opts: TuiOptions = test_opts()
+        opts.budgets = true
+        let a: App = App.new(opts)
+        a.feed("/thinking\r")
+        let _ = a.take_commands()
+        let _ = drain(mut a)
+        // current is low (index 1); move down to medium then Enter
+        a.feed("\u{1b}[B")
+        a.feed("\r")
+        let out: str = drain(mut a)
+        assert plain(out).contains("medium") || a.marker_text().contains("MEDIUM")
+        assert a.marker_text().contains("MEDIUM · 4096")
+        let cmds: Vec<TuiCommand> = a.take_commands()
+        assert kinds(cmds).contains("set_thinking")
+        for c in cmds {
+            match c {
+                .SetThinking { effort, budget } => {
+                    assert effort == .Some("medium")
+                    assert budget == .Some(4096i64)
+                },
+                _ => (),
+            }
+        }
+        assert a.menu.page is .None
+        assert a.thinking.label == "MEDIUM · 4096"
+    }
+}
+
+test "models page lists providers, switches, and add-provider flow" {
+    provide { render.FenceHooks.None } {
+        let opts: TuiOptions = test_opts()
+        opts.can_add_model = true
+        opts.can_default = true
+        opts.fixed_base = "http://127.0.0.1:8080/v1"
+        opts.fixed_model = "test-model"
+        let a: App = App.new(opts)
+        a.set_saved_models([
+            core.SavedModel { model: "test-model", base_url: "http://127.0.0.1:8080/v1", api_key: "", provider: .None, context_window: .Some(1000u64), label: .Some("local"), created: 0i64, rotated_at: .None },
+        ])
+        a.set_served([
+            ServedGroup { base_url: "http://127.0.0.1:8080/v1", items: [Served { id: "test-model", context_window: .Some(1000u64) }, Served { id: "other", context_window: .Some(8000u64) }] },
+        ])
+        a.open_models_page()
+        let out0: str = drain(mut a)
+        assert plain(out0).contains("Models")
+        assert plain(out0).contains("local")
+        // pick the second model (other): index 2 (header, test-model, other)
+        a.menu.index = 2u64
+        a.feed("\r")
+        let cmds: Vec<TuiCommand> = a.take_commands()
+        assert kinds(cmds) == ["use_model"]
+        assert a.model == "other"
+        assert a.context_window == 8000u64
+        assert a.marker_text().contains("model: other")
+        assert a.menu.page is .None
+        // add provider: add item is last
+        a.open_models_page()
+        let page_items: u64 = match a.menu.page { .Some(p) => p.items.len(), .None => 0u64 }
+        a.menu.index = page_items - 1u64
+        a.feed("\r")
+        assert a.menu.page is .Some(p) && p.action is .AddProviderLabel
+        a.feed("box\r")
+        assert a.menu.page is .Some(p) && p.action is .AddProviderEndpoint
+        a.feed(" 127.0.0.1:9090/v1/ \r")
+        assert a.menu.page is .Some(p) && p.action is .AddProviderKey
+        a.feed("secret\r")
+        assert a.menu.page is .Some(p) && p.action is .AddProviderServed
+        let disc: Vec<TuiCommand> = a.take_commands()
+        assert kinds(disc).contains("discover")
+        a.set_discovered_models("http://127.0.0.1:9090/v1", [Served { id: "qwen", context_window: .Some(65536u64) }], true)
+        let served_out: str = drain(mut a)
+        assert plain(served_out).contains("qwen")
+        a.feed("\r")
+        let picked: Vec<TuiCommand> = a.take_commands()
+        assert kinds(picked).contains("use_model")
+        assert kinds(picked).contains("save_model")
+        assert a.model == "qwen"
+        assert a.endpoint == "http://127.0.0.1:9090/v1"
+        assert a.marker_text().contains("saved")
+        assert a.menu.page is .None
+        let _ = drain(mut a)
+    }
+}
+
+test "catalog install/toggle/remove pages, profiles and sessions pages dispatch" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        a.set_catalog(.Extensions, "https://github.com/x/ext.git", [
+            CatalogEntry { name: "telegram", description: "Telegram bridge", installed: false, enabled: true, shared: false, here: true, platforms: [] },
+            CatalogEntry { name: "shared", description: "Shared skill", installed: true, enabled: false, shared: true, here: true, platforms: [] },
+        ], "", false)
+        a.feed("/extensions\r")
+        let _ = a.take_commands()
+        let _ = drain(mut a)
+        // pick telegram: install
+        a.feed("\r")
+        let cmds: Vec<TuiCommand> = a.take_commands()
+        assert kinds(cmds).contains("catalog")
+        assert a.marker_text().contains("installing telegram")
+        assert a.menu.page is .Some(p) && p.title == "Extensions"
+        // toggle off now selected telegram (swap keeps selection)
+        a.feed("\r")
+        assert kinds(a.take_commands()).contains("catalog")
+        assert a.marker_text().contains("switching off")
+        // Del twice removes installed non-shared item
+        a.feed("\u{1b}[3~")
+        assert a.menu.armed is .Some(k) && k == "telegram"
+        a.feed("\u{1b}[3~")
+        assert kinds(a.take_commands()).contains("catalog")
+        assert a.menu.page is .Some(p) && p.title == "Extensions"
+        // profiles page
+        a.set_profiles([ProfileRow { name: "amanita", title: "Amanita", description: "default", current: true }])
+        a.close_slash()
+        a.feed("/profile\r")
+        let prof: str = drain(mut a)
+        assert plain(prof).contains("amanita")
+        a.feed("\r")
+        let pcmds: Vec<TuiCommand> = a.take_commands()
+        assert kinds(pcmds).contains("apply_profile")
+        // sessions page
+        a.set_sessions([SessionRow { id: "s1", path: "/sessions/s1.jsonl", updated_ms: 1000i64, first: "hello", prompts: 1u64, sent: 100u64, generated: 20u64, messages: [core.Message { id: "u", role: .User, content: "hello" }] }])
+        a.feed("/sessions\r")
+        let sess: str = drain(mut a)
+        assert plain(sess).contains("s1") || plain(sess).contains("hello")
+        // all row is index 0, first session index 1 -> select index 1
+        a.menu.index = 1u64
+        a.feed("\r")
+        let info: str = drain(mut a)
+        assert plain(info).contains("Session")
+        a.feed("r")
+        let lcmds: Vec<TuiCommand> = a.take_commands()
+        assert kinds(lcmds).contains("load_session")
+    }
+}
+
+test "copy page lists code snippets and copies selected code" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        a.set_messages([core.Message { id: "m", role: .Assistant, content: "```ts\nconst x = 1;\n```" }])
+        a.feed("/copy\r")
+        let out: str = drain(mut a)
+        assert plain(out).contains("Copy")
+        assert plain(out).contains("TypeScript")
+        a.feed("\r")
+        let cmds: Vec<TuiCommand> = a.take_commands()
+        assert kinds(cmds) == ["copy"]
+        match cmds[0].clone() {
+            .Copy { text } => assert text == "const x = 1;",
+            _ => assert false,
+        }
+        assert a.marker_text() == "copied: 1 line"
+    }
+}
+
+test "@ file list narrows, completes files with a space and directories in place" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        a.files.set_entries([FileEntry { name: "src", dir: true }, FileEntry { name: "README.md", dir: false }])
+        a.feed("see @")
+        let out: str = drain(mut a)
+        assert plain(out).contains("src/")
+        assert plain(out).contains("Files · ./")
+        a.feed("\r")
+        assert a.editor_text() == "see @src/"
+        a.files.set_entries([FileEntry { name: "app.ts", dir: false }])
+        a.feed("app")
+        let out2: str = drain(mut a)
+        assert plain(out2).contains("app.ts")
+        a.feed("\t")
+        assert a.editor_text() == "see @src/app.ts "
+        // Esc dismisses the list and keeps the text
+        a.feed("\u{1b}")
+        a.poll_keys()
+        assert a.editor_text() == "see @src/app.ts "
+        let _ = a.take_commands()
+    }
+}
+
+test "side panel takes todo calls, unfolds with Ctrl+O and stays out of transcript" {
+    provide { render.FenceHooks.None } {
+        let opts: TuiOptions = test_opts()
+        opts.viewport_cols = .Some(180u64)
+        opts.viewport_rows = .Some(20u64)
+        let a: App = App.new(opts)
+        assert a.side_on()
+        let args: std.json.Value = core.jsonx.parse("{\"items\":[{\"text\":\"read the loop\",\"status\":\"done\"},{\"text\":\"draw the panel\",\"status\":\"in_progress\"},{\"text\":\"tests\",\"status\":\"pending\"}]}") ?? std.json.Value.Null
+        let call: core.ToolCall = core.ToolCall { id: "t1", name: TODO_TOOL.clone(), args }
+        a.on_event(core.AgentEvent.ToolStart { call: call.clone() })
+        a.on_event(core.AgentEvent.ToolOutput { call: call.clone(), output: "Plan: 1/3 done", diff: .None, code: .None, images: [] })
+        let _ = drain(mut a)
+        a.on_event(core.AgentEvent.ToolEnd { call })
+        let out: str = drain(mut a)
+        assert !plain(out).contains("Plan: 1/3 done")
+        assert a.side.todos.len() == 3u64
+        assert a.side.todos[1].status is .InProgress
+        // Ctrl+O unfolds; Escape folds
+        a.feed("\u{f}")
+        assert a.side.expanded
+        a.feed("\u{1b}")
+        a.poll_keys()
+        assert !a.side.expanded
+        // Narrow window prints the plan instead of showing the column
+        let narrow: App = App.new(test_opts())
+        narrow.side.todos = [Todo { text: "one", status: .Pending }]
+        narrow.feed("\u{f}")
+        let plan_out: str = drain(mut narrow)
+        assert plain(plan_out).contains("Plan")
+        assert plain(plan_out).contains("○ one")
+    }
+}
+
+test "replay resets counters from the resumed history and shows blocks in order" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        let history: Vec<core.Message> = [
+            core.Message { id: "1", role: .User, content: "hi" },
+            assistant_message("a", 1000u64, 100u64, 0u64),
+            core.Message { id: "3", role: .User, content: "more" },
+            assistant_message("b", 1400u64, 52u64, 1100u64),
+        ]
+        a.replay(history, "resumed")
+        let out: str = drain(mut a)
+        assert plain(out).contains("resumed")
+        assert plain(out).contains("hi")
+        assert plain(out).contains("more")
+        let line: str = a.status_line()
+        assert line.contains("1,452/1,000 tok")
+        assert line.contains("↑ 2,400 ↓ 152")
+        assert line.contains("cache 46%")
+    }
+}
+
+test "approvals take keys first: y, n, a and Esc deny without aborting" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        let call: core.ToolCall = core.ToolCall { id: "c", name: "bash", args: core.jsonx.parse("{\"command\":\"rm -rf x\"}") ?? std.json.Value.Null }
+        a.on_event(core.AgentEvent.ApprovalRequest { id: "ap1", call: call.clone(), reason: "asks to run a shell command" })
+        let out: str = drain(mut a)
+        assert plain(out).contains("asks to run a shell command")
+        assert plain(out).contains("$ rm -rf x")
+        assert plain(out).contains("y allow")
+        a.feed("y")
+        let cmds: Vec<TuiCommand> = a.take_commands()
+        assert kinds(cmds) == ["approve"]
+        match cmds[0].clone() {
+            .Approve { id, allow, remember } => { assert id == "ap1"; assert allow; assert !remember },
+            _ => assert false,
+        }
+        a.on_event(core.AgentEvent.ApprovalEnd { id: "ap1", allow: true, by: .Tui })
+        assert a.approval is .None
+        a.on_event(core.AgentEvent.ApprovalRequest { id: "ap2", call: call.clone(), reason: "again" })
+        a.feed("a")
+        match a.take_commands()[0].clone() {
+            .Approve { allow, remember, .. } => { assert allow; assert remember },
+            _ => assert false,
+        }
+        a.on_event(core.AgentEvent.ApprovalEnd { id: "ap2", allow: true, by: .App })
+        assert a.marker_text() == "allowed from the phone"
+        a.on_event(core.AgentEvent.ApprovalRequest { id: "ap3", call, reason: "again" })
+        a.feed("\u{1b}")
+        a.poll_keys()
+        match a.take_commands()[0].clone() {
+            .Approve { allow, .. } => assert !allow,
+            _ => assert false,
+        }
+    }
+}
+
+test "shell hand-over holds the terminal, queues prints and returns" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        a.feed("!ls\r")
+        assert a.held
+        let cmds: Vec<TuiCommand> = a.take_commands()
+        assert kinds(cmds) == ["handover"]
+        let suspended: str = drain(mut a)
+        assert plain(suspended).contains("! ls")
+        // while the shell has it, prints wait and keys are ignored
+        a.print_block(.System, "while shell", .None, .None)
+        a.feed("ignored")
+        assert a.editor_text() == ""
+        a.finish_shell(1i32)
+        assert !a.held
+        let resumed: str = drain(mut a)
+        assert plain(resumed).contains("while shell")
+        assert a.marker_text().contains("shell exited with 1")
+        // refused during a run
+        let b: App = App.new(test_opts())
+        b.feed("go\r")
+        let _ = b.take_commands()
+        b.feed("!ls\r")
+        assert !b.held
+        assert b.marker_text().contains("a run is going")
+    }
+}
+
+test "clear, new, fork, compact and model check behave" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        a.intro("Ask it to work on a coding task.", false)
+        a.feed("/clear\r")
+        let cleared: str = drain(mut a)
+        assert cleared.contains("\u{1b}[H\u{1b}[2J\u{1b}[3J")
+        a.feed("/new\r")
+        assert kinds(a.take_commands()).contains("new_session")
+        a.session_id = "s1"
+        a.session_path = "/sessions/s1.jsonl"
+        a.feed("/fork\r")
+        assert kinds(a.take_commands()).contains("fork")
+        a.feed("/compact\r")
+        assert a.marker_text().contains("nothing to compact yet")
+        a.set_messages([core.Message { id: "1", role: .User, content: "a" }, core.Message { id: "2", role: .Assistant, content: "b" }])
+        a.feed("/compact\r")
+        assert kinds(a.take_commands()).contains("compact")
+        a.on_event(core.AgentEvent.Compacting { phase: .Reading, done: 0u64, total: .Some(28_100u64) })
+        let mono: str = drain(mut a)
+        assert plain(mono).contains("compacting… reading ~28,100 tokens")
+        a.on_event(core.AgentEvent.Compacted { keep: 3i64 })
+        assert a.marker_text() == "compacted · 3 messages kept as they were"
+        a.on_event(core.AgentEvent.Retry { attempt: 1u64, of: 3u64, in_ms: 2000u64, error: "closed" })
+        assert a.marker_text() == "closed · retry 1/3 in 2s"
+        a.on_event(core.AgentEvent.FirstToken { at: 1i64 })
+        assert a.marker_text() == ""
+        a.on_event(core.AgentEvent.RunEnd { reason: .Error, dropped: .None, detail: .Some("HTTP 500: bad") })
+        assert a.marker_text() == "Stopped — error"
+        let err: str = drain(mut a)
+        assert plain(err).contains("HTTP 500: bad")
+        // model mismatch check
+        let b: App = App.new(test_opts())
+        b.check_model(["something-else"])
+        let chk: str = drain(mut b)
+        assert plain(chk).contains("test-model is not what 127.0.0.1:8080 serves: it serves something-else.")
+    }
+}
+
+test "no model set up: prompt keeps text and opens /models; extension commands run" {
+    provide { render.FenceHooks.None } {
+        let opts: TuiOptions = test_opts()
+        opts.no_model = true
+        opts.model = ""
+        opts.can_add_model = true
+        let a: App = App.new(opts)
+        assert a.status_line().contains("no model yet")
+        a.no_model_hint()
+        let hint: str = drain(mut a)
+        assert plain(hint).contains("No model set up yet")
+        a.feed("hola\r")
+        assert a.editor_text() == "hola"
+        assert a.menu.page is .Some(p) && p.action is .Models
+        assert a.commands.len() == 0u64
+        let b: App = App.new(test_opts())
+        b.set_extension_commands([ExtCommand { name: "searxng", description: "Set up SearXNG" }])
+        b.feed("/sear")
+        let menu: str = drain(mut b)
+        assert plain(menu).contains("Set up SearXNG")
+        b.feed("\r")
+        let cmds: Vec<TuiCommand> = b.take_commands()
+        assert kinds(cmds) == ["run_extension"]
+        b.set_extension_answer("searxng", "SearXNG: status")
+        let ans: str = drain(mut b)
+        assert plain(ans).contains("SearXNG: status")
+        // no model: send returns false
+        let c: App = App.new(test_opts())
+        c.no_model = true
+        assert !c.send_user("hola", false)
+    }
+}
+
+test "images attach as [Image #N], stay out when deleted, and paste requests go to the host" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        a.feed("\u{16}")
+        assert kinds(a.take_commands()) == ["paste_image"]
+        a.on_clipboard_image(kterm.ImageResult.Ok { image: core.Image { mime: "image/png", data: "SU1H" } })
+        assert a.editor_text() == "[Image #1] "
+        a.feed("look\r")
+        let cmds: Vec<TuiCommand> = a.take_commands()
+        let found: bool = false
+        for c in cmds {
+            match c {
+                .Prompt { text, images } => {
+                    assert text == "[Image #1] look"
+                    assert images.len() == 1u64
+                    found = true
+                },
+                _ => (),
+            }
+        }
+        assert found
+        let b: App = App.new(test_opts())
+        b.on_clipboard_image(kterm.ImageResult.Err { message: "no image in the clipboard" })
+        assert b.marker_text().contains("Image not attached: no image in the clipboard")
+    }
+}
+
+test "backends stats, extension status, place, model switch and route actions" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        assert !a.status_line().contains("tok/s")
+        a.set_backend_stats(.Some(BackendStats { tok_s: .Some(42.24), live: true }))
+        assert a.status_line().contains("🍄 42.2 tok/s")
+        a.set_backend_stats(.Some(BackendStats { tok_s: .Some(42.24), live: false }))
+        assert a.status_line().contains("~ 42.2 tok/s")
+        a.set_backend_stats(.None)
+        assert !a.status_line().contains("tok/s")
+        a.extension_status("● listening")
+        assert a.ext_status == "● listening"
+        let frame: str = drain(mut a)
+        assert plain(frame).contains("● listening")
+        a.set_place("~/new (dev)")
+        let out: str = drain(mut a)
+        assert plain(out).contains("~/new (dev)")
+        // extension key and interrupt commands
+        a.feed("\u{0}")
+        assert kinds(a.take_commands()).contains("extension_key")
+        a.feed("\u{1b}")
+        a.poll_keys()
+        assert kinds(a.take_commands()).contains("extension_interrupt")
+        // click folds a tool block when the mouse hits its printed key
+        let b: App = App.new(test_opts())
+        b.feed("go\r")
+        let _ = b.take_commands()
+        let call: core.ToolCall = core.ToolCall { id: "c1", name: "bash", args: core.jsonx.parse("{\"command\":\"ls\"}") ?? std.json.Value.Null }
+        b.on_event(core.AgentEvent.ToolStart { call: call.clone() })
+        b.on_event(core.AgentEvent.ToolOutput { call: call.clone(), output: "one\ntwo\nthree\nfour\nfive\nsix", diff: .None, code: .None, images: [] })
+        b.on_event(core.AgentEvent.ToolEnd { call })
+        let _ = drain(mut b)
+        b.feed("\u{1b}[6;10R") // cursor report: screen row 10
+        b.poll_keys()
+        // find the row whose printed key is tool:c1, then click it
+        let hit_row: u64 = 0u64
+        for y in 1u64..10u64 {
+            match b.renderer.key_at(y) {
+                .Some(key) => if key == "tool:c1" { hit_row = y },
+                .None => (),
+            }
+        }
+        assert hit_row > 0u64
+        b.handle_key(kterm.Key { name: .Mouse, mouse: .Some(kterm.KeyMouse { x: 4u64, y: hit_row, button: 0u64, press: true, wheel: .None, r#move: false }) })
+        let expanded: str = drain(mut b)
+        assert plain(expanded).contains("five")
+        b.handle_key(kterm.Key { name: .Mouse, mouse: .Some(kterm.KeyMouse { x: 4u64, y: hit_row, button: 0u64, press: true, wheel: .None, r#move: false }) })
+        let folded: str = drain(mut b)
+        assert plain(folded).contains("more lines (click to expand)")
+    }
+}
+
+test "new session and resumed session events reset state and replay" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        a.intro("kinoko vTEST", false)
+        a.on_event(core.AgentEvent.MessageEnd { message: assistant_message("a", 1000u64, 100u64, 0u64) })
+        a.on_session_started(HostSession { session_id: "new1", session_path: "/s/new1.jsonl", intro: "fresh panel", messages: [] })
+        assert a.session_id == "new1"
+        assert a.tokens.context == 0u64
+        let out: str = drain(mut a)
+        assert plain(out).contains("fresh panel")
+        assert a.marker_text().contains("new session")
+        a.on_session_resumed(HostSession {
+            session_id: "old1",
+            session_path: "/s/old1.jsonl",
+            intro: "older panel",
+            messages: [core.Message { id: "u", role: .User, content: "hello again" }, assistant_message("hi", 500u64, 50u64, 0u64)],
+        })
+        assert a.session_id == "old1"
+        let out2: str = drain(mut a)
+        assert plain(out2).contains("older panel")
+        assert plain(out2).contains("hello again")
+        assert a.status_line().contains("550/1,000 tok")
+        assert a.marker_text().contains("resumed")
+    }
+}
+
+fn diff_has_paired_row(text: str) -> bool {
+    let paired: bool = false
+    for row in text.split("\n") {
+        if row.contains("-old") && row.contains("+new") { paired = true }
+    }
+    paired
+}
+
+test "edit diff stays stacked on narrow screens and reflows split on resize" {
+    provide { render.FenceHooks.None } {
+        let tool: ToolView = ToolView {
+            id: .Some("e1"),
+            name: "edit",
+            args: "a.ts",
+            output: "edited a.ts",
+            diff: .Some("--- a.ts\n+++ b.ts\n@@ -1 +1 @@\n-old\n+new"),
+        }
+        let wide: str = plain(tool_block(tool.clone(), true, render.SPLIT_DIFF_MIN))
+        assert diff_has_paired_row(wide)
+        let narrow: str = plain(tool_block(tool.clone(), true, render.SPLIT_DIFF_MIN - 1u64))
+        assert !diff_has_paired_row(narrow)
+        assert narrow.contains("-old") && narrow.contains("+new")
+
+        let a: App = App.new(test_opts())
+        a.resize(render.SPLIT_DIFF_MIN + 80u64, 45u64)
+        let printed: str = plain(tool_block(tool.clone(), true, a.print_width() + 2u64))
+        assert diff_has_paired_row(printed)
+        a.print_block_ex(.Tool, tool_block(tool.clone(), true, a.print_width() + 2u64), .None, .Some("tool:e1"), .Some(tool.clone()))
+        let _ = drain(mut a)
+        a.resize(render.SPLIT_DIFF_MIN - 20u64, 45u64)
+        let redrawn: str = plain(drain(mut a))
+        assert redrawn.contains("-old") && redrawn.contains("+new")
+        assert !diff_has_paired_row(redrawn)
+    }
+}
+
+test "write and edit tool blocks draw code and diff panels" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        a.feed("go\r")
+        let _ = a.take_commands()
+        let write_call: core.ToolCall = core.ToolCall { id: "w", name: "write", args: core.jsonx.parse("{\"path\":\"a.ts\"}") ?? std.json.Value.Null }
+        a.on_event(core.AgentEvent.ToolStart { call: write_call.clone() })
+        a.on_event(core.AgentEvent.ToolOutput { call: write_call.clone(), output: "wrote 2 lines", diff: .None, code: .Some("const a = 1;\nconst b = 2;"), images: [] })
+        a.on_event(core.AgentEvent.ToolEnd { call: write_call })
+        let out: str = drain(mut a)
+        assert plain(out).contains("write a.ts")
+        assert plain(out).contains("const a = 1;")
+        assert plain(out).contains("+2")
+        let edit_call: core.ToolCall = core.ToolCall { id: "e", name: "edit", args: core.jsonx.parse("{\"path\":\"a.ts\"}") ?? std.json.Value.Null }
+        let diff: str = "--- a.ts\n+++ b.ts\n@@ -1 +1 @@\n-old\n+new"
+        a.on_event(core.AgentEvent.ToolStart { call: edit_call.clone() })
+        a.on_event(core.AgentEvent.ToolOutput { call: edit_call.clone(), output: "edited a.ts", diff: .Some(diff), code: .None, images: [] })
+        a.on_event(core.AgentEvent.ToolEnd { call: edit_call })
+        let out2: str = drain(mut a)
+        assert plain(out2).contains("edit a.ts")
+        assert plain(out2).contains("-old")
+        assert plain(out2).contains("+new")
+        assert plain(out2).contains("+1")
+    }
+}
+
+test "images print as half blocks or sixel and markdown fence hook is exposed" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        let img: core.Image = core.Image { mime: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFUlEQVR4nAXBAQEAAACAEP9PF0JQGR7vBPykAXTzAAAAAElFTkSuQmCC" }
+        a.print_image_now(img.clone(), .None)
+        let out: str = drain(mut a)
+        assert out.contains("38;2;255;0;0")
+        assert out.contains("▀")
+        a.sixel = true
+        a.print_image_now(img, .None)
+        let out2: str = drain(mut a)
+        assert out2.contains("\u{1b}P")
+        let hooked: str = format_block_hook(.Assistant, "```plot\nx\n```", .Some(60u64), test_fence_hook)
+        assert hooked.contains("HOOK:plot:x")
+    }
+}
+
+fn test_fence_hook(lang: str, source: str, width: u64) -> Option<Vec<str>> {
+    let _ = width
+    .Some(["HOOK:${lang}:${source}".clone()])
+}
+
+test "long streamed answer spills into scrollback once and stays in order" {
+    provide { render.FenceHooks.None } {
+        let opts: TuiOptions = test_opts()
+        opts.viewport_rows = .Some(6u64)
+        opts.viewport_cols = .Some(40u64)
+        let a: App = App.new(opts)
+        a.feed("go\r")
+        let _ = a.take_commands()
+        let _ = drain(mut a)
+        let paragraphs: Vec<str> = []
+        for i in 0..12u64 {
+            let mut_p: str = "PARA-"
+            std.text.push_u64(mut mut_p, i)
+            mut_p.push(" lorem ipsum dolor sit amet lorem ipsum")
+            paragraphs.push(mut_p)
+        }
+        let body: str = std.text.join(paragraphs, "\n\n")
+        a.on_event(core.AgentEvent.MessageDelta { delta: body.clone() })
+        a.render()
+        a.on_event(core.AgentEvent.MessageEnd { message: core.Message { id: "m", role: .Assistant, content: body.clone() } })
+        let out: str = drain(mut a)
+        let plain_out: str = plain(out)
+        assert plain_out.contains("PARA-0")
+        assert plain_out.contains("PARA-11")
+        let pieces: Vec<str> = plain_out.split("PARA-0")
+        assert pieces.len() == 2u64
+        assert (plain_out.find("PARA-0") ?? plain_out.len) < (plain_out.find("PARA-11") ?? plain_out.len)
+    }
+}
+
+test "menu Esc while a run is going closes the menu and does not abort" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        a.feed("go\r")
+        let _ = a.take_commands()
+        a.feed("/models")
+        assert a.menu.page is .None
+        a.feed("\r")
+        assert a.menu.page is .Some(_)
+        a.feed("\u{1b}")
+        a.poll_keys()
+        assert a.menu.page is .None
+        assert a.running
+        let cmds: Vec<TuiCommand> = a.take_commands()
+        assert !kinds(cmds).contains("abort")
+    }
+}
+
+priv layer TuiTestFenceHooks: render.FenceHooks {
+    fn render(lang: str, source: str, width: u64) -> Option<Vec<str>> {
+        let _ = source
+        let _ = width
+        if lang == "mermaid" { .Some(["drawn-${lang}"]) } else { .None }
+    }
+}
+
+test "fence hook service renders finalized assistant markdown and replay" {
+    provide { TuiTestFenceHooks } {
+        let a: App = App.new(test_opts())
+        a.feed("go\r")
+        let _ = a.take_commands()
+        let _ = drain(mut a)
+        let answer: str = "```mermaid\ngraph TD\n```"
+        a.on_event(core.AgentEvent.MessageDelta { delta: answer.clone() })
+        a.on_event(core.AgentEvent.MessageEnd { message: assistant_message(answer, 10u64, 10u64, 0u64) })
+        a.on_event(core.AgentEvent.RunEnd { reason: .Done, dropped: .None, detail: .None })
+        let out: str = plain(drain(mut a))
+        assert out.contains("Mermaid")
+        assert out.contains("drawn-mermaid")
+
+        let history: Vec<core.Message> = [
+            core.Message { id: "u", role: .User, content: "go" },
+            assistant_message("```mermaid\ngraph TD\n```", 10u64, 10u64, 0u64),
+        ]
+        let r: App = App.new(test_opts())
+        r.replay(history, "resumed")
+        let replay: str = plain(drain(mut r))
+        assert replay.contains("resumed")
+        assert replay.contains("Mermaid")
+        assert replay.contains("drawn-mermaid")
+    }
+}

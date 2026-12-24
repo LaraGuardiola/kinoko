@@ -1,0 +1,129 @@
+namespace integrations.devices
+
+test "secret and device id shapes" {
+    provide { std.sys.Random.Live } {
+        let s: str = secret()?
+        assert s.len() == 32u64
+        assert !s.contains("=")
+        let id: str = device_id()?
+        assert id.len() == 8u64
+        assert std.enc.is_lower_hex(id)
+    }
+}
+
+test "pairing code works once, token checks, store keeps only hashes at mode 600" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-devices")?
+        defer td.close_quiet()
+        let file: str = td.join("devices.json")?
+        let d: Devices = Devices.new(file.clone())
+        let code: str = d.code(1_000_000u64)?
+        let paired: Option<Paired> = d.pair(code.clone(), "  OnePlus 12R  ", 1_000_001u64)?
+        let p = match paired { .Some(v) => v, .None => { assert false; return } }
+        assert p.device.name == "OnePlus 12R"
+        assert p.device.id.len() == 8u64
+        assert p.device.created == 1_000_001u64
+        // one use only
+        assert d.pair(code.clone(), "again", 1_000_002u64)? is .None
+        // check returns the same device; wrong and empty tokens fail
+        match d.check(p.token.clone(), 1_000_003u64)? {
+            .Some(dev) => assert dev.id == p.device.id,
+            .None => assert false,
+        }
+        assert d.check("nope", 1_000_004u64)? is .None
+        assert d.check("", 1_000_005u64)? is .None
+        // store holds hashes, neither secret
+        let raw: str = std.sys.Fs.read_text(file.clone())?
+        assert !raw.contains(p.token)
+        assert !raw.contains(code)
+        let st = std.sys.Fs.lstat(file)?
+        assert (st.mode & 0o777u16) == 0o600u16
+        // list and revoke by name; another Devices instance sees it
+        assert d.list().len() == 1u64
+        let other: Devices = Devices.new(file)
+        assert other.revoke("OnePlus 12R")?
+        assert other.revoke("OnePlus 12R")? == false
+        assert d.check(p.token, 1_000_006u64)? is .None
+    }
+}
+
+test "pairing code expires after ten minutes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-expire")?
+        defer td.close_quiet()
+        let d: Devices = Devices.new(td.join("b.json")?)
+        let code: str = d.code(0u64)?
+        assert d.pair(code, "late", 11u64 * 60_000u64)? is .None
+    }
+}
+
+test "independent codes pair concurrently; revoke by id" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-multi")?
+        defer td.close_quiet()
+        let d: Devices = Devices.new(td.join("c.json")?)
+        let one: str = d.code(100u64)?
+        let two: str = d.code(100u64)?
+        let a: Option<Paired> = d.pair(one, "phone", 101u64)?
+        let b: Option<Paired> = d.pair(two, "tablet", 102u64)?
+        let pa = match a { .Some(v) => v, .None => { assert false; return } }
+        let pb = match b { .Some(v) => v, .None => { assert false; return } }
+        assert d.list().len() == 2u64
+        assert d.revoke(pb.device.id)?
+        assert d.check(pa.token, 103u64)? is .Some
+        assert d.check(pb.token, 103u64)? is .None
+    }
+}
+
+test "pairing rate limit: ten failures in a minute, then wait; success does not add" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-limit")?
+        defer td.close_quiet()
+        let d: Devices = Devices.new(td.join("d.json")?)
+        let limiter: PairLimiter = PairLimiter.new()
+        for i in 0..10u64 {
+            assert limiter.allows(i * 1000u64)
+            let r: Result<Option<Paired>, str> = d.pair_limited("wrong", "phone", i * 1000u64, mut limiter)?
+            match r {
+                .Ok(None) => (),
+                _ => assert false,
+            }
+        }
+        assert !limiter.allows(10_000u64)
+        let blocked: Result<Option<Paired>, str> = d.pair_limited("wrong", "phone", 10_000u64, mut limiter)?
+        match blocked {
+            .Err(msg) => assert msg == PAIR_LIMIT_MESSAGE,
+            .Ok(_) => assert false,
+        }
+        // A success resets nothing but does not add to the window; old failures age out after 60 s.
+        let code: str = d.code(50_000u64)?
+        assert limiter.allows(61_001u64)
+        let ok: Result<Option<Paired>, str> = d.pair_limited(code, "phone", 61_001u64, mut limiter)?
+        match ok {
+            .Ok(.Some(p)) => assert p.device.name == "phone",
+            _ => assert false,
+        }
+        // failures at 2s..9s are still inside the 60s window at 61s; the old ones aged out.
+        assert limiter.failures.len() == 8u64
+        assert limiter.allows(70_001u64)
+        assert limiter.failures.len() == 0u64
+    }
+}
+
+test "device names are trimmed and capped to 60 characters, Unicode safe, default device" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-names")?
+        defer td.close_quiet()
+        let d: Devices = Devices.new(td.join("n.json")?)
+        let code: str = d.code(0u64)?
+        let paired: Option<Paired> = d.pair(code, std.text.repeat("é", 70u64), 1u64)?
+        let p = match paired { .Some(v) => v, .None => { assert false; return } }
+        assert std.text.char_count(p.device.name) == 60u64
+        let code2: str = d.code(2u64)?
+        let unnamed: Option<Paired> = d.pair(code2, "   ", 3u64)?
+        match unnamed {
+            .Some(v) => assert v.device.name == "device",
+            .None => assert false,
+        }
+    }
+}

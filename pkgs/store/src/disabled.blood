@@ -1,0 +1,73 @@
+/// Extensions and skills switched off from their menu page, in ~/.kinoko/disabled.json:
+/// `{ "extensions": [...], "skills": [...] }`.
+namespace store.disabled;
+
+pub struct Disabled {
+    pub extensions: Vec<str> = []
+    pub skills: Vec<str> = []
+}
+
+pub fn disabled_path(home: str) -> str {
+    store.home.disabled_path(home)
+}
+
+fn string_array(v: Option<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match v {
+        .Some(value) => if core.jsonx.array_elems(value) is .Some(elems) {
+            for el in elems {
+                if el.as_str() is .Some(s) { out.push(s) }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn Disabled.for_kind(d: Disabled, kind: store.Toggleable) -> Vec<str> {
+    match kind {
+        store.Toggleable.Extensions => d.extensions.clone(),
+        store.Toggleable.Skills => d.skills.clone(),
+    }
+}
+
+pub fn read_disabled(home: str) -> Disabled needs { std.sys.Fs } {
+    match store.config.read_json_file(disabled_path(home)) {
+        .Some(v) => Disabled {
+            extensions: string_array(core.jsonx.object_get(v, "extensions")),
+            skills: string_array(core.jsonx.object_get(v, "skills")),
+        },
+        .None => Disabled {},
+    }
+}
+
+fn to_json(d: Disabled) -> std.json.Value {
+    let b: std.json.ObjectBuilder = core.jsonx.builder()
+    b.push("extensions", core.string_array(d.extensions))
+    b.push("skills", core.string_array(d.skills))
+    b.finish()
+}
+
+/// Switches one off (`off` true) or back on, writing a sorted list per kind.
+pub fn set_disabled(home: str, kind: store.Toggleable, name: str, off: bool) -> ()
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let all: Disabled = read_disabled(home)
+    let rest: Vec<str> = Vec.new<str>()
+    let current: Vec<str> = all.for_kind(kind)
+    for n in current {
+        if n != name { rest.push(n.clone()) }
+    }
+    if off { rest.push(name.clone()) }
+    rest.sort()
+    let updated: Disabled = match kind {
+        store.Toggleable.Extensions => Disabled { extensions: rest, skills: all.skills.clone() },
+        store.Toggleable.Skills => Disabled { extensions: all.extensions.clone(), skills: rest },
+    }
+    let text: str = "${core.jsonx.stringify_pretty(to_json(updated))}\n"
+    store.config.write_private_text(disabled_path(home), text)?
+}
+
+pub fn is_disabled(home: str, kind: store.Toggleable, name: str) -> bool needs { std.sys.Fs } {
+    read_disabled(home).for_kind(kind).contains(name)
+}

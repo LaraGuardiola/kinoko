@@ -1,0 +1,26 @@
+/// Production provider layer: OpenAI-compatible SSE through pkgs/sse.
+namespace agent
+
+pub layer Provider.Sse: Provider needs {
+    http.Tls,
+    http.HostLookup,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    fn stream(
+        options: core.ProviderOptions,
+        request: core.ProviderRequest,
+        on_event: |core.StreamEvent| -> bool,
+    ) -> core.StreamResult {
+        sse.stream_chat(options, request, on_event)
+    }
+    fn models(
+        options: core.ProviderOptions,
+        timeout_ms: u64,
+        cancel: std.tasks.CancelToken,
+    ) -> Result<Vec<sse.Served>, sse.ListModelsError> {
+        sse.list_models(options.base_url, options.api_key, timeout_ms, cancel)
+    }
+}

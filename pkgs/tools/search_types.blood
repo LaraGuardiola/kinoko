@@ -1,0 +1,229 @@
+namespace ktools;
+
+pub struct SearchQuery {
+    pub pattern: str,
+    pub mode: str,
+    pub path: str,
+    pub glob: str,
+    pub context: u64,
+    pub hidden: bool,
+    pub no_ignore: bool,
+    pub max_tokens: u64,
+    pub cwd: str,
+    pub cancel: Option<std.tasks.CancelToken>,
+}
+
+pub struct SearchHit {
+    pub path: str,
+    pub line: u64,
+    pub text: str,
+    pub is_match: bool,
+}
+
+pub struct SearchRow {
+    pub path: str,
+    pub hits: Vec<SearchHit>,
+    pub mtime: Option<std.time.Timestamp>,
+}
+
+pub struct ContentState {
+    pub rows: Vec<SearchRow>,
+    pub index: Map<str, u64>,
+    pub used: u64,
+    pub matches: u64,
+    pub truncated: bool,
+    pub max_tokens: u64,
+    pub timed_out: bool,
+    pub error: str,
+}
+
+pub struct FilesState {
+    pub rows: Vec<SearchRow>,
+    pub truncated: bool,
+    pub max_tokens: u64,
+    pub timed_out: bool,
+    pub error: str,
+}
+
+pub struct ScanNote {
+    pub timed_out: bool,
+    pub error: str,
+}
+
+pub fn content_state_new(max_tokens: u64) -> ContentState {
+    ContentState {
+        rows: Vec.new(),
+        index: Map.new<str, u64>(),
+        used: 0u64,
+        matches: 0u64,
+        truncated: false,
+        max_tokens,
+        timed_out: false,
+        error: "",
+    }
+}
+
+pub fn files_state_new(max_tokens: u64) -> FilesState {
+    FilesState { rows: Vec.new(), truncated: false, max_tokens, timed_out: false, error: "" }
+}
+
+/// Accepts one hit unless the byte/4 token budget is reached (false => stop scanning).
+pub fn content_accept(mut st: ContentState, hit: SearchHit) -> bool {
+    let text: str = trim_around(hit.text, 160u64);
+    let cost: u64 = estimate_tokens("${hit.path}:${hit.line}: ${text}");
+    if st.used + cost > st.max_tokens {
+        st.truncated = true;
+        return false
+    };
+    st.used += cost;
+    if hit.is_match { st.matches += 1u64 };
+    let idx_opt: Option<u64> = st.index.lookup(hit.path.clone());
+    let new_hit: SearchHit = SearchHit { path: hit.path.clone(), line: hit.line, text, is_match: hit.is_match };
+    match idx_opt {
+        .Some(ridx) => {
+            let row: SearchRow = st.rows.get(ridx) ?? SearchRow { path: hit.path.clone(), hits: Vec.new(), mtime: Option.None };
+            row.hits.push(new_hit);
+            let _ = try { st.rows.set(ridx, row)?; true } catch { NotFound { .. } => false };
+        },
+        .None => {
+            let ridx: u64 = st.rows.len();
+            let hits: Vec<SearchHit> = [new_hit];
+            st.rows.push(SearchRow { path: hit.path.clone(), hits, mtime: Option.None });
+            let _ = st.index.insert(hit.path.clone(), ridx)
+        },
+    };
+    true
+}
+
+pub fn files_accept(mut st: FilesState, rel: str) {
+    st.rows.push(SearchRow { path: rel.clone(), hits: Vec.new(), mtime: Option.None })
+}
+
+fn mtime_of(root: str, rel: str) -> Option<std.time.Timestamp> needs { std.sys.Fs } {
+    let path: str = std.path.join_in(std.path.host_flavor(), root, rel);
+    let st: Option<std.sys.Stat> = try {
+        Option.Some { value: std.sys.Fs.stat(path)? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    };
+    match st {
+        .Some(value) => Option.Some(value.modified),
+        .None => Option.None,
+    }
+}
+
+fn mtime_cmp(a: Option<std.time.Timestamp>, b: Option<std.time.Timestamp>) -> std.Ordering {
+    match a {
+        .Some(av) => match b {
+            .Some(bv) => av.cmp(bv),
+            .None => std.Ordering.Greater,
+        },
+        .None => match b {
+            .Some(_) => std.Ordering.Less,
+            .None => std.Ordering.Equal,
+        },
+    }
+}
+
+fn sort_rows(mut rows: Vec<SearchRow>, by_hits: bool) {
+    rows.sort_by(|a: SearchRow, b: SearchRow| -> std.Ordering {
+        if by_hits {
+            let ah: u64 = a.hits.len();
+            let bh: u64 = b.hits.len();
+            if ah != bh { return if ah > bh { std.Ordering.Less } else { std.Ordering.Greater } }
+        };
+        let mc: std.Ordering = mtime_cmp(a.mtime, b.mtime);
+        if !(mc is std.Ordering.Equal) {
+            return if mc is std.Ordering.Greater { std.Ordering.Less } else { std.Ordering.Greater }
+        };
+        a.path.cmp(b.path)
+    })
+}
+
+pub fn finish_content(mut st: ContentState, query: SearchQuery) -> str needs { std.sys.Fs } {
+    for i in 0..st.rows.len() {
+        let row: SearchRow = st.rows.get(i) ?? SearchRow { path: "", hits: Vec.new(), mtime: Option.None };
+        row.mtime = mtime_of(query.path, row.path);
+        let _ = try { st.rows.set(i, row)?; true } catch { NotFound { .. } => false }
+    };
+    sort_rows(mut st.rows, true);
+    let out: str = "";
+    for i in 0..st.rows.len() {
+        let row: SearchRow = st.rows.get(i) ?? SearchRow { path: "", hits: Vec.new(), mtime: Option.None };
+        if row.hits.len() == 0u64 { continue };
+        if out.len > 0u64 { out.push("\n") };
+        out.push(row.path);
+        for hi in 0..row.hits.len() {
+            let hit: SearchHit = row.hits[hi];
+            let mark: str = if hit.is_match { ":" } else { "-" };
+            out.push("\n${hit.line}${mark} ${hit.text}")
+        }
+    };
+    if st.truncated {
+        if out.len > 0u64 { out.push("\n") };
+        out.push("[budget reached after ${st.matches} matches — narrow with `path`, `glob`, or a more specific pattern]")
+    } else if st.rows.len() == 0u64 {
+        out.push("[no matches for `${query.pattern}` in ${query.path}]")
+    };
+    if st.timed_out {
+        if out.len > 0u64 { out.push("\n") };
+        out.push("[search timed out after 10s]")
+    };
+    if st.error.len > 0u64 {
+        if out.len > 0u64 { out.push("\n") };
+        out.push("ERROR: search failed: ${st.error}")
+    };
+    out
+}
+
+pub fn looks_like_glob(pattern: str) -> bool {
+    for i in 0..pattern.len {
+        let b: u8 = pattern.byte(i);
+        if b == 42u8 || b == 63u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 { return true }
+    };
+    false
+}
+
+pub fn finish_files(mut st: FilesState, query: SearchQuery) -> str needs { std.sys.Fs } {
+    for i in 0..st.rows.len() {
+        let row: SearchRow = st.rows.get(i) ?? SearchRow { path: "", hits: Vec.new(), mtime: Option.None };
+        row.mtime = mtime_of(query.path, row.path);
+        let _ = try { st.rows.set(i, row)?; true } catch { NotFound { .. } => false }
+    };
+    sort_rows(mut st.rows, false);
+    let out: str = "";
+    let used: u64 = 0u64;
+    let count: u64 = 0u64;
+    for i in 0..st.rows.len() {
+        let row: SearchRow = st.rows.get(i) ?? SearchRow { path: "", hits: Vec.new(), mtime: Option.None };
+        let path: str = row.path;
+        let cost: u64 = estimate_tokens(path);
+        if used + cost > st.max_tokens {
+            st.truncated = true;
+            break
+        };
+        used += cost;
+        count += 1u64;
+        if out.len > 0u64 { out.push("\n") };
+        out.push(path)
+    };
+    if st.truncated {
+        if out.len > 0u64 { out.push("\n") };
+        out.push("[budget reached: more files remain — narrow with `glob` or a narrower `path`]")
+    } else if count == 0u64 {
+        if !looks_like_glob(query.pattern) {
+            out.push("[no files whose NAME matches `${query.pattern}` in ${query.path} — in files mode `pattern` is a glob; to search inside files use mode \"content\"]")
+        } else {
+            out.push("[no files matching `${query.pattern}` in ${query.path}]")
+        }
+    };
+    if st.timed_out {
+        if out.len > 0u64 { out.push("\n") };
+        out.push("[search timed out after 10s]")
+    };
+    if st.error.len > 0u64 {
+        if out.len > 0u64 { out.push("\n") };
+        out.push("ERROR: search failed: ${st.error}")
+    };
+    out
+}

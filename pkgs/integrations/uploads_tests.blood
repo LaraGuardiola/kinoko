@@ -1,0 +1,65 @@
+namespace integrations.uploads
+
+test "safe names keep the last ordinary component or fall back to file" {
+    assert safe_name("hello world.txt") == "hello world.txt"
+    assert safe_name("a b/c?.txt") == "c_.txt"
+    assert safe_name("../../etc/passwd") == "passwd"
+    assert safe_name("  ..  ") == ".."
+    assert safe_name("") == "file"
+    assert safe_name("???") == "___"
+    assert safe_component("café?.txt") == "caf__.txt"
+    assert safe_name("café?.txt") == "caf__.txt"
+    assert safe_name("  ") == "file"
+}
+
+test "stamp formats UTC YYYYMMDD-HHMMSS" {
+    // 2026-10-12T10:00:00Z
+    assert stamp(1_791_799_200_000u64) == "20261012-100000"
+}
+
+test "uploads save with numbered names, preserve images and write prompt notes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-uploads")?
+        defer td.close_quiet()
+        let dir: str = td.join("uploads")?
+        let files: Vec<Upload> = [
+            Upload { name: "hello.txt", mime: .Some("text/plain"), data: "YWJj" },
+            Upload { name: "screen.png", mime: .Some("image/png"), data: "aGVsbG8=" },
+            Upload { name: "ignored.bin", mime: .None, data: "" },
+        ]
+        let good: Vec<Upload> = uploads_of(files)
+        assert good.len() == 2u64
+        // 2026-10-12T10:00:00Z
+        let res: SavedUploads = save_uploads(dir.clone(), good, 1_791_799_200_000u64)?
+        assert res.saved.len() == 2u64
+        assert res.saved[0].path == "${dir}/20261012-100000-1-hello.txt"
+        assert res.saved[0].size == 3u64
+        assert res.saved[1].path == "${dir}/20261012-100000-2-screen.png"
+        assert res.saved[1].size == 5u64
+        assert std.sys.Fs.read_text(res.saved[0].path.clone())? == "abc"
+        assert res.images.len() == 1u64
+        assert res.images[0].mime == "image/png"
+        assert res.images[0].data == "aGVsbG8="
+        let dst = std.sys.Fs.lstat(dir)?
+        assert (dst.mode & 0o777u16) == 0o700u16
+        let text: str = with_uploads("  see attached  ", res.saved)
+        assert text == "see attached\n\n[sent from the phone: ${dir}/20261012-100000-1-hello.txt (3 B)]\n[sent from the phone: ${dir}/20261012-100000-2-screen.png (5 B)]"
+        assert with_uploads("", []) == ""
+    }
+}
+
+test "single upload omits the -N suffix and size/prompt helpers match" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-one")?
+        defer td.close_quiet()
+        let dir: str = td.join("up")?
+        let res: SavedUploads = save_uploads(dir.clone(), [Upload { name: "a.txt", data: "eA==" }], 0u64)?
+        assert res.saved[0].path.ends_with("-a.txt")
+        assert !res.saved[0].path.contains("19700101-000000-1")
+        assert size_text(512u64) == "512 B"
+        assert size_text(1536u64) == "2 KB"
+        assert size_text(1_572_864u64) == "1.5 MB"
+        assert file_prompt(.None, "/tmp/x", 10u64) == "[sent from Telegram: /tmp/x (10 B)]"
+        assert file_prompt(.Some(" hi "), "/tmp/x", 10u64) == "hi\n\n[sent from Telegram: /tmp/x (10 B)]"
+    }
+}

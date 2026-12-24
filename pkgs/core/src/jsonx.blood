@@ -1,0 +1,317 @@
+/// Dynamic JSON helpers over std.json.Value for arbitrary model/config/session data.
+namespace core.jsonx;
+
+pub fn parse(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(text)?
+}
+
+pub fn parse_opt(text: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn stringify(v: std.json.Value) -> str {
+    std.json.encode(v)
+}
+
+pub fn stringify_pretty(v: std.json.Value) -> str {
+    let raw: str = stringify(v)
+    std.json.format_pretty(raw) ?? raw
+}
+
+pub fn null_value() -> std.json.Value {
+    .Null
+}
+
+pub fn bool_value(x: bool) -> std.json.Value {
+    .Bool { value: x }
+}
+
+pub fn i64_value(x: i64) -> std.json.Value {
+    std.json.Value.from_i64(x)
+}
+
+pub fn u64_value(x: u64) -> std.json.Value {
+    std.json.Value.from_u64(x)
+}
+
+pub fn f64_value(x: f64) -> std.json.Value {
+    std.json.Value.from_f64(x)
+}
+
+pub fn str_value(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+pub fn array() -> std.json.Value {
+    .List { items: std.buf.new<std.json.Value>() }
+}
+
+pub fn object() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+pub fn builder() -> std.json.ObjectBuilder {
+    std.json.object()
+}
+
+pub fn object_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        .Some(v.get(key)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+pub fn object_get_str(v: std.json.Value, key: str) -> Option<str> {
+    match object_get(v, key) {
+        .Some(child) => child.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn object_get_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match object_get(v, key) {
+        .Some(child) => child.as_i64(),
+        .None => .None,
+    }
+}
+
+pub fn object_get_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match object_get(v, key) {
+        .Some(child) => child.as_u64(),
+        .None => .None,
+    }
+}
+
+pub fn object_get_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match object_get(v, key) {
+        .Some(child) => child.as_f64(),
+        .None => .None,
+    }
+}
+
+pub fn object_get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match object_get(v, key) {
+        .Some(child) => child.as_bool(),
+        .None => .None,
+    }
+}
+
+/// Dotted path lookup: object keys, and decimal indices on arrays. Returns an owned copy.
+pub fn lookup(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    if path.len == 0u64 { return .Some(v.clone()) }
+    let parts: Vec<str> = path.split(".")
+    let cur: std.json.Value = v.clone()
+    for part in parts {
+        let next: Option<std.json.Value> = match cur {
+            .Object { .. } => object_get(cur, part),
+            .List { items } => {
+                let idx: Option<u64> = try { .Some(std.num.parse_u64(part)?) } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                match idx {
+                    .Some(i) => if i < items.len() { .Some(items.get(i).clone()) } else { .None },
+                    .None => .None,
+                }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } => .None,
+        }
+        let .Some(n) = next else { return .None }
+        cur = n
+    }
+    .Some(cur)
+}
+
+pub fn lookup_str(v: std.json.Value, path: str) -> Option<str> {
+    match lookup(v, path) {
+        .Some(child) => child.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn lookup_i64(v: std.json.Value, path: str) -> Option<i64> {
+    match lookup(v, path) {
+        .Some(child) => child.as_i64(),
+        .None => .None,
+    }
+}
+
+pub fn lookup_u64(v: std.json.Value, path: str) -> Option<u64> {
+    match lookup(v, path) {
+        .Some(child) => child.as_u64(),
+        .None => .None,
+    }
+}
+
+pub fn lookup_f64(v: std.json.Value, path: str) -> Option<f64> {
+    match lookup(v, path) {
+        .Some(child) => child.as_f64(),
+        .None => .None,
+    }
+}
+
+pub fn lookup_bool(v: std.json.Value, path: str) -> Option<bool> {
+    match lookup(v, path) {
+        .Some(child) => child.as_bool(),
+        .None => .None,
+    }
+}
+
+/// Sets or replaces a field on an object. Returns false if `target` is not an object.
+pub fn set_field(mut target: std.json.Value, key: str, value: std.json.Value) -> bool {
+    match target {
+        .Object { keys, values } => {
+            let wk = keys.clone()
+            let wv = values.clone()
+            let n: u64 = std.num.min<u64>(wk.len(), wv.len())
+            let found_at: Option<u64> = loop (i: u64 = 0) {
+                if i == n { break .None }
+                else if wk.get(i) == key { break .Some(i) }
+                else { continue(i + 1) }
+            }
+            if found_at is .Some(iv) {
+                wv.set(iv, value.clone())
+            } else {
+                wk.push(key.clone())
+                wv.push(value.clone())
+            }
+            target = .Object { keys: wk, values: wv }
+            true
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => false,
+    }
+}
+
+/// Removes a field from an object (all duplicates). Returns true if something was removed.
+pub fn remove_field(mut target: std.json.Value, key: str) -> bool {
+    match target {
+        .Object { keys, values } => {
+            let new_keys: buf<str> = std.buf.new<str>()
+            let new_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let removed: bool = false
+            for i in 0..n {
+                if keys.get(i) == key {
+                    removed = true
+                } else {
+                    new_keys.push(keys.get(i).clone())
+                    new_values.push(values.get(i).clone())
+                }
+            }
+            target = .Object { keys: new_keys, values: new_values }
+            removed
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => false,
+    }
+}
+
+/// Appends an item to a list. Returns false if `target` is not a list.
+pub fn push_item(mut target: std.json.Value, value: std.json.Value) -> bool {
+    match target {
+        .List { items } => {
+            let list = items.clone()
+            list.push(value.clone())
+            target = .List { items: list }
+            true
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => false,
+    }
+}
+
+pub fn array_len(v: std.json.Value) -> Option<u64> {
+    match v {
+        .List { items } => .Some(items.len()),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => .None,
+    }
+}
+
+pub fn array_elems(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(items.get(i).clone())
+            }
+            .Some(out)
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => .None,
+    }
+}
+
+pub fn array_get(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    match v {
+        .List { items } => if i < items.len() { .Some(items.get(i).clone()) } else { .None },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => .None,
+    }
+}
+
+pub fn object_keys(v: std.json.Value) -> Option<Vec<str>> {
+    match v {
+        .Object { keys, .. } => {
+            let out: Vec<str> = Vec.with_capacity(keys.len())
+            for i in 0..keys.len() {
+                out.push(keys.get(i).clone())
+            }
+            .Some(out)
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => .None,
+    }
+}
+
+pub fn parse_bool_text(text: str) -> Option<bool> {
+    if text == "true" || text == "1" { .Some(true) }
+    else if text == "false" || text == "0" { .Some(false) }
+    else { .None }
+}
+
+pub fn as_string(v: std.json.Value) -> Option<str> {
+    v.as_str()
+}
+
+pub fn as_bool_value(v: std.json.Value) -> Option<bool> {
+    v.as_bool()
+}
+
+pub fn as_i64_value(v: std.json.Value) -> Option<i64> {
+    v.as_i64()
+}
+
+pub fn as_u64_value(v: std.json.Value) -> Option<u64> {
+    v.as_u64()
+}
+
+pub fn as_f64_value(v: std.json.Value) -> Option<f64> {
+    v.as_f64()
+}
+
+pub fn number_text(v: std.json.Value) -> Option<str> {
+    match v {
+        .Number { value } => .Some(value.text.clone()),
+        .Null | .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+pub fn string_or(v: std.json.Value, default: str) -> str {
+    v.as_str() ?? default.clone()
+}
+
+pub fn i64_or(v: std.json.Value, default: i64) -> i64 {
+    v.as_i64() ?? default
+}
+
+pub fn u64_or(v: std.json.Value, default: u64) -> u64 {
+    v.as_u64() ?? default
+}
+
+pub fn f64_or(v: std.json.Value, default: f64) -> f64 {
+    v.as_f64() ?? default
+}
+
+pub fn bool_or(v: std.json.Value, default: bool) -> bool {
+    v.as_bool() ?? default
+}

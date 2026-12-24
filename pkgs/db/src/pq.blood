@@ -1,0 +1,215 @@
+/// X25519-ML-KEM-768 hybrid KEM, KPQ1 seal/open, AEAD/KDF helpers for Kinoko.
+namespace kinoko_db
+
+pub const HYBRID_PK_LEN: u64 = 1216u64
+pub const HYBRID_SK_LEN: u64 = 2464u64
+pub const HYBRID_CT_LEN: u64 = 1120u64
+pub const KEM_CT_LEN: u64 = 1120u64
+pub const KPQ_MAGIC: str = "KPQ1"
+pub const HYBRID_COMBINER_LABEL: str = "KINO-PQ-X25519-MLKEM768-v1"
+
+pub struct HybridKeyPair {
+    pub algorithm: str,
+    pub public_key: Vec<u8>,
+    pub secret_key: Vec<u8>,
+}
+
+priv fn arr32_from_vec(v: Vec<u8>) -> [u8; 32] fails { PqError } {
+    if v.len() != 32u64 { fail PqError.InvalidLength }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = v[i] }
+    out
+}
+
+priv fn random32() -> [u8; 32] needs { std.sys.Random } fails { PqError } {
+    let v: Vec<u8> = try { std.sys.Random.bytes(32u64)? } catch { _ => fail PqError.Random }
+    arr32_from_vec(v)?
+}
+
+priv fn random12() -> [u8; 12] needs { std.sys.Random } fails { PqError } {
+    let v: Vec<u8> = try { std.sys.Random.bytes(12u64)? } catch { _ => fail PqError.Random }
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { out[i] = v[i] }
+    out
+}
+
+priv fn slice32(src: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = src[at + i] }
+    out
+}
+
+priv fn x25519_pub(sk: [u8; 32]) -> [u8; 32] {
+    std.crypto.x25519_public(sk)
+}
+
+priv fn x25519_shared_err(sk: [u8; 32], pk: [u8; 32]) -> [u8; 32] fails { PqError } {
+    let ss: [u8; 32] = try { std.crypto.x25519_shared(sk, pk)? } catch { _ => fail PqError.Crypto }
+    ss
+}
+
+priv fn hybrid_combine(mlkem_ss: [u8; 32], x25519_ss: [u8; 32], eph_pk: [u8; 32], x25519_pk: [u8; 32]) -> [u8; 32] {
+    let label: [u8] = HYBRID_COMBINER_LABEL
+    let buf: Vec<u8> = Vec.with_capacity(32u64 + 32u64 + 32u64 + 32u64 + label.len() * 2u64)
+    buf.push_bytes(mlkem_ss)
+    buf.push_bytes(x25519_ss)
+    buf.push_bytes(eph_pk)
+    buf.push_bytes(x25519_pk)
+    buf.push_bytes(label)
+    buf.push_bytes(label)
+    std.crypto.sha3_256(buf.view_of())
+}
+
+pub fn hybrid_generate_key_pair() -> HybridKeyPair needs { std.sys.Random } fails { PqError } {
+    let x_sk: [u8; 32] = random32()?
+    let x_pk: [u8; 32] = x25519_pub(x_sk)
+    let mlkem_kp = mlkem768_keygen()?
+    let pk: Vec<u8> = Vec.with_capacity(1216u64)
+    pk.push_bytes(x_pk)
+    pk.push_bytes(mlkem_kp.public_key.view_of())
+    let sk: Vec<u8> = Vec.with_capacity(2464u64)
+    sk.push_bytes(x_sk)
+    sk.push_bytes(x_pk)
+    sk.push_bytes(mlkem_kp.secret_key.view_of())
+    std.mem.volatile_zero(mut x_sk)
+    HybridKeyPair { algorithm: PQ_ALGORITHM, public_key: move pk, secret_key: move sk }
+}
+priv fn hybrid_encapsulate_internal(pk: [u8], ephem_sk: [u8; 32], m: [u8; 32]) -> (Vec<u8>, [u8; 32]) fails { PqError } {
+    if pk.len() != 1216u64 { fail PqError.InvalidLength }
+    let x_pk: [u8; 32] = slice32(pk, 0u64)
+    let mlkem_ek: [u8] = pk[32..1216]
+    let eph_pk: [u8; 32] = x25519_pub(ephem_sk)
+    let x_ss: [u8; 32] = x25519_shared_err(ephem_sk, x_pk)?
+    let (mlkem_ct, mlkem_ss) = mlkem768_encaps_internal(mlkem_ek, m)?
+    let ss: [u8; 32] = hybrid_combine(mlkem_ss, x_ss, eph_pk, x_pk)
+    let ct: Vec<u8> = Vec.with_capacity(1120u64)
+    ct.push_bytes(eph_pk)
+    ct.push_bytes(mlkem_ct.view_of())
+    std.mem.volatile_zero(mut x_ss)
+    std.mem.volatile_zero(mut mlkem_ss)
+    (move ct, ss)
+}
+
+pub fn hybrid_encapsulate(pk: [u8]) -> (Vec<u8>, [u8; 32]) needs { std.sys.Random } fails { PqError } {
+    if pk.len() != 1216u64 { fail PqError.InvalidLength }
+    let x_pk: [u8; 32] = slice32(pk, 0u64)
+    let ephem_sk: [u8; 32] = random32()?
+    let eph_pk: [u8; 32] = x25519_pub(ephem_sk)
+    let x_ss: [u8; 32] = x25519_shared_err(ephem_sk, x_pk)?
+    std.mem.volatile_zero(mut ephem_sk)
+    let (mlkem_ct, mlkem_ss) = mlkem768_encaps(pk[32..1216])?
+    let ss: [u8; 32] = hybrid_combine(mlkem_ss, x_ss, eph_pk, x_pk)
+    let ct: Vec<u8> = Vec.with_capacity(1120u64)
+    ct.push_bytes(eph_pk)
+    ct.push_bytes(mlkem_ct.view_of())
+    std.mem.volatile_zero(mut x_ss)
+    std.mem.volatile_zero(mut mlkem_ss)
+    (move ct, ss)
+}
+pub fn hybrid_decapsulate(ct: [u8], sk: [u8]) -> [u8; 32] fails { PqError } {
+    if ct.len() != 1120u64 { fail PqError.InvalidCiphertext }
+    if sk.len() != 2464u64 { fail PqError.InvalidKey }
+    let eph_pk: [u8; 32] = slice32(ct, 0u64)
+    let mlkem_ct: [u8] = ct[32..1120]
+    let x_sk: [u8; 32] = slice32(sk, 0u64)
+    let x_pk: [u8; 32] = slice32(sk, 32u64)
+    let mlkem_dk: [u8] = sk[64..2464]
+    let x_ss: [u8; 32] = x25519_shared_err(x_sk, eph_pk)?
+    let mlkem_ss: [u8; 32] = mlkem768_decaps(mlkem_ct, mlkem_dk)?
+    let ss: [u8; 32] = hybrid_combine(mlkem_ss, x_ss, eph_pk, x_pk)
+    std.mem.volatile_zero(mut x_ss)
+    std.mem.volatile_zero(mut mlkem_ss)
+    ss
+}
+
+pub fn aead_seal(key: [u8; 32], cipher_id: u8, nonce: [u8; 12], aad: [u8], plain: [u8]) -> Vec<u8> fails { PqError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plain.len() + 16u64)
+    if cipher_id == CIPHER_AES_256_GCM {
+        try { std.crypto.aes_gcm_seal(key, nonce, aad, plain, mut out)? } catch { _ => fail PqError.Crypto }
+    } else if cipher_id == CIPHER_CHACHA20_POLY1305 {
+        try { std.crypto.chacha20_poly1305_seal(key, nonce, aad, plain, mut out)? } catch { _ => fail PqError.Crypto }
+    } else {
+        fail PqError.InvalidCiphertext
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn aead_open(key: [u8; 32], cipher_id: u8, nonce: [u8; 12], aad: [u8], sealed: [u8]) -> Vec<u8> fails { PqError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sealed.len())
+    if cipher_id == CIPHER_AES_256_GCM {
+        try { std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut out)? } catch {
+            std.crypto.AeadError.BadTag => fail PqError.BadTag,
+            _ => fail PqError.Crypto,
+        }
+    } else if cipher_id == CIPHER_CHACHA20_POLY1305 {
+        try { std.crypto.chacha20_poly1305_open(key, nonce, aad, sealed, mut out)? } catch {
+            std.crypto.AeadOpenError.BadTag => fail PqError.BadTag,
+            _ => fail PqError.Crypto,
+        }
+    } else {
+        fail PqError.InvalidCiphertext
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn derive_key_passphrase(passphrase: str, salt: [u8; 32], iterations: u32) -> [u8; 32] fails { PqError } {
+    if iterations == 0u32 { fail PqError.InvalidKey }
+    let pass: [u8] = passphrase
+    let first: Vec<u8> = Vec.with_capacity(36u64)
+    first.push_bytes(salt)
+    first.push_bytes([0u8, 0u8, 0u8, 1u8])
+    let u1: [u8; 64] = std.crypto.hmac_sha512(pass, first.view_of())
+    let t: [u8; 64] = u1
+    let prev: [u8; 64] = u1
+    let round: u32 = 1u32
+    while round < iterations {
+        let next: [u8; 64] = std.crypto.hmac_sha512(pass, prev)
+        for i in 0..64u64 { t[i] = t[i] ^ next[i] }
+        for i in 0..64u64 { prev[i] = next[i] }
+        round += 1u32
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = t[i] }
+    std.mem.volatile_zero(mut u1)
+    std.mem.volatile_zero(mut t)
+    std.mem.volatile_zero(mut prev)
+    out
+}
+
+pub fn hkdf_subkey(master: [u8; 32], info: [u8]) -> [u8; 32] {
+    std.crypto.hmac_sha256(master, info)
+}
+
+pub fn hmac_sha256_bytes(key: [u8; 32], data: [u8]) -> [u8; 32] {
+    std.crypto.hmac_sha256(key, data)
+}
+
+pub fn seal(plaintext: [u8], pk: [u8], aad: [u8], cipher_id: u8) -> Vec<u8> needs { std.sys.Random } fails { PqError } {
+    if cipher_id != CIPHER_AES_256_GCM && cipher_id != CIPHER_CHACHA20_POLY1305 { fail PqError.InvalidCiphertext }
+    let (ct, ss) = hybrid_encapsulate(pk)?
+    let nonce: [u8; 12] = random12()?
+    let aead_ct: Vec<u8> = aead_seal(ss, cipher_id, nonce, aad, plaintext)?
+    std.mem.volatile_zero(mut ss)
+    let out: Vec<u8> = Vec.with_capacity(4u64 + 1u64 + 1120u64 + 12u64 + aead_ct.len())
+    out.push_bytes(KPQ_MAGIC)
+    out.push(cipher_id)
+    out.push_bytes(ct.view_of())
+    out.push_bytes(nonce)
+    out.push_bytes(aead_ct.view_of())
+    out
+}
+
+pub fn open(sealed: [u8], sk: [u8], aad: [u8]) -> Vec<u8> fails { PqError } {
+    let header_len: u64 = 4u64 + 1u64 + 1120u64 + 12u64
+    if sealed.len() < header_len + 16u64 { fail PqError.InvalidCiphertext }
+    if sealed[0..4] != b"KPQ1" { fail PqError.InvalidCiphertext }
+    let cipher_id: u8 = sealed[4u64]
+    let ct: [u8] = sealed[5u64..(5u64 + 1120u64)]
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { nonce[i] = sealed[5u64 + 1120u64 + i] }
+    let ct_and_tag: [u8] = sealed[header_len..]
+    let ss: [u8; 32] = hybrid_decapsulate(ct, sk)?
+    let res = aead_open(ss, cipher_id, nonce, aad, ct_and_tag)?
+    std.mem.volatile_zero(mut ss)
+    res
+}
