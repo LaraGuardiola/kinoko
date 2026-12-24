@@ -1888,3 +1888,16 @@ Deferred, for whenever a second wire format is actually needed:
   replay key check; `blood check`, `blood lint` 0 warnings, 463/463 tests, 8000-line highlight
   fuzz; rebuilt and installed `~/.local/bin/kinoko`. Repeated the Vue composables prompt at 190
   columns with the real extensions: survived to IDLE.
+
+## fix/diff-stack-narrow: edit diffs go vertical on narrow screens
+
+- Raised the split-diff breakpoint (`render.SPLIT_DIFF_MIN`) from 100 to 150 columns. A
+  fullscreen terminal still shows old/new side by side; a half-screen terminal (~110 columns in
+  the user's foot setup) now uses the unified one-column view so removed/added lines accumulate
+  vertically. Resize already redraws stored tool sources, so an open edit block reflows between
+  both layouts when the window narrows/widens.
+- Added a regression test: side-by-side at `SPLIT_DIFF_MIN`, stacked at `SPLIT_DIFF_MIN - 1`,
+  and an App resize from wide to narrow that redraws the stored edit diff stacked.
+  `blood check`, `blood lint` 0 warnings, 464/464 tests; rebuilt and installed `~/.local/bin/kinoko`.
+- Assumption: 150 columns is the threshold separating fullscreen split from narrow stacked; no
+  manual toggle was added.

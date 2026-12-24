@@ -809,6 +809,42 @@ test "new session and resumed session events reset state and replay" {
     }
 }
 
+fn diff_has_paired_row(text: str) -> bool {
+    let paired: bool = false
+    for row in text.split("\n") {
+        if row.contains("-old") && row.contains("+new") { paired = true }
+    }
+    paired
+}
+
+test "edit diff stays stacked on narrow screens and reflows split on resize" {
+    provide { render.FenceHooks.None } {
+        let tool: ToolView = ToolView {
+            id: .Some("e1"),
+            name: "edit",
+            args: "a.ts",
+            output: "edited a.ts",
+            diff: .Some("--- a.ts\n+++ b.ts\n@@ -1 +1 @@\n-old\n+new"),
+        }
+        let wide: str = plain(tool_block(tool.clone(), true, render.SPLIT_DIFF_MIN))
+        assert diff_has_paired_row(wide)
+        let narrow: str = plain(tool_block(tool.clone(), true, render.SPLIT_DIFF_MIN - 1u64))
+        assert !diff_has_paired_row(narrow)
+        assert narrow.contains("-old") && narrow.contains("+new")
+
+        let a: App = App.new(test_opts())
+        a.resize(render.SPLIT_DIFF_MIN + 80u64, 45u64)
+        let printed: str = plain(tool_block(tool.clone(), true, a.print_width() + 2u64))
+        assert diff_has_paired_row(printed)
+        a.print_block_ex(.Tool, tool_block(tool.clone(), true, a.print_width() + 2u64), .None, .Some("tool:e1"), .Some(tool.clone()))
+        let _ = drain(mut a)
+        a.resize(render.SPLIT_DIFF_MIN - 20u64, 45u64)
+        let redrawn: str = plain(drain(mut a))
+        assert redrawn.contains("-old") && redrawn.contains("+new")
+        assert !diff_has_paired_row(redrawn)
+    }
+}
+
 test "write and edit tool blocks draw code and diff panels" {
     provide { render.FenceHooks.None } {
         let a: App = App.new(test_opts())
