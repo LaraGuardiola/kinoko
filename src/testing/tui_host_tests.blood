@@ -93,6 +93,52 @@ test "tui host helpers: link JSON replies, images and model equality" {
     assert core.jsonx.object_get_str(info, "kind") == .Some("run")
 }
 
+test "tui host state: extension ui queue actions and background jobs" {
+    provide {
+        ExtHost.Live,
+        ExtUiHost.None,
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let state: std.sync.Shared<std.sync.Mutex<HostState>> = host_test_state("m", false)
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            host_ext_queue_apply(mut st, "{\"op\":\"status\",\"text\":\"● queued\"}")
+            host_ext_queue_apply(mut st, "{\"op\":\"send\",\"text\":\"from queue\",\"as\":\"prompt\"}")
+        })
+        let (status, work_len): (Option<str>, u64) = std.sync.Shared.with_mutex<HostState, (Option<str>, u64)>(
+            state,
+            |mut st: HostState| -> (Option<str>, u64) { (st.ext_status.clone(), st.work.len()) },
+        )
+        assert status == .Some("● queued")
+        assert work_len == 1u64
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            host_ext_queue_apply(mut st, "{\"op\":\"status\",\"text\":null}")
+        })
+        let cleared: Option<str> = std.sync.Shared.with_mutex<HostState, Option<str>>(
+            state,
+            |mut st: HostState| -> Option<str> { st.ext_status.clone() },
+        )
+        assert cleared is .None
+        provide { ExtUiHost.Kinoko(move host_state_share(state)) } {
+            match ExtUiHost.background("printf bg-ext-test", "/tmp") {
+                .Some(job) => assert job.id > 0u64 && job.log.len > 0u64,
+                .None => assert false,
+            }
+        }
+        let jobs_h = std.sync.Shared.with_mutex<HostState, std.sync.Shared<std.sync.Mutex<agent.JobsState>>>(
+            state,
+            |mut st: HostState| -> std.sync.Shared<std.sync.Mutex<agent.JobsState>> { std.sync.Shared.share(st.jobs) },
+        )
+        agent.jobs_kill_all(jobs_h)
+        std.sync.Shared.release_mutex(move jobs_h)
+        host_state_release(move state)
+    }
+}
+
 test "tui host state: ExtUiHost queues work, status, options and commands" {
     provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live } {
         let state: std.sync.Shared<std.sync.Mutex<HostState>> = host_test_state("m", false)

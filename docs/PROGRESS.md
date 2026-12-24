@@ -1828,7 +1828,7 @@ Deferred, for whenever a second wire format is actually needed:
   overrides from `voice.json`; per-sentence `pw-play` (not overlapped) and parsed-but-unused
   `bargeInMs` are assumptions.
 - Verification: kinoko `blood check` ok; `blood lint` exit 0 / 0 warnings; `blood test --engine
-  native --release` 460/460; every extension folder `blood check`/`blood lint` ok and builds
+  native --release` 461/461; every extension folder `blood check`/`blood lint` ok and builds
   standalone; `mermaid` 12, `web` 15, `voice` 9 Blood tests pass; temp-HOME TUI loads all 15
   extensions, `/memory add` works, `/voice` reports status, fake STT/VAD voice flow sends a
   spoken prompt as `steer_now` and sets `● listening`, and the daemon exits after the TUI exits.
