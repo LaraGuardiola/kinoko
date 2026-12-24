@@ -482,7 +482,7 @@ pub fn App.render(mut a: App) {
     let showing: bool = a.slash_showing()
     if showing != a.last_mouse_menu {
         a.last_mouse_menu = showing
-        a.writes.push("\u{1b}[?1003h\u{1b}[?1006h")
+        a.writes.push(kterm.mouse_enable())
     }
 }
 
@@ -1209,7 +1209,7 @@ pub fn App.finish_shell(mut a: App, code: i32) {
     let held: Vec<HeldPrint> = std.mem.take(mut a.held_prints)
     for h in held { a.print_block_now(h.kind, h.text, h.gap, h.key) }
     a.last_mouse_menu = false
-    a.writes.push("\u{1b}[?1003h\u{1b}[?1006h")
+    a.writes.push(kterm.mouse_enable())
     if code != 0i32 {
         a.marker.warn("the shell exited with ${code}")
     }

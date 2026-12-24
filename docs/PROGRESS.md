@@ -1873,3 +1873,18 @@ Deferred, for whenever a second wire format is actually needed:
 - Verification: `blood check`, `blood lint` 0 warnings, 463/463 tests; extension mermaid
   check/lint/tests/build ok; rebuilt and installed `~/.local/bin/kinoko`; updated mermaid copied
   into `~/.kinoko/ext` and registry. `REPORTS.md` left untracked as the owner's report.
+
+## fix/unicode-highlight-click: Vue crash and replayed click-to-expand
+
+- Crash on a Vue answer at 190 columns (`utf8_boundary` in `find_sub_from`): callers passed
+  byte offsets inside multibyte chars (e.g. `→`), and `find_sub_from` sliced from them. It now
+  uses `floor_char_boundary` + `find_from` with absolute offsets; `markdown.md_find_opt` is
+  hardened the same way. A highlight fuzz pass also found `shell_var_end` returning a relative
+  offset for quoted `${...}`, which could bounds-fail in `string_run`; fixed to absolute.
+- Click-to-expand in replayed/resumed sessions: `replay_blocks` keyed tool blocks as `tool|<id>`
+  while `click_block`/`toggle_tool` require the `tool:<id>` key; replay now emits `tool:<id>`.
+  `mouse_enable` also enables 1000/1002 tracking and `Renderer.clear` resets `rows_out`.
+- Tests: added Unicode-punctuation highlight/markdown-fence and braced `$VAR` assertions plus
+  replay key check; `blood check`, `blood lint` 0 warnings, 463/463 tests, 8000-line highlight
+  fuzz; rebuilt and installed `~/.local/bin/kinoko`. Repeated the Vue composables prompt at 190
+  columns with the real extensions: survived to IDLE.

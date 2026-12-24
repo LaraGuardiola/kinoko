@@ -57,7 +57,8 @@ priv fn md_find_opt(s: str, needle: str, from: u64) -> Option<u64> {
     if needle.len == 0u64 || from >= s.len {
         return .None
     }
-    let at: u64 = s.find_from(needle, from) ?? s.len
+    let start: u64 = std.text.floor_char_boundary(s.clone(), from)
+    let at: u64 = s.find_from(needle, start) ?? s.len
     if at < s.len { .Some(at) } else { .None }
 }
 

@@ -419,6 +419,7 @@ test "replay blocks: user, answer, tools in order; no thinking, no nudges" {
         assert blocks[1].kind is .User && render.strip_ansi(blocks[1].text) == "make the game"
         assert blocks[2].kind is .Assistant
         assert blocks[3].kind is .Tool
+        assert blocks[3].key == .Some("tool:c")
         let t3: str = render.strip_ansi(blocks[3].text)
         assert t3.contains("write a.ts")
         assert t3.contains("const a = 1;")

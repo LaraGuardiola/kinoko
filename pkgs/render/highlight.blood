@@ -126,7 +126,8 @@ priv fn find_sub_from(s: str, pat: str, from: u64) -> Option<u64> {
     if pat.len == 0u64 || from >= s.len || pat.len > s.len - from {
         return .None
     }
-    let at: u64 = s[from..s.len].find(pat) ?? s.len
+    let start: u64 = std.text.floor_char_boundary(s.clone(), from)
+    let at: u64 = s.find_from(pat, start) ?? s.len
     if at < s.len { .Some(at) } else { .None }
 }
 
@@ -272,9 +273,10 @@ priv fn shell_var_end(line: str, i: u64) -> Option<u64> {
         return .None
     }
     if line.byte(i + 1u64) == '{' {
-        let close: u64 = line[i + 2u64..line.len].find("}") ?? line.len
-        if close < line.len {
-            return .Some(close + 1u64)
+        let tail: u64 = line.len - (i + 2u64)
+        let close: u64 = line[i + 2u64..line.len].find("}") ?? tail
+        if close < tail {
+            return .Some(i + 2u64 + close + 1u64)
         }
         .None
     } else {
@@ -620,7 +622,7 @@ priv fn tokenize(line: str, kind: LangKind, start_state: HighlightState) -> (str
             if kind == .Python || kind == .Shell || kind == .Data { candidates.push("#") }
             if has_block(kind) { candidates.push(block_open(kind)) }
             for cand in candidates {
-                let local: Option<u64> = find_sub_from(line[0..pend].clone(), cand, i + 1u64)
+                let local: Option<u64> = find_sub_from(line[0..pend].clone(), cand, i + scalar_step(line, i))
                 if local is .Some(at) {
                     if at < stop {
                         stop = at

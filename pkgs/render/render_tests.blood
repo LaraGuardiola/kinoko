@@ -92,6 +92,13 @@ test "highlight: template interpolations, shell variables and markup tags" {
     assert tag.contains("${SYNTAX_STRING}\"go\"")
     assert highlight_line("const a = useCounter()", "svelte", HighlightState {}).0.contains("${SYNTAX_KEYWORD}const")
     assert highlight_line("<!-- note -->", "html", HighlightState {}).0.contains(SYNTAX_COMMENT)
+    // Non-ASCII punctuation after code (a Vue arrow/em dash in a snippet) must not slice mid-character.
+    assert strip_ansi(highlight_line("const x = a → b // note", "vue", HighlightState {}).0).contains("→")
+    assert strip_ansi(highlight_line("const x = a — b /* c */", "ts", HighlightState {}).0).contains("—")
+    assert markdown_text("```vue\nconst x = a → b\n```", 40u64, false).contains("→")
+    let braced = highlight_line("echo \"a → $${HOME}/b\"", "sh", HighlightState {}).0
+    assert braced.contains("${SYNTAX_VARIABLE}$${HOME}")
+    assert strip_ansi(braced) == "echo \"a → $${HOME}/b\""
 }
 
 test "markdown inline: bold, italic, strike, code, links, nesting, escapes and names" {

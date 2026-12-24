@@ -72,7 +72,7 @@ pub fn replay_blocks(messages: Vec<core.Message>, cols: u64, full_ids: Vec<str>)
                     images: mut_images.clone(),
                 }
                 let full: bool = full_ids.contains(call.id.clone())
-                let key: str = "tool|${call.id}"
+                let key: str = "tool:${call.id}"
                 out.push(ReplayBlock { kind: .Tool, text: tool_block(view.clone(), full, cols), key: .Some(key), tool: .Some(view), images: mut_images })
             }
         }
