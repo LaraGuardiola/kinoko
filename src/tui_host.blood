@@ -108,6 +108,7 @@ pub struct HostState {
     pub backend_last_rate: Option<f64> = .None
     pub jobs_running_last: u64 = 0u64
     pub catalog_result: Option<tui.CatalogListing> = .None
+    pub ext_queue_seq: u64 = 0u64
 }
 
 pub fn host_state_new(move cfg: HostConfig) -> std.sync.Shared<std.sync.Mutex<HostState>> {
@@ -156,6 +157,7 @@ pub fn host_state_new(move cfg: HostConfig) -> std.sync.Shared<std.sync.Mutex<Ho
         backend_last_rate: .None,
         jobs_running_last: 0u64,
         catalog_result: .None,
+        ext_queue_seq: 0u64,
     }
     std.sync.Shared.new_mutex<HostState>(st)
 }
@@ -257,6 +259,57 @@ priv fn host_apply_thinking(mut st: HostState, effort: Option<str>, budget: Opti
     agent.set_thinking(st.agent, effort, budget)
     st.thinking_name = .Some(name.clone())
     host_save_thinking_name(st, name)
+}
+
+priv fn host_ext_queue_path(home: str, cwd: str) -> str {
+    if home.len == 0u64 { return "" }
+    std.path.join(std.path.join(home.clone(), ".kinoko"), "ext-ui-queue-${std.hash.fnv1a(cwd.clone())}.jsonl")
+}
+
+priv fn host_ext_queue_apply(mut st: HostState, line: str) needs { ExtHost } {
+    let parsed: Option<std.json.Value> = core.jsonx.parse_opt(line)
+    let .Some(v) = parsed else { return }
+    let op: str = core.jsonx.object_get_str(v, "op") ?? ""
+    if op == "send" {
+        let text: str = core.jsonx.object_get_str(v, "text") ?? ""
+        let as_mode: str = core.jsonx.object_get_str(v, "as") ?? "prompt"
+        if !st.no_model && std.text.trim(text.clone()).len > 0u64 {
+            host_push_work(mut st, HostWork.ExtSend { text: text.clone(), as_mode: as_mode.clone() })
+        }
+    } else if op == "status" {
+        match core.jsonx.object_get(v, "text") {
+            .Some(tv) => match tv.as_str() {
+                .Some(s) => st.ext_status = .Some(s.clone()),
+                .None => st.ext_status = .None,
+            },
+            .None => st.ext_status = .None,
+        }
+    } else if op == "log" {
+        let text: str = core.jsonx.object_get_str(v, "text") ?? ""
+        if text.len > 0u64 { ExtHost.log(text) }
+    }
+}
+
+priv fn host_poll_ext_queue(mut st: HostState) needs { std.sys.Fs, ExtHost } {
+    let path: str = host_ext_queue_path(st.home.clone(), st.cwd.clone())
+    if path.len == 0u64 { return }
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return }
+    let seq: u64 = st.ext_queue_seq
+    st.ext_queue_seq = seq + 1u64
+    let moved: str = "${path}.drain-${seq}"
+    let grabbed: bool = try { std.sys.Fs.rename(path, moved.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if !grabbed { return }
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(moved.clone())?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let _ = try { std.sys.Fs.remove(moved)?; true } catch { std.sys.IoError { .. } => false }
+    let .Some(raw) = raw_opt else { return }
+    for line in std.text.split(raw, "\n") {
+        let t: str = std.text.trim(line.clone())
+        if t.len > 0u64 { host_ext_queue_apply(mut st, t) }
+    }
 }
 
 pub fn host_worker_loop(move state: std.sync.Shared<std.sync.Mutex<HostState>>) needs {
@@ -1782,6 +1835,7 @@ pub layer TuiHost.Kinoko(move state: std.sync.Shared<std.sync.Mutex<HostState>>)
                 }
             }
             std.sync.Shared.release_mutex(move jobs_h)
+            host_poll_ext_queue(mut st)
             host_link_poll(mut st)
             let events: Vec<core.AgentEvent> = agent.take_events(st.agent)
             if st.link_fd is .Some(_) {
@@ -2116,7 +2170,12 @@ pub layer TuiHub.Kinoko(move state: std.sync.Shared<std.sync.Mutex<HostState>>):
     }
 }
 
-pub layer ExtUiHost.Kinoko(move state: std.sync.Shared<std.sync.Mutex<HostState>>): ExtUiHost needs { std.sys.Net } {
+pub layer ExtUiHost.Kinoko(move state: std.sync.Shared<std.sync.Mutex<HostState>>): ExtUiHost needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} {
     defer host_layer_drop(move state)
     fn send(text: str, as_mode: str) -> bool {
         std.sync.Shared.with_mutex<HostState, bool>(state, |mut st: HostState| -> bool {
@@ -2128,6 +2187,15 @@ pub layer ExtUiHost.Kinoko(move state: std.sync.Shared<std.sync.Mutex<HostState>
     fn status(text: Option<str>) {
         std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
             st.ext_status = text.clone()
+        })
+    }
+    fn background(command: str, cwd: str) -> Option<core.BackgroundJob> {
+        std.sync.Shared.with_mutex<HostState, Option<core.BackgroundJob>>(state, |mut st: HostState| -> Option<core.BackgroundJob> {
+            let jobs_h = std.sync.Shared.share(st.jobs)
+            let dir: str = if cwd.len > 0u64 { cwd.clone() } else { st.cwd.clone() }
+            let job: agent.Job = agent.jobs_start(jobs_h, command.clone(), dir)
+            std.sync.Shared.release_mutex(move jobs_h)
+            Option.Some(core.BackgroundJob { id: job.id, pid: job.pid, log: job.log })
         })
     }
 }

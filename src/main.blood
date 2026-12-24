@@ -444,6 +444,11 @@ priv fn run_kinoko(mut args: Vec<str>, home: str) -> u8 needs {
             ExtUiHost = ExtUiHost.Kinoko(move host_state_share(state)),
             agent.Events.None,
         } {
+            let qdir: str = std.path.join(home.clone(), ".kinoko")
+            let _ = try { std.sys.Fs.make_dir_all(qdir.clone())?; true } catch { std.sys.IoError { .. } => false }
+            let qpath: str = std.path.join(qdir, "ext-ui-queue-${std.hash.fnv1a(cwd.clone())}.jsonl")
+            let _ = try { std.sys.Fs.write_atomic(qpath.clone(), "")?; true } catch { std.sys.IoError { .. } => false }
+            ExtHost.set_ui_queue(qpath)
             let names: Vec<str> = root_load_extensions(cwd.clone(), home.clone(), project_ext)
             std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| { st.loaded_extensions = names.clone() })
             root_sync_agent_tools(agent_h)

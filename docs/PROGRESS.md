@@ -1806,3 +1806,34 @@ Deferred, for whenever a second wire format is actually needed:
   Telegram state, and qwen4 streaming.
 - NOT done / assumptions: extension catalog repo currently has only legacy TS extensions, so
   the Blood extensions page is intentionally empty; no new extension support added.
+
+## feat/written-in-blood: extension parity — all catalog extensions ported to Blood
+
+- Core extension host: per-extension `timeout_ms` registration, `background` action +
+  `ExtUiHost.background` (starts a tracked host job for delegate), host process `pid` in every
+  request, and an extension daemon action queue (`ExtHost.set_ui_queue`/`ui_queue`; request JSON
+  `ui_queue`). The TUI host drains `~/.kinoko/ext-queue-<cwdhash>.jsonl` (rename-drain, then
+  `send`/`status`/`log` actions) from `poll_events`, so long-lived extension processes (voice) can
+  prompt/status asynchronously without blocking the loop.
+- Ported all 15 catalog extensions to standalone Blood extension packages in the
+  `kinoko-extensions` worktree branch `feat/blood-extensions` (`~/Projects/kinoko-extensions-blood`):
+  check-early, cliamp, delegate, github, herdr, latex, memory, mermaid, notify, permission-gate,
+  plan-mode, telegram, vision, voice, web. Each folder has `index.blood`, `package.blood` (+
+  `package.lock` where it uses Blood's `regex`/`http` packages) and copied `protocol.blood`;
+  legacy TS files remain for reference.
+- Voice architecture: stateless protocol bridge + `--voice-daemon` controller + `--voice-mic`
+  VAD/WAV worker + `--voice-stt` worker + `--voice-speaker` worker, coordinated by JSONL files
+  and the host `ui_queue`; daemon exits when its host kinoko process dies. Supports command and
+  HTTP STT/TTS, wake word, follow-up window, echo drop, `/voice` commands, autostart, and VAD
+  overrides from `voice.json`; per-sentence `pw-play` (not overlapped) and parsed-but-unused
+  `bargeInMs` are assumptions.
+- Verification: kinoko `blood check` ok; `blood lint` exit 0 / 0 warnings; `blood test --engine
+  native --release` 460/460; every extension folder `blood check`/`blood lint` ok and builds
+  standalone; `mermaid` 12, `web` 15, `voice` 9 Blood tests pass; temp-HOME TUI loads all 15
+  extensions, `/memory add` works, `/voice` reports status, fake STT/VAD voice flow sends a
+  spoken prompt as `steer_now` and sets `● listening`, and the daemon exits after the TUI exits.
+  Rebuilt and installed `~/.local/bin/kinoko`; Blood files installed in `~/.kinoko/ext`.
+- NOT done / assumptions: `feat/blood-extensions` is not merged/pushed to the catalog repo yet
+  (all 15 are installed locally in `~/.kinoko/ext`); the unmerged `feat/skydive` branch was not
+  ported; legacy `.ts` sources remain alongside Blood; voice barge-in volume ducking is not
+  implemented.

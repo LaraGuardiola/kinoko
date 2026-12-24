@@ -20,6 +20,8 @@ const EXT_READ_SLICE_NS: u64 = 20_000_000u64;
 pub shareable service ExtUiHost {
     fn send(text: str, as_mode: str) -> bool;
     fn status(text: Option<str>);
+    /// Starts a shell command as a background job (None where jobs are unavailable or refused).
+    fn background(command: str, cwd: str) -> Option<core.BackgroundJob>;
 }
 
 pub layer ExtUiHost.None: ExtUiHost {
@@ -30,6 +32,11 @@ pub layer ExtUiHost.None: ExtUiHost {
     }
     fn status(text: Option<str>) {
         let _ = text
+    }
+    fn background(command: str, cwd: str) -> Option<core.BackgroundJob> {
+        let _ = command
+        let _ = cwd
+        Option.None
     }
 }
 
@@ -63,11 +70,16 @@ fn take_line(mut pending: std.bytes.Bytes) -> Option<str> {
 }
 
 fn action_result_json(action: std.json.Value, ok: bool, error: str) -> std.json.Value {
+    action_result_value(action, ok, error, .Null)
+}
+
+fn action_result_value(action: std.json.Value, ok: bool, error: str, result: std.json.Value) -> std.json.Value {
     let b: std.json.ObjectBuilder = core.jsonx.builder()
     b.push("type", core.jsonx.str_value("action_result"))
     b.push("id", core.jsonx.object_get(action, "id") ?? core.jsonx.null_value())
     b.push("ok", core.jsonx.bool_value(ok))
     if error.len > 0u64 { b.push("error", core.jsonx.str_value(error)) }
+    if !result.is_null() { b.push("result", result) }
     b.finish()
 }
 
@@ -170,6 +182,7 @@ priv fn run_plugin(
                         let op: str = core.jsonx.object_get_str(msg, "op") ?? ""
                         let ok: bool = true
                         let mut_err: str = ""
+                        let mut_bg: std.json.Value = .Null
                         if op == "send" {
                             let text: str = core.jsonx.object_get_str(msg, "text") ?? ""
                             let as_mode: str = core.jsonx.object_get_str(msg, "as") ?? "prompt"
@@ -190,11 +203,24 @@ priv fn run_plugin(
                             ExtUiHost.status(text_opt)
                         } else if op == "log" {
                             if core.jsonx.object_get_str(msg, "text") is .Some(text) { logs.push(text) }
+                        } else if op == "background" {
+                            let command: str = core.jsonx.object_get_str(msg, "command") ?? ""
+                            let cwd: str = core.jsonx.object_get_str(msg, "cwd") ?? ""
+                            match ExtUiHost.background(command, cwd) {
+                                .Some(job) => {
+                                    let rb: std.json.ObjectBuilder = core.jsonx.builder()
+                                    rb.push("id", core.jsonx.u64_value(job.id))
+                                    rb.push("pid", core.jsonx.u64_value(job.pid.to_u64()))
+                                    rb.push("log", core.jsonx.str_value(job.log))
+                                    mut_bg = rb.finish()
+                                },
+                                .None => { ok = false; mut_err = "background jobs are not available here" },
+                            }
                         } else {
                             ok = false
                             mut_err = "unknown action: ${op}"
                         }
-                        let ack: std.json.Value = action_result_json(msg, ok, mut_err.clone())
+                        let ack: std.json.Value = action_result_value(msg, ok, mut_err.clone(), mut_bg.clone())
                         let body: str = core.jsonx.stringify(ack)
                         let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len + 1u64)
                         b.push_str(body)

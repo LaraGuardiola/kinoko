@@ -94,7 +94,7 @@ test "tui host helpers: link JSON replies, images and model equality" {
 }
 
 test "tui host state: ExtUiHost queues work, status, options and commands" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Unix.Live } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live } {
         let state: std.sync.Shared<std.sync.Mutex<HostState>> = host_test_state("m", false)
         provide { ExtUiHost.Kinoko(move host_state_share(state)) } {
             assert ExtUiHost.send("hello", "steer_now")

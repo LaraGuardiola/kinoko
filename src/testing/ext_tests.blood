@@ -40,6 +40,11 @@ priv layer ExtUiRecord: ExtUiHost, ExtUiTest {
             r.statuses.clear()
         })
     }
+    fn background(command: str, cwd: str) -> Option<core.BackgroundJob> {
+        let _ = command
+        let _ = cwd
+        Option.None
+    }
 }
 
 priv fn write_exec(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {

@@ -28,6 +28,7 @@ struct ExtRuntimeEntry {
     program: str,
     args: Vec<str>,
     events: Vec<str>,
+    timeout_ms: Option<u64> = .None,
 }
 
 struct ExtToolEntry {
@@ -58,6 +59,7 @@ struct ExtState {
     logs: Vec<str>,
     session: Option<ExtSession>,
     timeout_ms: u64,
+    ui_queue: str = "",
 }
 
 struct ExtRegistration {
@@ -66,6 +68,7 @@ struct ExtRegistration {
     commands: Vec<ExtNamed>,
     renderers: Vec<ExtRendererEntry>,
     keys: Vec<ExtNamed>,
+    timeout_ms: Option<u64> = .None,
 }
 
 /// Control surface for main/TUI/catalog/RPC. Provide `ExtHost.Live` (it also supplies
@@ -76,6 +79,9 @@ pub service ExtHost {
     fn clear_logs();
     fn set_timeout_ms(ms: u64);
     fn timeout_ms() -> u64;
+    /// Path of the JSONL action queue extension daemons append to (TUI host poll loop drains it).
+    fn set_ui_queue(path: str);
+    fn ui_queue() -> str;
 
     fn start_extension(name: str, path: str, program: str, args: Vec<str>) -> std.Result<str, ExtStartError>;
     fn unload(name: str) -> bool;
@@ -108,6 +114,7 @@ priv fn ext_state_new() -> ExtState {
         logs: Vec.new(),
         session: .None,
         timeout_ms: EXT_DEFAULT_TIMEOUT_MS,
+        ui_queue: "",
     }
 }
 
@@ -140,6 +147,14 @@ priv fn st_set_timeout(state: std.sync.Shared<std.sync.Mutex<ExtState>>, ms: u64
     std.sync.Shared.with_mutex<ExtState, ()>(state, |mut st: ExtState| { st.timeout_ms = ms })
 }
 
+priv fn st_ui_queue(state: std.sync.Shared<std.sync.Mutex<ExtState>>) -> str {
+    std.sync.Shared.with_mutex<ExtState, str>(state, |mut st: ExtState| -> str { st.ui_queue.clone() })
+}
+
+priv fn st_set_ui_queue(state: std.sync.Shared<std.sync.Mutex<ExtState>>, path: str) {
+    std.sync.Shared.with_mutex<ExtState, ()>(state, |mut st: ExtState| { st.ui_queue = path.clone() })
+}
+
 priv fn st_session(state: std.sync.Shared<std.sync.Mutex<ExtState>>) -> Option<ExtSession> {
     std.sync.Shared.with_mutex<ExtState, Option<ExtSession>>(state, |mut st: ExtState| -> Option<ExtSession> {
         match st.session {
@@ -157,12 +172,14 @@ priv fn session_to_json(s: ExtSession) -> std.json.Value {
     b.finish()
 }
 
-priv fn request_base(name: str, path: str, session: Option<ExtSession>, op: str) -> std.json.ObjectBuilder {
+priv fn request_base(name: str, path: str, session: Option<ExtSession>, op: str, ui_queue: str) -> std.json.ObjectBuilder needs { std.sys.Process } {
     let b: std.json.ObjectBuilder = core.jsonx.builder()
     b.push("protocol", core.jsonx.u64_value(EXT_PROTOCOL_VERSION))
     b.push("op", core.jsonx.str_value(op))
     b.push("name", core.jsonx.str_value(name))
     b.push("path", core.jsonx.str_value(path))
+    b.push("ui_queue", core.jsonx.str_value(ui_queue))
+    b.push("pid", core.jsonx.u64_value(std.sys.Process.pid().to_u64()))
     match session {
         .Some(s) => b.push("session", session_to_json(s)),
         .None => b.push("session", core.jsonx.null_value()),
@@ -176,7 +193,7 @@ priv fn ext_by_name(state: std.sync.Shared<std.sync.Mutex<ExtState>>, name: str)
             if st.exts.get_cloned(i) is .Some(e) && e.name == name {
                 return .Some(ExtRuntimeEntry {
                     name: e.name.clone(), path: e.path.clone(), program: e.program.clone(),
-                    args: e.args.clone(), events: e.events.clone(),
+                    args: e.args.clone(), events: e.events.clone(), timeout_ms: e.timeout_ms,
                 })
             }
         }
@@ -191,7 +208,7 @@ priv fn entries_for_event(state: std.sync.Shared<std.sync.Mutex<ExtState>>, even
             if e.events.contains(event) {
                 out.push(ExtRuntimeEntry {
                     name: e.name.clone(), path: e.path.clone(), program: e.program.clone(),
-                    args: e.args.clone(), events: e.events.clone(),
+                    args: e.args.clone(), events: e.events.clone(), timeout_ms: e.timeout_ms,
                 })
             }
         }
@@ -210,9 +227,10 @@ priv fn string_items(v: std.json.Value) -> Vec<str> {
 priv fn parse_registration(owner: str, result: std.json.Value) -> std.Result<ExtRegistration, str> {
     if !result.is_object() { return std.Result.Err { error: "no default export (registration result missing)" } }
     let reg: ExtRegistration = ExtRegistration {
-        events: Vec.new(), tools: Vec.new(), commands: Vec.new(), renderers: Vec.new(), keys: Vec.new(),
+        events: Vec.new(), tools: Vec.new(), commands: Vec.new(), renderers: Vec.new(), keys: Vec.new(), timeout_ms: .None,
     }
     if core.jsonx.object_get(result, "events") is .Some(v) { reg.events = string_items(v) }
+    reg.timeout_ms = core.jsonx.object_get_u64(result, "timeout_ms")
     if core.jsonx.object_get(result, "tools") is .Some(tv) {
         if core.jsonx.array_elems(tv) is .Some(items) {
             for item in items {
@@ -319,11 +337,15 @@ priv fn invoke_hook(
     cancel: Option<std.tasks.CancelToken>,
 ) -> PluginResult needs { std.sys.Process, std.tasks.Tasks, ExtUiHost } {
     let session: Option<ExtSession> = st_session(state)
-    let b: std.json.ObjectBuilder = request_base(ext.name, ext.path, session, "hook")
+    let b: std.json.ObjectBuilder = request_base(ext.name, ext.path, session, "hook", st_ui_queue(state))
     b.push("event", core.jsonx.str_value(event))
     b.push("payload", payload.clone())
-    let timeout: u64 = st_timeout(state)
+    let timeout: u64 = ext_timeout(state, ext, st_timeout(state))
     call_plugin(state, ext.program, ext.args, b.finish(), timeout, cancel)
+}
+
+priv fn ext_timeout(state: std.sync.Shared<std.sync.Mutex<ExtState>>, ext: ExtRuntimeEntry, fallback: u64) -> u64 {
+    match ext.timeout_ms { .Some(ms) => ms, .None => fallback }
 }
 
 priv fn log_hook_error(state: std.sync.Shared<std.sync.Mutex<ExtState>>, event: str, err: str) {
@@ -339,7 +361,7 @@ priv fn start_ext(
     args: Vec<str>,
 ) -> std.Result<str, ExtStartError> needs { std.sys.Process, std.tasks.Tasks, ExtUiHost } {
     let session: Option<ExtSession> = st_session(state)
-    let b: std.json.ObjectBuilder = request_base(name, path, session.clone(), "register")
+    let b: std.json.ObjectBuilder = request_base(name, path, session.clone(), "register", st_ui_queue(state))
     let pr: PluginResult = call_plugin(state, program, args.clone(), b.finish(), st_timeout(state), Option.None)
     if !pr.ok {
         let msg: str = if pr.error.len > 0u64 { pr.error.clone() } else { "registration failed" }
@@ -362,6 +384,7 @@ priv fn start_ext(
     let _ = st_unload(state, name)
     let entry: ExtRuntimeEntry = ExtRuntimeEntry {
         name: name.clone(), path: path.clone(), program: program.clone(), args: args.clone(), events: reg.events.clone(),
+        timeout_ms: reg.timeout_ms,
     }
     std.sync.Shared.with_mutex<ExtState, ()>(state, |mut st: ExtState| {
         st.exts.push(entry.clone())
@@ -471,6 +494,8 @@ pub layer ExtHost.Live: ExtHost, agent.Extensions needs {
     fn clear_logs() { st_clear_logs(state) }
     fn set_timeout_ms(ms: u64) { st_set_timeout(state, ms) }
     fn timeout_ms() -> u64 { st_timeout(state) }
+    fn set_ui_queue(path: str) { st_set_ui_queue(state, path) }
+    fn ui_queue() -> str { st_ui_queue(state) }
 
     fn start_extension(name: str, path: str, program: str, args: Vec<str>) -> std.Result<str, ExtStartError> {
         start_ext(state, name, path, program, args)
@@ -522,14 +547,14 @@ pub layer ExtHost.Live: ExtHost, agent.Extensions needs {
         let tool: ExtToolEntry = match tool_opt { .Some(t) => t, .None => return .None }
         let ext_opt: Option<ExtRuntimeEntry> = ext_by_name(state, tool.owner)
         let ext: ExtRuntimeEntry = match ext_opt { .Some(e) => e, .None => return .None }
-        let b: std.json.ObjectBuilder = request_base(ext.name, ext.path, st_session(state), "tool")
+        let b: std.json.ObjectBuilder = request_base(ext.name, ext.path, st_session(state), "tool", st_ui_queue(state))
         b.push("tool", core.jsonx.str_value(name))
         b.push("args", args)
         let ctx_json = core.jsonx.builder()
         ctx_json.push("cwd", core.jsonx.str_value(ctx.cwd))
         ctx_json.push("background", core.jsonx.bool_value(ctx.background))
         b.push("context", ctx_json.finish())
-        let timeout: u64 = st_timeout(state)
+        let timeout: u64 = ext_timeout(state, ext, st_timeout(state))
         let pr: PluginResult = call_plugin(state, ext.program, ext.args, b.finish(), timeout, Option.Some(ctx.cancel))
         if !pr.ok && pr.error == "Aborted by user" {
             return .Some(core.ToolResult { text: "Aborted by user", ok: false })
@@ -562,10 +587,10 @@ pub layer ExtHost.Live: ExtHost, agent.Extensions needs {
         let cmd: ExtNamed = match find_named(cmds, name) { .Some(c) => c, .None => return .None }
         let ext_opt: Option<ExtRuntimeEntry> = ext_by_name(state, cmd.owner)
         let ext: ExtRuntimeEntry = match ext_opt { .Some(e) => e, .None => return .None }
-        let b: std.json.ObjectBuilder = request_base(ext.name, ext.path, st_session(state), "command")
+        let b: std.json.ObjectBuilder = request_base(ext.name, ext.path, st_session(state), "command", st_ui_queue(state))
         b.push("command", core.jsonx.str_value(name))
         b.push("args", core.jsonx.str_value(args))
-        let pr: PluginResult = call_plugin(state, ext.program, ext.args, b.finish(), st_timeout(state), Option.None)
+        let pr: PluginResult = call_plugin(state, ext.program, ext.args, b.finish(), ext_timeout(state, ext, st_timeout(state)), Option.None)
         let _ = cmd
         if !pr.ok {
             st_log(state, "command ${name} handler failed: ${pr.error}")
@@ -604,11 +629,11 @@ pub layer ExtHost.Live: ExtHost, agent.Extensions needs {
         let owner: str = match owner_opt { .Some(o) => o, .None => return .None }
         let ext_opt: Option<ExtRuntimeEntry> = ext_by_name(state, owner)
         let ext: ExtRuntimeEntry = match ext_opt { .Some(e) => e, .None => return .None }
-        let b: std.json.ObjectBuilder = request_base(ext.name, ext.path, st_session(state), "renderer")
+        let b: std.json.ObjectBuilder = request_base(ext.name, ext.path, st_session(state), "renderer", st_ui_queue(state))
         b.push("lang", core.jsonx.str_value(lang))
         b.push("source", core.jsonx.str_value(source))
         b.push("width", core.jsonx.u64_value(width))
-        let pr: PluginResult = call_plugin(state, ext.program, ext.args, b.finish(), st_timeout(state), Option.None)
+        let pr: PluginResult = call_plugin(state, ext.program, ext.args, b.finish(), ext_timeout(state, ext, st_timeout(state)), Option.None)
         if !pr.ok {
             st_log(state, "renderer ${lang} handler failed: ${pr.error}")
             return .None
@@ -643,9 +668,9 @@ pub layer ExtHost.Live: ExtHost, agent.Extensions needs {
         let owner: str = match owner_opt { .Some(o) => o, .None => return false }
         let ext_opt: Option<ExtRuntimeEntry> = ext_by_name(state, owner)
         let ext: ExtRuntimeEntry = match ext_opt { .Some(e) => e, .None => return false }
-        let b: std.json.ObjectBuilder = request_base(ext.name, ext.path, st_session(state), "key")
+        let b: std.json.ObjectBuilder = request_base(ext.name, ext.path, st_session(state), "key", st_ui_queue(state))
         b.push("key", core.jsonx.str_value(key))
-        let pr: PluginResult = call_plugin(state, ext.program, ext.args, b.finish(), st_timeout(state), Option.None)
+        let pr: PluginResult = call_plugin(state, ext.program, ext.args, b.finish(), ext_timeout(state, ext, st_timeout(state)), Option.None)
         if !pr.ok { st_log(state, "key ${key} handler failed: ${pr.error}") }
         true
     }
