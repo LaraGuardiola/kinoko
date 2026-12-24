@@ -192,7 +192,7 @@ fn App.handle_report(mut a: App, key: kterm.Key) {
     }
 }
 
-fn App.handle_mouse(mut a: App, key: kterm.Key) {
+fn App.handle_mouse(mut a: App, key: kterm.Key) needs { render.FenceHooks } {
     let .Some(m) = key.mouse else { return }
     if a.last_mouse_menu {
         a.slash_mouse(m)
@@ -203,7 +203,7 @@ fn App.handle_mouse(mut a: App, key: kterm.Key) {
     }
 }
 
-fn App.click_block(mut a: App, x: u64, y: u64) {
+fn App.click_block(mut a: App, x: u64, y: u64) needs { render.FenceHooks } {
     let row_opt: Option<str> = a.renderer.row_at(y)
     let .Some(row) = row_opt else { return }
     // ⧉ copy click: the mark or a cell either side
@@ -469,7 +469,7 @@ pub fn plan_lines_from(todos: Vec<Todo>) -> str {
 
 // ---- the slash menu and @ files ----
 
-pub fn App.toggle_last_tool(mut a: App) {
+pub fn App.toggle_last_tool(mut a: App) needs { render.FenceHooks } {
     let mut_id: Option<str> = .None
     for e in a.transcript.clone() {
         match e.tool {

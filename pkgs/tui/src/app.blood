@@ -122,6 +122,7 @@ struct HeldPrint {
 struct TranscriptBlock {
     kind: BlockKind
     text: str
+    source: str = ""
     gap: bool
     key: Option<str>
     tool: Option<ToolView>
@@ -369,6 +370,16 @@ pub fn App.side_on(a: App) -> bool {
     }
 }
 
+fn format_source(kind: BlockKind, source: str, width: u64) -> str needs { render.FenceHooks } {
+    match kind {
+        .Assistant => format_block_ext(.Assistant, source, .Some(width)),
+        .System => format_block_ext(.System, source, .Some(width)),
+        .Thinking => format_block(.Thinking, source, .None),
+        .User => format_block(.User, source, .None),
+        .Tool => format_block_ext(.Tool, source, .Some(width)),
+    }
+}
+
 pub fn App.status_line(a: App) -> str {
     let model_name_text: str = if a.no_model { "no model yet" } else { a.model.clone() }
     format_status_line(a.running, model_name_text, a.tokens, a.context_window, a.cost, a.backend)
@@ -484,13 +495,22 @@ pub fn App.tick(mut a: App, now_ms: u64) {
     a.render()
 }
 
-pub fn App.resize(mut a: App, cols: u64, rows: u64) {
+pub fn App.resize(mut a: App, cols: u64, rows: u64) needs { render.FenceHooks } {
+    let prev_cols: Option<u64> = a.viewport_cols
     a.viewport_cols = .Some(cols)
     let r: u64 = if rows > 1u64 { rows - 1u64 } else { 1u64 }
     a.viewport_rows = .Some(if r > 2u64 { r } else { 2u64 })
     a.side.resized()
     a.renderer.columns = cols
     a.renderer.rows = rows
+    let width_changed: bool = match prev_cols {
+        .Some(prev) => prev != cols,
+        .None => false,
+    }
+    if width_changed && !a.held && a.transcript.len() > 0u64 {
+        a.redraw_transcript()
+        return
+    }
     let state: kterm.RenderState = a.render_state()
     a.renderer.update(state)
     a.writes.push(a.renderer.flush())
@@ -522,11 +542,11 @@ pub fn App.extension_status(mut a: App, text: str) {
     a.render()
 }
 
-pub fn App.intro(mut a: App, text: str, gap: bool) {
+pub fn App.intro(mut a: App, text: str, gap: bool) needs { render.FenceHooks } {
     a.startup_panel_text = text.clone()
     a.startup_gap = gap
     a.startup_stale = false
-    print_block(mut a, .System, format_block(.System, text, .Some(a.print_width())), .Some(gap), .Some("capabilities"))
+    a.print_source(.System, text, .Some(gap), .Some("capabilities"))
 }
 
 pub fn App.print_block(mut a: App, kind: BlockKind, text: str, gap: Option<bool>, key: Option<str>) {
@@ -534,10 +554,19 @@ pub fn App.print_block(mut a: App, kind: BlockKind, text: str, gap: Option<bool>
 }
 
 pub fn App.print_block_ex(mut a: App, kind: BlockKind, text: str, gap: Option<bool>, key: Option<str>, tool: Option<ToolView>) {
+    a.print_block_stored(kind, text, "", gap, key, tool)
+}
+
+pub fn App.print_source(mut a: App, kind: BlockKind, source: str, gap: Option<bool>, key: Option<str>) needs { render.FenceHooks } {
+    let formatted: str = format_source(kind, source.clone(), a.print_width())
+    a.print_block_stored(kind, formatted, source, gap, key, .None)
+}
+
+fn App.print_block_stored(mut a: App, kind: BlockKind, text: str, source: str, gap: Option<bool>, key: Option<str>, tool: Option<ToolView>) {
     if text == "" { return }
     let spaced: bool = match gap { .Some(g) => g, .None => a.printed_any }
     if !a.redrawing {
-        a.transcript.push(TranscriptBlock { kind, text: text.clone(), gap: spaced, key: key.clone(), tool: tool.clone() })
+        a.transcript.push(TranscriptBlock { kind, text: text.clone(), source: source.clone(), gap: spaced, key: key.clone(), tool: tool.clone() })
     }
     if a.held {
         a.held_prints.push(HeldPrint { kind, text: text.clone(), gap, key: key.clone(), tool: tool.clone() })
@@ -647,10 +676,9 @@ pub fn App.spill_open(mut a: App) needs { render.FenceHooks } {
     match split_stable(open.text.clone(), cols, STREAM_ROWS) {
         .None => (),
         .Some(split) => {
-            let chunk: str = format_block_ext(open.kind, split.commit.clone(), .Some(a.print_width()))
             let gap: bool = open.gap
             a.open_block = .Some(OpenBlock { kind: open.kind, text: split.rest.clone(), gap: split.gap })
-            if chunk != "" { a.print_block(open.kind, chunk, .Some(gap), .None) }
+            a.print_source(open.kind, split.commit.clone(), .Some(gap), .None)
         },
     }
 }
@@ -658,8 +686,7 @@ pub fn App.spill_open(mut a: App) needs { render.FenceHooks } {
 pub fn App.close_block(mut a: App) needs { render.FenceHooks } {
     let .Some(open) = a.open_block.clone() else { return }
     a.open_block = .None
-    let text: str = format_block_ext(open.kind, open.text.clone(), .Some(a.print_width()))
-    if text != "" { a.print_block(open.kind, text, .Some(open.gap), .None) }
+    a.print_source(open.kind, open.text.clone(), .Some(open.gap), .None)
 }
 
 pub fn App.echo_user(mut a: App, text: str) needs { render.FenceHooks } {
@@ -668,11 +695,10 @@ pub fn App.echo_user(mut a: App, text: str) needs { render.FenceHooks } {
         let rest_text: str = text[9u64..text.len].clone()
         let first: str = rest_text.split("\n")[0].clone()
         let note: str = "⚙ ${first}"
-        let formatted: str = format_block(.System, note, .Some(a.print_width()))
-        a.print_block(.System, formatted, .None, .None)
+        a.print_source(.System, note, .None, .None)
         a.history_messages.push(core.Message { id: "user-note", role: .User, content: text.clone() })
     } else {
-        a.print_block(.User, format_block(.User, text.clone(), .None), .None, .None)
+        a.print_source(.User, text.clone(), .None, .None)
         a.history_messages.push(core.Message { id: "user-echo", role: .User, content: text.clone() })
     }
     a.render()
@@ -711,7 +737,7 @@ fn App.full_for(a: App, id: str) -> bool {
     a.expanded.contains(id.clone())
 }
 
-pub fn App.toggle_tool(mut a: App, id: str) {
+pub fn App.toggle_tool(mut a: App, id: str) needs { render.FenceHooks } {
     if a.full_for(id.clone()) {
         let next: Vec<str> = []
         for x in a.expanded.clone() { if x != id { next.push(x.clone()) } }
@@ -722,7 +748,7 @@ pub fn App.toggle_tool(mut a: App, id: str) {
     a.redraw_transcript()
 }
 
-fn App.redraw_transcript(mut a: App) {
+fn App.redraw_transcript(mut a: App) needs { render.FenceHooks } {
     a.sync_renderer()
     a.writes.push(a.renderer.clear())
     a.printed_any = false
@@ -734,7 +760,7 @@ fn App.redraw_transcript(mut a: App) {
                 let full: bool = match tool.id { .Some(id) => a.full_for(id.clone()), .None => false }
                 tool_block(tool, full, a.print_width() + 2u64)
             },
-            .None => e.text.clone(),
+            .None => if e.source != "" { format_source(e.kind, e.source.clone(), a.print_width()) } else { e.text.clone() },
         }
         a.print_block_now(e.kind, text, .Some(e.gap), e.key.clone())
     }
@@ -781,7 +807,11 @@ pub fn App.replay(mut a: App, messages: Vec<core.Message>, note: str) needs { re
     let blocks: Vec<ReplayBlock> = replay_blocks(messages.clone(), a.print_width() + 2u64, a.expanded.clone())
     let mut_img_count: u64 = 0u64
     for b in blocks {
-        a.print_block_ex(b.kind, b.text.clone(), .None, b.key.clone(), b.tool.clone())
+        if b.tool is .None && b.source != "" {
+            a.print_source(b.kind, b.source.clone(), .None, b.key.clone())
+        } else {
+            a.print_block_ex(b.kind, b.text.clone(), .None, b.key.clone(), b.tool.clone())
+        }
         if b.images.len() > 0u64 {
             for img in b.images {
                 a.print_image_now(img, .None)
@@ -1042,7 +1072,7 @@ fn App.finish_message(mut a: App, message: core.Message) needs { render.FenceHoo
     }
     let thinking: str = match message.thinking { .Some(t) => t.clone(), .None => "" }
     if !a.thinking_seen && std.text.trim(thinking.clone()) != "" {
-        a.print_block(.Thinking, format_block(.Thinking, thinking, .None), .None, .None)
+        a.print_source(.Thinking, thinking, .None, .None)
     }
     a.thinking_seen = false
     a.history_messages.push(message.clone())
@@ -1215,6 +1245,14 @@ pub fn App.capabilities_refresh(mut a: App, fresh: str) {
     a.startup_panel_text = text.clone()
     let printed: str = format_block(.System, text.clone(), .Some(a.print_width()))
     let body: str = if a.startup_gap { "\n${printed}" } else { printed }
+    for i in 0..a.transcript.len() {
+        if a.transcript[i].key == .Some("capabilities") {
+            let mut_block: TranscriptBlock = a.transcript[i].clone()
+            mut_block.text = printed.clone()
+            mut_block.source = text.clone()
+            a.transcript[i] = mut_block
+        }
+    }
     a.sync_renderer()
     match a.renderer.rewrite("capabilities", body, kterm.SourceKind.None) {
         .Some(out) => a.writes.push(out),
@@ -1243,7 +1281,7 @@ pub fn App.on_compact_result(mut a: App, ok: bool) {
     a.render()
 }
 
-pub fn App.on_session_started(mut a: App, info: HostSession) {
+pub fn App.on_session_started(mut a: App, info: HostSession) needs { render.FenceHooks } {
     a.session_id = info.session_id.clone()
     a.session_path = info.session_path.clone()
     a.running = false

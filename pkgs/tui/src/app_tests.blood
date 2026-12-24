@@ -84,6 +84,29 @@ fn assistant_message(content: str, input: u64, output: u64, cache: u64) -> core.
     }
 }
 
+test "resize re-renders assistant source and tool blocks at the new width" {
+    provide { render.FenceHooks.None } {
+        let a: App = App.new(test_opts())
+        let tool: ToolView = ToolView {
+            id: .Some("t1"),
+            name: "bash",
+            args: "echo hi",
+            output: "tool-output-1234567890",
+        }
+        a.print_block_ex(.Tool, tool_block(tool.clone(), false, 82u64), .None, .Some("tool:t1"), .Some(tool))
+        a.print_source(.Assistant, "```python\nprint(\"hello world\")\n```", .None, .None)
+        assert a.transcript.len() == 2u64
+        assert a.transcript[0u64].source == ""
+        assert a.transcript[1u64].source.contains("print")
+        let _ = drain(mut a)
+        a.resize(140u64, 35u64)
+        let out: str = plain(drain(mut a))
+        assert out.len() > 0u64
+        assert a.transcript.len() == 2u64
+        assert a.print_width() > 78u64
+    }
+}
+
 test "submitted prompt and completed answer remain visible; commands and status follow" {
     provide { render.FenceHooks.None } {
         let a: App = App.new(test_opts())

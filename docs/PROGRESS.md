@@ -1837,3 +1837,19 @@ Deferred, for whenever a second wire format is actually needed:
   (all 15 are installed locally in `~/.kinoko/ext`); the unmerged `feat/skydive` branch was not
   ported; legacy `.ts` sources remain alongside Blood; voice barge-in volume ducking is not
   implemented.
+
+## feat/written-in-blood: fix transcript reflow on resize and startup extension discovery
+
+- Renderer resize: transcript blocks now retain their raw `source` (assistant Markdown, system,
+  thinking, replay blocks) and tool blocks retain their `ToolView`; on a width change `App.resize`
+  redraws the transcript at the new width (`redraw_transcript`), so code panels, assistant
+  Markdown, thinking and tool output all reflow together instead of only thinking stretching via
+  terminal reflow. Capabilities rewrites update the stored transcript source too. Added an App
+  test for width-change reflow and `blood test` is now 462/462.
+- Startup `Extensions: none`: extension compilation now falls back to `~/.blood/bin/blood` or
+  `~/.local/bin/blood` when `blood` is not on `PATH` (GUI/Omarchy launches), so Blood extensions
+  compile and appear in the startup panel in minimal environments. Verified with `PATH=/usr/bin:/bin`
+  in a temp HOME: the enabled extensions appear in `[Capabilities]`.
+- Verification: `blood check` ok; `blood lint` 0 warnings; 462/462 tests; rebuilt and installed
+  `~/.local/bin/kinoko`; tmux resize from 100→150 columns re-renders the Python code block and
+  tool output wider.

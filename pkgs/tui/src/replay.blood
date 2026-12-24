@@ -7,6 +7,7 @@ const REPLAY_NOTE: str = "[kinoko]"
 pub struct ReplayBlock {
     pub kind: BlockKind
     pub text: str
+    pub source: str = ""
     pub key: Option<str> = .None
     pub tool: Option<ToolView> = .None
     pub images: Vec<core.Image> = []
@@ -37,14 +38,14 @@ pub fn replay_blocks(messages: Vec<core.Message>, cols: u64, full_ids: Vec<str>)
     for m in messages {
         if m.role is .User {
             if m.content.starts_with(REPLAY_SUMMARY_HEADING) {
-                out.push(ReplayBlock { kind: .System, text: "(the conversation before this point was compacted into a summary)", key: .None, tool: .None, images: [] })
+                out.push(ReplayBlock { kind: .System, text: "(the conversation before this point was compacted into a summary)", source: "(the conversation before this point was compacted into a summary)", key: .None, tool: .None, images: [] })
             } else if !m.content.starts_with(REPLAY_NOTE) {
-                out.push(ReplayBlock { kind: .User, text: format_block(.User, m.content.clone(), .None), key: .None, tool: .None, images: [] })
+                out.push(ReplayBlock { kind: .User, text: format_block(.User, m.content.clone(), .None), source: m.content.clone(), key: .None, tool: .None, images: [] })
             }
         } else if m.role is .Assistant {
             if std.text.trim(m.content) != "" {
-                let raw: ReplayBlock = ReplayBlock { kind: .Assistant, text: m.content.clone(), key: .None, tool: .None, images: [] }
-                out.push(ReplayBlock { kind: .Assistant, text: replay_block_text(raw, cols, false), key: .None, tool: .None, images: [] })
+                let raw: ReplayBlock = ReplayBlock { kind: .Assistant, text: m.content.clone(), source: m.content.clone(), key: .None, tool: .None, images: [] }
+                out.push(ReplayBlock { kind: .Assistant, text: replay_block_text(raw, cols, false), source: m.content.clone(), key: .None, tool: .None, images: [] })
             }
             for call in m.tool_calls {
                 let mut_output: str = ""

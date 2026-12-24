@@ -224,7 +224,22 @@ fn compile_blood(
     };
     let _ = source_file
     let blood_opt: Option<str> = std.sys.which("blood", std.sys.WhichMode.BinaryOnly)
-    let blood_exe: str = match blood_opt { .Some(v) => v, .None => "blood" }
+    let blood_exe: str = match blood_opt {
+        .Some(v) => v,
+        .None => {
+            let mut_candidate: str = "blood"
+            match home.clone() {
+                .Some(h) => if h.len > 0u64 {
+                    let a: str = std.path.join(std.path.join(h.clone(), ".blood"), "bin/blood")
+                    let b: str = std.path.join(std.path.join(h, ".local"), "bin/blood")
+                    if has_file(a.clone()) { mut_candidate = a.clone() }
+                    else if has_file(b.clone()) { mut_candidate = b.clone() }
+                },
+                .None => (),
+            }
+            mut_candidate
+        },
+    }
     let cmd: std.sys.Command = std.sys.command(blood_exe)
     std.sys.arg(mut cmd, "build")
     std.sys.arg(mut cmd, ".")
