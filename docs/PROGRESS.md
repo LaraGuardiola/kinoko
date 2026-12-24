@@ -1812,7 +1812,7 @@ Deferred, for whenever a second wire format is actually needed:
 - Core extension host: per-extension `timeout_ms` registration, `background` action +
   `ExtUiHost.background` (starts a tracked host job for delegate), host process `pid` in every
   request, and an extension daemon action queue (`ExtHost.set_ui_queue`/`ui_queue`; request JSON
-  `ui_queue`). The TUI host drains `~/.kinoko/ext-queue-<cwdhash>.jsonl` (rename-drain, then
+  `ui_queue`). The TUI host drains `~/.kinoko/ext-ui-queue-<cwdhash>.jsonl` (rename-drain, then
   `send`/`status`/`log` actions) from `poll_events`, so long-lived extension processes (voice) can
   prompt/status asynchronously without blocking the loop.
 - Ported all 15 catalog extensions to standalone Blood extension packages in the
