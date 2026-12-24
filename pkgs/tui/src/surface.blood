@@ -9,7 +9,7 @@ pub fn wire_surface() -> bool needs { render.FenceHooks } {
     mut_a.extension_status("")
     let _ = mut_a.send_user("", false)
     mut_a.set_backend_stats(.None)
-    mut_a.set_catalog(.Extensions, "", [], "")
+    mut_a.set_catalog(.Extensions, "", [], "", false)
     mut_a.set_extension_commands([])
     mut_a.set_messages([])
     mut_a.set_profiles([])

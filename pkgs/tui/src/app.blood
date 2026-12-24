@@ -95,6 +95,8 @@ pub enum TuiCommand {
     DefaultModel { entry: core.SavedModel }
     DiscoverModels { base_url: str, api_key: str }
     CatalogChange { kind: CatalogKind, name: str, action: str }
+    CatalogLoad { kind: CatalogKind }
+    LoadIntegrations
     ApplyProfile { name: str }
     ExtensionKey { key: str }
     ExtensionInterrupt
@@ -206,6 +208,7 @@ pub struct App {
     pub catalog_choices: Vec<CatalogEntry>
     pub catalog_repo: str
     pub catalog_error: str
+    pub catalog_loading: bool = false
     pub session_page_id: str
     pub job_window_id: u64
     pub telegram_on: bool
@@ -299,6 +302,7 @@ pub fn App.new(move opts: TuiOptions) -> App {
         catalog_choices: [],
         catalog_repo: "",
         catalog_error: "",
+        catalog_loading: false,
         session_page_id: "",
         job_window_id: 0u64,
         telegram_on: false,
@@ -1116,15 +1120,31 @@ pub fn App.set_model_in_use(mut a: App, model: str, endpoint: str, context_windo
     a.render()
 }
 
-pub fn App.set_catalog(mut a: App, kind: CatalogKind, repo: str, entries: Vec<CatalogEntry>, error: str) {
+pub fn App.apply_integrations_state(mut a: App, st: IntegrationsState) {
+    a.telegram_paired = st.telegram_paired
+    a.telegram_on = st.telegram_on
+    a.telegram_notify = st.telegram_notify
+    a.telegram_prompts = st.telegram_prompts
+    a.telegram_approvals = st.telegram_approvals
+    match a.menu.page.clone() {
+        .Some(page) if page.action is .Integrations => {
+            a.menu.swap(page.title.clone(), integrations_page(a))
+        },
+        _ => (),
+    }
+    a.render()
+}
+
+pub fn App.set_catalog(mut a: App, kind: CatalogKind, repo: str, entries: Vec<CatalogEntry>, error: str, loading: bool) {
     a.catalog_repo = repo.clone()
     a.catalog_choices = entries.clone()
     a.catalog_error = error.clone()
+    a.catalog_loading = loading && entries.len() == 0u64 && error == ""
     match a.menu.page {
         .Some(page) if page.action is .CatalogExtensions || page.action is .CatalogSkills => {
             let title: str = if kind is .Skills { "Skills" } else { "Extensions" }
             let action: PageAction = if kind is .Skills { .CatalogSkills } else { .CatalogExtensions }
-            let next: MenuPage = catalog_page(title, a.catalog_repo.clone(), a.catalog_choices.clone(), a.catalog_error.clone(), action)
+            let next: MenuPage = catalog_page(title, a.catalog_repo.clone(), a.catalog_choices.clone(), a.catalog_error.clone(), action, a.catalog_loading)
             a.menu.swap(page.title.clone(), next)
         },
         _ => (),

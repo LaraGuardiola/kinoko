@@ -15,6 +15,24 @@ pub struct DiscoverOutcome {
     pub served: Vec<Served> = []
 }
 
+
+/// A catalog snapshot from the host (local disk first, then the fetched repository).
+pub struct CatalogListing {
+    pub kind: CatalogKind,
+    pub repo: str,
+    pub entries: Vec<CatalogEntry>,
+    pub error: str,
+    pub loading: bool = false,
+}
+
+pub struct IntegrationsState {
+    pub telegram_paired: bool = false,
+    pub telegram_on: bool = false,
+    pub telegram_notify: bool = true,
+    pub telegram_prompts: bool = true,
+    pub telegram_approvals: bool = true,
+}
+
 pub service TuiHost default TuiHost.Noop {
     fn now_ms() -> u64;
     fn poll_events() -> Vec<core.AgentEvent>;
@@ -41,6 +59,9 @@ pub service TuiHost default TuiHost.Noop {
     fn hand_over(command: str) -> i32;
     fn run_extension(name: str, args: str) -> str;
     fn catalog_change(kind: CatalogKind, name: str, action: str) -> str;
+    fn catalog_load(kind: CatalogKind);
+    fn catalog_take() -> Option<CatalogListing>;
+    fn integrations_state() -> IntegrationsState;
     fn apply_profile(name: str) -> str;
     fn save_history(text: str);
     fn copy(text: str);
@@ -93,6 +114,9 @@ pub layer TuiHost.Noop: TuiHost {
     fn hand_over(command: str) -> i32 { let _ = command; 0i32 }
     fn run_extension(name: str, args: str) -> str { let _ = name; let _ = args; "" }
     fn catalog_change(kind: CatalogKind, name: str, action: str) -> str { let _ = kind; let _ = name; let _ = action; "" }
+    fn catalog_load(kind: CatalogKind) { let _ = kind }
+    fn catalog_take() -> Option<CatalogListing> { .None }
+    fn integrations_state() -> IntegrationsState { IntegrationsState {} }
     fn apply_profile(name: str) -> str { let _ = name; "" }
     fn save_history(text: str) { let _ = text }
     fn copy(text: str) { let _ = text }

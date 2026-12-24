@@ -98,7 +98,7 @@ fn first_nonempty(lines: Vec<str>) -> str {
     ""
 }
 
-pub fn catalog_page(title: str, repo: str, entries: Vec<CatalogEntry>, error: str, action: PageAction) -> MenuPage {
+pub fn catalog_page(title: str, repo: str, entries: Vec<CatalogEntry>, error: str, action: PageAction, loading: bool) -> MenuPage {
     let page: MenuPage = MenuPage.list(title, action)
     let where: str = repo_label(repo)
     let has_error: bool = error != ""
@@ -121,8 +121,10 @@ pub fn catalog_page(title: str, repo: str, entries: Vec<CatalogEntry>, error: st
     }
     if has_error {
         page.empty = error.clone()
-    } else if entries.len() == 0u64 {
+    } else if entries.len() == 0u64 && loading {
         page.empty = "fetching ${where}…"
+    } else if entries.len() == 0u64 {
+        page.empty = "nothing in ${where} yet"
     }
     page.stay = true
     if has_error && entries.len() > 0u64 {

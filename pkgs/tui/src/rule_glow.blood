@@ -99,20 +99,13 @@ fn hue_to_rgb(h: f64, s: f64, l: f64) -> HslRgb {
 fn abs_f64(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
 
 fn frame_mod(x: f64, m: f64) -> f64 {
-    let r: f64 = x
-    while r >= m { r -= m }
-    while r < 0.0 { r += m }
-    r
+    // Closed-form reduction: phase carries epoch seconds, so a subtraction loop can spin forever.
+    let r: f64 = x - std.f64.floor(x / m) * m
+    if r < 0.0 { r + m } else if r >= m { r - m } else { r }
 }
 
 fn sin_approx(x: f64) -> f64 {
-    // range reduce to [-pi, pi]
-    let pi: f64 = 3.141592653589793
-    let mut_x: f64 = x
-    while mut_x > pi { mut_x -= 2.0 * pi }
-    while mut_x < -pi { mut_x += 2.0 * pi }
-    let mut_x2: f64 = mut_x * mut_x
-    mut_x * (1.0 - mut_x2 / 6.0 + mut_x2 * mut_x2 / 120.0 - mut_x2 * mut_x2 * mut_x2 / 5040.0)
+    std.f64.sin(x)
 }
 
 pub fn rule_color_at(col: u64, glow: RuleGlow, bottom: bool) -> (u64, u64, u64) {

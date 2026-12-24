@@ -52,6 +52,8 @@ fn cmd_kind(cmd: TuiCommand) -> str {
         .DefaultModel { .. } => "default_model",
         .DiscoverModels { .. } => "discover",
         .CatalogChange { .. } => "catalog",
+        .CatalogLoad { .. } => "catalog_load",
+        .LoadIntegrations => "load_integrations",
         .ApplyProfile { .. } => "apply_profile",
         .ExtensionKey { .. } => "extension_key",
         .ExtensionInterrupt => "extension_interrupt",
@@ -401,7 +403,7 @@ test "catalog install/toggle/remove pages, profiles and sessions pages dispatch"
         a.set_catalog(.Extensions, "https://github.com/x/ext.git", [
             CatalogEntry { name: "telegram", description: "Telegram bridge", installed: false, enabled: true, shared: false, here: true, platforms: [] },
             CatalogEntry { name: "shared", description: "Shared skill", installed: true, enabled: false, shared: true, here: true, platforms: [] },
-        ], "")
+        ], "", false)
         a.feed("/extensions\r")
         let _ = a.take_commands()
         let _ = drain(mut a)

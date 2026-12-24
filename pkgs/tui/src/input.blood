@@ -973,7 +973,7 @@ fn App.dispatch_pick(mut a: App, page: MenuPage, item: MenuItem) {
             a.marker.inform("${if act == "install" { "installing" } else if act == "enable" { "switching on" } else { "switching off" }} ${name}…", .None, a.now_ms)
             a.commands.push(TuiCommand.CatalogChange { kind, name: name.clone(), action: act })
             let title: str = if kind is .Skills { "Skills" } else { "Extensions" }
-            let next: MenuPage = catalog_page(title, a.catalog_repo.clone(), a.catalog_choices.clone(), a.catalog_error.clone(), page.action)
+            let next: MenuPage = catalog_page(title, a.catalog_repo.clone(), a.catalog_choices.clone(), a.catalog_error.clone(), page.action, a.catalog_loading)
             a.menu.swap(page.title.clone(), next)
             let _ = action_word
         },
@@ -1062,7 +1062,7 @@ fn App.dispatch_remove(mut a: App, page: MenuPage, item: MenuItem) {
             a.commands.push(TuiCommand.CatalogChange { kind, name: name.clone(), action: "remove" })
             a.marker.inform("${name} removed", .None, a.now_ms)
             let title: str = if kind is .Skills { "Skills" } else { "Extensions" }
-            let next: MenuPage = catalog_page(title, a.catalog_repo.clone(), a.catalog_choices.clone(), a.catalog_error.clone(), page.action)
+            let next: MenuPage = catalog_page(title, a.catalog_repo.clone(), a.catalog_choices.clone(), a.catalog_error.clone(), page.action, a.catalog_loading)
             a.menu.swap(page.title.clone(), next)
         },
         .JobList => {
@@ -1211,12 +1211,16 @@ fn App.open_root_item(mut a: App, item: MenuItem) {
         },
         "models" => a.open_models_page(),
         "extensions" => {
-            let page: MenuPage = catalog_page("Extensions", a.catalog_repo.clone(), a.catalog_choices.clone(), a.catalog_error.clone(), .CatalogExtensions)
+            a.catalog_loading = a.catalog_choices.len() == 0u64
+            let page: MenuPage = catalog_page("Extensions", a.catalog_repo.clone(), a.catalog_choices.clone(), a.catalog_error.clone(), .CatalogExtensions, a.catalog_loading)
             a.menu.open(page)
+            a.commands.push(TuiCommand.CatalogLoad { kind: .Extensions })
         },
         "skills" => {
-            let page: MenuPage = catalog_page("Skills", a.catalog_repo.clone(), a.catalog_choices.clone(), a.catalog_error.clone(), .CatalogSkills)
+            a.catalog_loading = a.catalog_choices.len() == 0u64
+            let page: MenuPage = catalog_page("Skills", a.catalog_repo.clone(), a.catalog_choices.clone(), a.catalog_error.clone(), .CatalogSkills, a.catalog_loading)
             a.menu.open(page)
+            a.commands.push(TuiCommand.CatalogLoad { kind: .Skills })
         },
         "sessions" => a.open_sessions_page(),
         "jobs" => a.open_jobs_page(),
@@ -1387,15 +1391,22 @@ fn find_session_row(rows: Vec<SessionRow>, id: str) -> Option<SessionRow> {
     .None
 }
 
-fn App.open_integrations_page(mut a: App) {
+fn integrations_page(a: App) -> MenuPage {
     let page: MenuPage = MenuPage.list("Integrations", .Integrations)
-    page.empty = "reading…"
     page.stay = true
     let desc: str = if !a.telegram_paired { "Not set up: talk to your agents from Telegram" }
         else if a.telegram_on { "@bot with your chat" }
         else { "Set up, not paired yet" }
     page.items.push(MenuItem { name: "telegram", description: desc, key: .None, removable: false, current: a.telegram_paired && a.telegram_on, off: a.telegram_paired && !a.telegram_on, header: false })
-    a.menu.open(page)
+    page
+}
+
+fn App.open_integrations_page(mut a: App) {
+    let loading: MenuPage = MenuPage.list("Integrations", .Integrations)
+    loading.empty = "reading…"
+    loading.stay = true
+    a.menu.open(loading)
+    a.commands.push(TuiCommand.LoadIntegrations)
 }
 
 fn App.open_telegram_page(mut a: App) {

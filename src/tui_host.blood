@@ -65,6 +65,7 @@ pub enum HostWork {
     Prompt { text: str, images: Vec<core.Image> }
     Compact
     ExtSend { text: str, as_mode: str }
+    CatalogLoad { kind: tui.CatalogKind }
 }
 
 pub struct HostState {
@@ -106,6 +107,7 @@ pub struct HostState {
     pub backend_prev_at: Option<u64> = .None
     pub backend_last_rate: Option<f64> = .None
     pub jobs_running_last: u64 = 0u64
+    pub catalog_result: Option<tui.CatalogListing> = .None
 }
 
 pub fn host_state_new(move cfg: HostConfig) -> std.sync.Shared<std.sync.Mutex<HostState>> {
@@ -153,6 +155,7 @@ pub fn host_state_new(move cfg: HostConfig) -> std.sync.Shared<std.sync.Mutex<Ho
         backend_prev_at: .None,
         backend_last_rate: .None,
         jobs_running_last: 0u64,
+        catalog_result: .None,
     }
     std.sync.Shared.new_mutex<HostState>(st)
 }
@@ -263,6 +266,7 @@ pub fn host_worker_loop(move state: std.sync.Shared<std.sync.Mutex<HostState>>) 
     agent.Events,
     agent.UsageHook,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Clock,
     std.sys.Random,
     std.sys.Net,
@@ -316,12 +320,78 @@ pub fn host_worker_loop(move state: std.sync.Shared<std.sync.Mutex<HostState>>) 
                             }
                         }
                     },
+                    .CatalogLoad { kind } => {
+                        host_worker_catalog_load(state, kind)
+                    },
                 }
                 std.sync.Shared.release_mutex(move a)
             },
         }
     }
     host_state_release(move state)
+}
+
+// ---- catalog snapshots (local first, then the repository) ----
+
+priv fn tui_catalog_entries(entries: Vec<CatalogEntry>) -> Vec<tui.CatalogEntry> {
+    let out: Vec<tui.CatalogEntry> = Vec.with_capacity(entries.len())
+    for e in entries {
+        let enabled: bool = match e.enabled { .Some(b) => b, .None => e.installed }
+        let shared: bool = match e.shared { .Some(b) => b, .None => false }
+        let here: bool = match e.here { .Some(b) => b, .None => true }
+        let platforms: Vec<str> = match e.platforms { .Some(p) => p.clone(), .None => [] }
+        out.push(tui.CatalogEntry {
+            name: e.name.clone(),
+            description: e.description.clone(),
+            installed: e.installed,
+            enabled,
+            shared,
+            here,
+            platforms,
+        })
+    }
+    out
+}
+
+priv fn host_catalog_for(st: HostState, kind: tui.CatalogKind) -> Option<Catalog> {
+    if kind is .Skills { st.skills.clone() } else { st.extensions.clone() }
+}
+
+priv fn host_publish_catalog(
+    state: std.sync.Shared<std.sync.Mutex<HostState>>,
+    kind: tui.CatalogKind,
+    repo: str,
+    entries: Vec<tui.CatalogEntry>,
+    error: str,
+    loading: bool,
+) {
+    std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+        st.catalog_result = .Some(tui.CatalogListing {
+            kind,
+            repo: repo.clone(),
+            entries: entries.clone(),
+            error: error.clone(),
+            loading,
+        })
+    })
+}
+
+priv fn host_worker_catalog_load(state: std.sync.Shared<std.sync.Mutex<HostState>>, kind: tui.CatalogKind) needs { std.sys.Fs, std.sys.Process } {
+    let cat_opt: Option<Catalog> = std.sync.Shared.with_mutex<HostState, Option<Catalog>>(state, |mut st: HostState| -> Option<Catalog> {
+        host_catalog_for(st, kind)
+    })
+    let .Some(cat) = cat_opt else {
+        host_publish_catalog(state, kind, "", [], "no catalog here", false)
+        return
+    }
+    let repo: str = cat.repo.clone()
+    let local: Vec<CatalogEntry> = Catalog.local(cat)
+    host_publish_catalog(state, kind, repo.clone(), tui_catalog_entries(local), "", true)
+    let listed: Result<Vec<CatalogEntry>, str> = Catalog.list(cat)
+    match listed {
+        .Ok(entries) => host_publish_catalog(state, kind, repo, tui_catalog_entries(entries), "", false),
+        .Err(error) => host_publish_catalog(state, kind, repo, [], error, false),
+    }
 }
 
 // ---- startup data, capabilities and TuiOptions ----
@@ -1865,6 +1935,36 @@ pub layer TuiHost.Kinoko(move state: std.sync.Shared<std.sync.Mutex<HostState>>)
     fn catalog_change(kind: tui.CatalogKind, name: str, action: str) -> str {
         std.sync.Shared.with_mutex<HostState, str>(state, |mut st: HostState| -> str {
             host_catalog_apply(mut st, kind, name.clone(), action.clone())
+        })
+    }
+
+    fn catalog_load(kind: tui.CatalogKind) {
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            host_push_work(mut st, HostWork.CatalogLoad { kind })
+        })
+    }
+
+    fn catalog_take() -> Option<tui.CatalogListing> {
+        std.sync.Shared.with_mutex<HostState, Option<tui.CatalogListing>>(state, |mut st: HostState| -> Option<tui.CatalogListing> {
+            let out: Option<tui.CatalogListing> = st.catalog_result.clone()
+            st.catalog_result = .None
+            out
+        })
+    }
+
+    fn integrations_state() -> tui.IntegrationsState {
+        std.sync.Shared.with_mutex<HostState, tui.IntegrationsState>(state, |mut st: HostState| -> tui.IntegrationsState {
+            let all: integrations.settings.Integrations = integrations.settings.read_integrations(st.home.clone())
+            match all.telegram {
+                .Some(t) => tui.IntegrationsState {
+                    telegram_paired: t.chat is .Some(_),
+                    telegram_on: t.on,
+                    telegram_notify: t.notify,
+                    telegram_prompts: t.prompts,
+                    telegram_approvals: t.approvals,
+                },
+                .None => tui.IntegrationsState {},
+            }
         })
     }
 

@@ -1788,3 +1788,21 @@ Deferred, for whenever a second wire format is actually needed:
   `kinoko serve` cannot respawn itself); encrypted store writes whole-image snapshots under a lock
   rather than a page-level SQLite VFS; Blood's TLS/crypto are pre-alpha/unaudited; Windows CI is
   experimental under Blood. Old history entries above describe the Kino/TS era.
+
+## feat/written-in-blood: fix TUI catalog/integrations loading and glow/stream freeze
+
+- TUI catalog pages now load asynchronously through `TuiHost` (`CatalogLoad`/`CatalogListing`,
+  local snapshot first then repository refresh); empty GitHub catalogs show
+  `nothing in <repo> yet` instead of staying on `fetching …`. Legacy `.ts` extension catalog
+  entries remain skipped per Blood-only extension rule.
+- Integrations page now reads `integrations.json` state via `TuiHost.integrations_state()` so
+  Telegram pairing/toggles reflect disk immediately instead of stale defaults.
+- Fixed `rule_glow` hang: `sin_approx`/`frame_mod` no longer loop over epoch-scale phase values
+  (`std.f64.sin` + floor-based frame reduction); verified `Say OK` → `OK` with qwen4/SSE.
+- Switched TUI/serve HTTP client from fail-closed `Client.Live` to `Client.Reactor` allowing
+  local HTTP/private IPs, restoring model stats/discovery and Telegram calls.
+- Verification: `blood check` ok; `blood lint` exit 0 / 0 warnings; 460/460 tests; rebuilt and
+  installed binary; tmux smokes for `/skills`, `/extensions`, `/integrations` with paired
+  Telegram state, and qwen4 streaming.
+- NOT done / assumptions: extension catalog repo currently has only legacy TS extensions, so
+  the Blood extensions page is intentionally empty; no new extension support added.

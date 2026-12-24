@@ -587,7 +587,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             std.sys.Env.Snapshot,
             std.tasks.Tasks = std.tasks.PoolTasks,
             http.DnsLookup,
-            http.Client.Live,
+            http.Client = http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)),
         } {
             let res: Result<u8, std.sys.IoError> = try {
                 Result.Ok(server.run_serve(server.ServeArgs { argv: rest, command, version: VERSION, home })?)
@@ -609,7 +609,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             std.tasks.Tasks = std.tasks.PoolTasks,
             ktools.TrackerStore.Memory,
             http.DnsLookup,
-            http.Client.Live,
+            http.Client = http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)),
             http.tls.Live,
             agent.Provider.Sse,
             agent.ToolHost.Kinoko,

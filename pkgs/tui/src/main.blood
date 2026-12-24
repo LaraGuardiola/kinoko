@@ -139,6 +139,12 @@ priv fn dispatch_command(mut app: App, cmd: TuiCommand, now_ms: u64, mut term: k
             }
             refresh_caps(mut app)
             app.set_extension_commands(TuiHost.extension_commands())
+            TuiHost.catalog_load(kind)
+        },
+        .CatalogLoad { kind } => TuiHost.catalog_load(kind),
+        .LoadIntegrations => {
+            let state: IntegrationsState = TuiHost.integrations_state()
+            app.apply_integrations_state(state)
         },
         .ApplyProfile { name } => {
             let note: str = TuiHost.apply_profile(name.clone())
@@ -219,6 +225,10 @@ priv fn run_loop(fd: std.os.Fd, mut term: kterm.Term, mut poller: std.sys.Poller
             }
             let now_ms: u64 = TuiHost.now_ms()
             app.extension_status(TuiHost.extension_status())
+            match TuiHost.catalog_take() {
+                .Some(listing) => app.set_catalog(listing.kind, listing.repo, listing.entries, listing.error, listing.loading),
+                .None => (),
+            }
             app.tick(now_ms)
             let cmds: Vec<TuiCommand> = app.take_commands()
             for i in 0..cmds.len() {
@@ -241,6 +251,10 @@ priv fn run_loop(fd: std.os.Fd, mut term: kterm.Term, mut poller: std.sys.Poller
                     app.on_event(events_now[i].clone())
                 }
                 app.extension_status(TuiHost.extension_status())
+                match TuiHost.catalog_take() {
+                    .Some(listing) => app.set_catalog(listing.kind, listing.repo, listing.entries, listing.error, listing.loading),
+                    .None => (),
+                }
                 let cmds: Vec<TuiCommand> = app.take_commands()
                 for i in 0..cmds.len() {
                     let cmd: TuiCommand = cmds[i].clone()
