@@ -192,6 +192,32 @@ fn build_error_text(out: std.sys.Output, code: i32) -> str {
     text
 }
 
+fn extension_source_hash(source: str, folder: str, source_file: str) -> u64 needs { std.sys.Fs } {
+    if folder.len == 0u64 { return std.hash.fnv1a(source) }
+    let combined: str = source.clone()
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(folder)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new(),
+    }
+    for e in entries {
+        if !(e.kind is std.sys.FileKind.File) { continue }
+        let n: str = e.name.clone()
+        if !n.ends_with(".blood") || n.ends_with("_tests.blood") || n.ends_with(".test.blood") { continue }
+        let path: str = std.path.join(folder, n.clone())
+        let text_opt: Option<str> = try {
+            Option.Some { value: std.sys.Fs.read_text(path)? }
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+            std.Malformed { .. } => Option.None,
+        }
+        combined.push("\x00${n}\x00")
+        match text_opt { .Some(text) => combined.push(text), .None => () }
+    }
+    let _ = source_file
+    std.hash.fnv1a(combined)
+}
+
 fn compile_blood(
     source: str,
     folder: str,
@@ -201,7 +227,7 @@ fn compile_blood(
     home: Option<str>,
     cwd: str,
 ) -> std.Result<ExtProgram, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let h1: u64 = std.hash.fnv1a(source)
+    let h1: u64 = extension_source_hash(source, folder, source_file)
     let h2: u64 = std.hash.fnv1a(package_text)
     let roots: str = cache_root(home, cwd)
     let bin: str = std.path.join(roots, "ext-${h1}-${h2}.bin")

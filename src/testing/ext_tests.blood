@@ -463,6 +463,40 @@ test "ext hello example loads, registers tool and command, and logs hello loaded
     }
 }
 
+test "ext tool host dispatches extension tools beside core tools" {
+    provide {
+        ExtHost.Live,
+        ExtUiHost.None,
+        agent.ToolHost = ToolHost.WithExtensions,
+        ktools.TrackerStore.Memory,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ext-tool-host")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = std.path.join(root, "home")
+        let cwd: str = std.path.join(root, "proj")
+        make_ext_dir(root.clone(), home.clone(), cwd.clone())?
+        let hello_dir: str = std.path.join(home, ".kinoko/ext/hello")
+        install_file("examples/ext/hello/index.blood", std.path.join(hello_dir.clone(), "index.blood"))?
+        install_file("examples/ext/hello/package.blood", std.path.join(hello_dir.clone(), "package.blood"))?
+        let loaded: Vec<str> = load_extensions(LoadOptions { cwd: cwd.clone(), home: .Some(home.clone()), project: false })
+        assert loaded.len() == 1u64
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer { std.tasks.CancelSource.close(move src) }
+        let tok: std.tasks.CancelToken = std.tasks.CancelSource.token(src)
+        let ctx: core.ToolContext = core.ToolContext { cwd: cwd.clone(), cancel: tok, background: false }
+        let result: core.ToolResult = agent.ToolHost.run("hello", core.jsonx.parse(r#"{"name":"kinoko"}"#)?, ctx.clone())
+        assert result.ok
+        assert result.text == "hello, kinoko (from the hello extension)"
+        let missing: core.ToolResult = agent.ToolHost.run("no_such_tool", core.jsonx.object(), ctx)
+        assert !missing.ok && missing.text == "ERROR: unknown tool no_such_tool"
+    }
+}
+
 test "ext loader: single .blood source compiles and loads" {
     provide { ExtHost.Live, ExtUiHost.None, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ext-single-blood")?

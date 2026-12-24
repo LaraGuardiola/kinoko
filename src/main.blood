@@ -114,7 +114,6 @@ priv fn run_kinoko(mut args: Vec<str>, home: str) -> u8 needs {
     std.tasks.Tasks,
     ktools.TrackerStore,
     agent.Provider,
-    agent.ToolHost,
     agent.UsageHook,
     http.Client,
     http.Tls,
@@ -379,6 +378,7 @@ priv fn run_kinoko(mut args: Vec<str>, home: str) -> u8 needs {
         let rc: u8 = provide {
             ExtHost.Live,
             ExtUiHost.None,
+            agent.ToolHost = ToolHost.WithExtensions,
             agent.Events = Events.Print(started_at),
         } {
             let _names: Vec<str> = root_load_extensions(cwd.clone(), home.clone(), project_ext)
@@ -442,6 +442,7 @@ priv fn run_kinoko(mut args: Vec<str>, home: str) -> u8 needs {
         let rc: u8 = provide {
             ExtHost.Live,
             ExtUiHost = ExtUiHost.Kinoko(move host_state_share(state)),
+            agent.ToolHost = ToolHost.WithExtensions,
             agent.Events.None,
         } {
             let qdir: str = std.path.join(home.clone(), ".kinoko")
@@ -515,6 +516,7 @@ priv fn run_kinoko(mut args: Vec<str>, home: str) -> u8 needs {
     let rc: u8 = provide {
         ExtHost.Live,
         ExtUiHost.None,
+        agent.ToolHost = ToolHost.WithExtensions,
         agent.Events.None,
         CatalogOps.Kinoko,
         CommandActions.Rpc(move rpc_state),
@@ -617,7 +619,6 @@ pub fn main() -> u8 needs { std.sys.Host } {
             http.Client = http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)),
             http.tls.Live,
             agent.Provider.Sse,
-            agent.ToolHost.Kinoko,
             agent.UsageHook = UsageHook.Omarchy(home.clone()),
         } {
             run_kinoko(mut args, home)

@@ -183,6 +183,33 @@ pub fn root_load_extensions(cwd: str, home: str, project: bool) -> Vec<str> need
     names
 }
 
+fn root_core_tool(name: str) -> bool {
+    name == "read" || name == "write" || name == "edit" || name == "bash" || name == "search" || name == "todo"
+}
+
+/// Production tool host: the six core tools, then any tool registered by an extension.
+pub layer ToolHost.WithExtensions: agent.ToolHost needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.tasks.Tasks,
+    ktools.TrackerStore,
+    ExtHost,
+} {
+    fn run(name: str, args: std.json.Value, ctx: core.ToolContext) -> core.ToolResult {
+        if root_core_tool(name.clone()) { return ktools.run_tool(name, args, ctx) }
+        match ExtHost.run_tool(name.clone(), args, ctx) {
+            .Some(result) => result,
+            .None => core.ToolResult { text: "ERROR: unknown tool ${name}", ok: false },
+        }
+    }
+
+    fn read_only(name: str) -> bool {
+        if root_core_tool(name.clone()) { return name == "read" || name == "search" || name == "todo" }
+        ExtHost.tool_read_only(name)
+    }
+}
+
 pub fn root_sync_agent_tools(agent_handle: std.sync.Shared<std.sync.Mutex<agent.AgentState>>) needs { ExtHost } {
     let tools: Vec<core.ToolSpec> = Vec.with_capacity(8u64)
     for t in ktools.default_specs() { tools.push(t.clone()) }

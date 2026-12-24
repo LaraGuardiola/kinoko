@@ -1853,3 +1853,23 @@ Deferred, for whenever a second wire format is actually needed:
 - Verification: `blood check` ok; `blood lint` 0 warnings; 462/462 tests; rebuilt and installed
   `~/.local/bin/kinoko`; tmux resize from 100→150 columns re-renders the Python code block and
   tool output wider.
+
+## fix/extensions-runtime: tool dispatch, mermaid fit/labels and cache invalidation
+
+- Extension tools were listed in the agent's tool specs (`root_sync_agent_tools`) but
+  `agent.ToolHost.Kinoko` only knew the six core tools, so every extension tool call returned
+  `ERROR: unknown tool <name>` (this was why the `memory` tool failed). Added
+  `ToolHost.WithExtensions` in `src/main_support.blood` (core tools first, then
+  `ExtHost.run_tool`, unknown otherwise) and provide it in print/TUI/RPC branches; added a test
+  for extension tool dispatch plus unknown-tool fallback (`blood test` now 463/463).
+- Mermaid renderer: compact layout attempts now tighten gaps/labels and drop group frames before
+  falling back to an edge list, so diagrams (including the 24-node architecture) draw boxes at
+  typical transcript widths (84+ columns instead of only 180+); labels wrap at `/`, `_`, `-`,
+  `.`, `,`, `:` before cutting mid-word (no more `pkgs/integrati ons`). Direct extension checks:
+  `/tmp/arch.mmd` now produces boxes from 74 columns up; TUI rendering keeps ANSI colors.
+- Extension cache: `ext_load.compile_blood` now hashes every non-test `.blood` file in a folder
+  (not just `index.blood` + `package.blood`), so updating helper files (mermaid graph/labels,
+  voice modules, etc.) invalidates the cached binary.
+- Verification: `blood check`, `blood lint` 0 warnings, 463/463 tests; extension mermaid
+  check/lint/tests/build ok; rebuilt and installed `~/.local/bin/kinoko`; updated mermaid copied
+  into `~/.kinoko/ext` and registry. `REPORTS.md` left untracked as the owner's report.
