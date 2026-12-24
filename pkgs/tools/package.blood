@@ -1,7 +1,7 @@
 /// Kinoko tools in Blood: read, write, edit, bash, search, todo, budget, tracker, restore, diff.
 Package {
     name: "kinoko_tools"
-    version: "0.7.1"
+    version: "0.8.0"
     entry: "ktools.main"
     caps: [.Env, .Fs, .Process, .Scheduler]
     test_caps: [.Env, .Fs, .Process, .Scheduler]

@@ -236,7 +236,7 @@ priv fn client_run(port: u16, code: str, proj_dir: str, uploads_dir: str, ctrl: 
 
 test "hub state tracks agents, events, sanitizes images and correlates replies" {
     provide { std.sys.Clock.Fixed } {
-        let state = hub_new(["kinoko"], "0.7.1")
+        let state = hub_new(["kinoko"], "0.8.0")
         defer std.sync.Shared.release_mutex(move state)
         let info: std.json.Value = hub_add_app_agent(state, "/tmp/proj", "", "")
         let id: str = field_str(info, "id") ?? ""
@@ -340,7 +340,7 @@ test "loopback protocol: pair, auth, static, websocket hello/list/render/start/u
         let now: u64 = now_ms()
         let code: str = devices.code(now)?
 
-        let state = hub_new(["/bin/sh", "-c", "while IFS= read -r l; do echo \"$$l\"; done"], "0.7.1")
+        let state = hub_new(["/bin/sh", "-c", "while IFS= read -r l; do echo \"$$l\"; done"], "0.8.0")
         defer std.sync.Shared.release_mutex(move state)
         hub_configure(state, HubConfig {
             sessions_dir: sessions_dir.clone(),
@@ -355,7 +355,7 @@ test "loopback protocol: pair, auth, static, websocket hello/list/render/start/u
             http.Ticker.None,
             http.WorkerLane.None,
             http.PipeLane.None,
-            HubRoutes(state, devices_file.clone(), sessions_dir.clone(), uploads_dir.clone(), "0.7.1", lab_root, td.join("voice.json")?, td.join("voices")?, [], "", false),
+            HubRoutes(state, devices_file.clone(), sessions_dir.clone(), uploads_dir.clone(), "0.8.0", lab_root, td.join("voice.json")?, td.join("voices")?, [], "", false),
         } {
             let bound: (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig {
                 addr: http.LOOPBACK,
