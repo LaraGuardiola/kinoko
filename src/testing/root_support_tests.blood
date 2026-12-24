@@ -5,7 +5,7 @@ priv fn rs_args(argv: Vec<str>) -> kinoko.ParseResult {
 }
 
 test "args: -c/--continue, modes, session, flags and bare prompt" {
-    assert kinoko.VERSION == "0.7.1"
+    assert kinoko.VERSION == "0.8.0"
     let r: kinoko.ParseResult = rs_args(["-c"])
     assert r.resume && r.prompt is .None && r.mode == kinoko.ArgsMode.Tui
     let r2: kinoko.ParseResult = rs_args(["--continue"])

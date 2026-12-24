@@ -1901,3 +1901,8 @@ Deferred, for whenever a second wire format is actually needed:
   `blood check`, `blood lint` 0 warnings, 464/464 tests; rebuilt and installed `~/.local/bin/kinoko`.
 - Assumption: 150 columns is the threshold separating fullscreen split from narrow stacked; no
   manual toggle was added.
+
+## Release 0.8.0
+- Bumped `package.blood` (root and package manifests) and `src/version.blood`/defaults to `0.8.0`; added the `## 0.8.0` CHANGELOG section covering the Blood migration, KinokoDB, extension host, TUI/resize/click/highlight fixes and compact diffs/Mermaid.
+- Merged `feat/written-in-blood` into `main` and the `release/v0.8.0` bump branch into `main`; tagged `v0.8.0`.
+- Verification: `blood check`, `blood lint` (0 warnings), 464/464 tests; rebuilt and installed `~/.local/bin/kinoko` (`kinoko 0.8.0`).

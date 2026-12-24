@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.0
+
+Kinoko is now a Blood workspace: the harness, database, hub, integrations and TUI were ported from Kino/TypeScript to Blood.
+
+### Blood rewrite
+- Replaced the Kino/TypeScript codebase with a Blood workspace (`workspace.blood`, `package.blood`, `pkgs/*`): core types/protocol JSON, the agent loop (abort/steer/follow-up, guards, compaction, approvals, jobs, extension hooks), OpenAI-compatible SSE provider, six tools plus memory tools, renderer (markdown, code, tables, diffs, trees, extension fence/math hooks), raw terminal, TUI, `serve` hub (HTTP/WebSocket protocol v1, devices/pairing, LAN TLS, Tailscale, Telegram, voice/speech, uploads, projects, QR, embedded Kinoko Lab assets), CLI (`tui` | `print` | `rpc` | `serve` | `db` | `memory` | `session`) and Omarchy helpers.
+- Removed the legacy TypeScript sources, configs and tests; extensions use the Blood executable JSONL protocol (`examples/ext/hello`). Legacy `.ts` extensions are skipped, and old Kino `KNDB` databases are not binary-compatible with the new `KBDB` container (export via JSONL or `db migrate`).
+- KinokoDB post-quantum layer in pure Blood: ML-KEM-768 + X25519 hybrid KEM (`KPQ1`), AES-256-GCM/ChaCha20-Poly1305 container, identity at `identity.pq.json`, FTS5 session/memory search, DB-backed sessions, and `stats`/`migrate`/`rekey`/`backup`/`vault`/`studio` CLI.
+
+### Extensions, TUI and terminal
+- Extension host: per-extension `timeout_ms`, tracked background jobs (`background` / `ExtUiHost.background`), host `pid`, daemon action queue (`ui_queue`), Blood executable extension protocol and `render.FenceHooks` for extension-rendered fences/math. Extension tools dispatch through `ToolHost.WithExtensions`; the extension cache invalidates when any helper `.blood` file changes.
+- TUI: asynchronous catalog/integration loading, local HTTP client fix for model stats and Telegram, rule-glow/stream freeze fix, resize reflow of transcript/code/tool sources, click-to-expand for replayed tool blocks (`tool:<id>` keys, mouse tracking 1000/1002, clear resets row origin), UTF-8-safe code highlighting and shell `${...}` scanning, and edit diffs that split side by side at >=150 columns but stack vertically on narrower screens.
+- Renderer/terminal: compact Mermaid layouts (boxes from ~74 columns, labels wrapped at separators), sixel/half-block images, markdown/code/tables/diffs/trees/math rendering, and the integrations/speech/voice stack carried over to Blood.
+- Verification: `blood check`, `blood lint` (0 warnings), 464/464 tests; rebuilt and installed `~/.local/bin/kinoko` (`kinoko 0.8.0`).
+
 ## 0.7.1
 
 Mycelium AOT runtime fixes so Kinoko 0.7.0's TUI renders correctly (spaces, ANSI widths, status numbers, emoji and error bands).
