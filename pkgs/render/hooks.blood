@@ -1,0 +1,16 @@
+/// Extension fence/math renderer hooks for Markdown. Blood closures cannot call services, so
+/// renderers that need extension host effects implement this service instead of a callback.
+namespace render
+
+pub service FenceHooks default FenceHooks.None {
+    fn render(lang: str, source: str, width: u64) -> Option<Vec<str>>;
+}
+
+pub layer FenceHooks.None: FenceHooks {
+    fn render(lang: str, source: str, width: u64) -> Option<Vec<str>> {
+        let _ = lang
+        let _ = source
+        let _ = width
+        Option.None
+    }
+}

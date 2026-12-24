@@ -1,0 +1,48 @@
+// Pairing and Kinoko Lab links, matching src/serve/main.ts's URL shapes.
+namespace integrations.links
+
+priv fn js_unreserved(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '-' || b == '_' || b == '.' || b == '!' || b == '~' || b == '*' || b == '\'' || b == '(' || b == ')'
+}
+
+/// JavaScript encodeURIComponent: unreserved + ! ~ * ' ( ), UTF-8 hex escapes uppercase.
+priv fn encode_component(s: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if js_unreserved(b) {
+            std.text.push_scalar(mut out, b.to_u32())
+        } else {
+            out.push("%")
+            std.text.push_hex_u64_upper(mut out, b.to_u64(), 2u64)
+        }
+    }
+    out
+}
+
+pub fn encode(s: str) -> str { encode_component(s) }
+
+/// `kinoko://pair?u=<url>&c=<code>` optionally carrying a LAN address and pinned fingerprint.
+pub fn pair_link(url: str, code: str, lan_url: Option<str> = .None, fingerprint: Option<str> = .None) -> str {
+    let out: str = "kinoko://pair?u=${encode_component(url)}&c=${encode_component(code)}"
+    if lan_url is .Some(l) && fingerprint is .Some(f) {
+        out.push("&l=${encode_component(l)}&f=${f}")
+    }
+    out
+}
+
+/// The URL for a Kinoko Lab page that pairs one browser once with `code`.
+pub fn lab_link(base: str, code: str) -> str {
+    "$base/lab?c=${encode_component(code)}"
+}
+
+/// A base URL plus port (omitting :443 as Kinoko does), used for Tailscale exposure links.
+pub fn public_url(dns: str, public_port: u16) -> str {
+    if public_port == 443u16 {
+        "https://$dns"
+    } else {
+        "https://$dns:$public_port"
+    }
+}

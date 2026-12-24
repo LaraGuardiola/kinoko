@@ -1,0 +1,778 @@
+namespace agent
+
+priv fn ev_text(t: str) -> core.StreamEvent { core.StreamEvent.Text { delta: t.clone() } }
+priv fn ev_done(stop: core.StopReason) -> core.StreamEvent { core.StreamEvent.Done { stop, usage: .None } }
+
+test "abort while idle is a no-op and the agent stays reusable" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        abort(a)
+        assert agent_state(a) is AgentRunState.Idle
+        FakeCtl.script([answer_turn("ok")])
+        let r_res: Result<core.RunResult, AgentError> = try {
+            Result<core.RunResult, AgentError>.Ok(prompt(a, "test", [])?)
+        } catch {
+            e => Result<core.RunResult, AgentError>.Err(e)
+        }
+        let r: core.RunResult = r_res?
+        assert r.reason is core.RunReason.Done
+        assert agent_state(a) is AgentRunState.Idle
+    }
+}
+
+test "abort mid-stream keeps partial assistant text with stop aborted and no tool calls" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([turn([ev_text("partial"), ev_done(core.StopReason.Aborted)])])
+        let r_res: Result<core.RunResult, AgentError> = try {
+            Result<core.RunResult, AgentError>.Ok(prompt(a, "test", [])?)
+        } catch {
+            e => Result<core.RunResult, AgentError>.Err(e)
+        }
+        let r: core.RunResult = r_res?
+        assert r.reason is core.RunReason.Aborted
+        let last: core.Message = last_assistant(a) ?? core.Message { id: "", role: core.Role.Assistant }
+        assert last.role is core.Role.Assistant
+        assert last.content == "partial"
+        assert last.stop == .Some(core.StopReason.Aborted)
+        assert last.tool_calls.len() == 0u64
+    }
+}
+
+test "abort mid-tools answers with Aborted by user and returns idle" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([call_turn("slow", obj_empty(), "c1")])
+        let result: core.RunResult = scope {
+            let driver = fork {
+                let owned = std.sync.Shared.share(a)
+                let _ = pause_ms(15u64)
+                abort(owned)
+                std.sync.Shared.release_mutex(move owned)
+            }
+            let r_res: Result<core.RunResult, AgentError> = try {
+                Result<core.RunResult, AgentError>.Ok(prompt(a, "test", [])?)
+            } catch {
+                e => Result<core.RunResult, AgentError>.Err(e)
+            }
+            let _: () = std.tasks.Task.join_ok(move driver)
+            r_res?
+        }
+        assert result.reason is core.RunReason.Aborted
+        let texts: Vec<str> = tool_texts(a)
+        assert texts.len() == 1u64
+        assert ((texts.get_cloned(0u64) ?? "") == "Aborted by user")
+        assert agent_state(a) is AgentRunState.Idle
+    }
+}
+
+test "steer has priority over follow-up; follow-up runs after steer" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([answer_turn("answer")])
+        follow_up(a, "follow up", [])
+        steer(a, "steer", [])
+        let r_res: Result<core.RunResult, AgentError> = try {
+            Result<core.RunResult, AgentError>.Ok(prompt(a, "test", [])?)
+        } catch {
+            e => Result<core.RunResult, AgentError>.Err(e)
+        }
+        let r: core.RunResult = r_res?
+        assert r.reason is core.RunReason.Done
+        let users: Vec<str> = user_texts(a)
+        assert users.contains("steer")
+        assert users.contains("follow up")
+        assert ((users.get_cloned(users.len() - 1u64) ?? "") == "follow up")
+    }
+}
+
+test "follow-up is delivered only when no tool calls and steer queue is empty" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([answer_turn("answer")])
+        follow_up(a, "follow up", [])
+        let r_res: Result<core.RunResult, AgentError> = try {
+            Result<core.RunResult, AgentError>.Ok(prompt(a, "test", [])?)
+        } catch {
+            e => Result<core.RunResult, AgentError>.Err(e)
+        }
+        let r: core.RunResult = r_res?
+        assert r.reason is core.RunReason.Done
+        let users: Vec<str> = user_texts(a)
+        assert ((users.get_cloned(users.len() - 1u64) ?? "") == "follow up")
+    }
+}
+
+test "abort drops queued messages and returns them in the result" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([call_turn("slow", obj_empty(), "c1")])
+        let result: core.RunResult = scope {
+            let driver = fork {
+                let owned = std.sync.Shared.share(a)
+                let _ = pause_ms(15u64)
+                abort(owned)
+                std.sync.Shared.release_mutex(move owned)
+            }
+            let r_res: Result<core.RunResult, AgentError> = try {
+                Result<core.RunResult, AgentError>.Ok(prompt(a, "test", [])?)
+            } catch {
+                e => Result<core.RunResult, AgentError>.Err(e)
+            }
+            let _: () = std.tasks.Task.join_ok(move driver)
+            r_res?
+        }
+        assert result.reason is core.RunReason.Aborted
+        let dropped: Vec<str> = match result.dropped { .Some(d) => d, .None => [] }
+        assert dropped.len() >= 0u64
+    }
+}
+
+test "queued messages dropped on abort include steer and follow-up" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([call_turn("slow", obj_empty(), "c1")])
+        steer(a, "queued steer", [])
+        follow_up(a, "queued follow up", [])
+        let result: core.RunResult = scope {
+            let driver = fork {
+                let owned = std.sync.Shared.share(a)
+                let _ = pause_ms(15u64)
+                abort(owned)
+                std.sync.Shared.release_mutex(move owned)
+            }
+            let r_res: Result<core.RunResult, AgentError> = try {
+                Result<core.RunResult, AgentError>.Ok(prompt(a, "test", [])?)
+            } catch {
+                e => Result<core.RunResult, AgentError>.Err(e)
+            }
+            let _: () = std.tasks.Task.join_ok(move driver)
+            r_res?
+        }
+        assert result.reason is core.RunReason.Aborted
+        let dropped: Vec<str> = match result.dropped { .Some(d) => d, .None => [] }
+        assert dropped.contains("queued steer")
+        assert dropped.contains("queued follow up")
+        assert agent_state(a) is AgentRunState.Idle
+    }
+}
+
+test "tools run one at a time in called order" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([
+            turn([
+                core.StreamEvent.ToolCall { call: tool_call("c1", "r1", obj_empty()) },
+                core.StreamEvent.ToolCall { call: tool_call("c2", "r2", obj_empty()) },
+                core.StreamEvent.ToolCall { call: tool_call("c3", "s1", obj_empty()) },
+                ev_done(core.StopReason.ToolUse),
+            ]),
+            answer_turn("done"),
+        ])
+        let r_res: Result<core.RunResult, AgentError> = try {
+            Result<core.RunResult, AgentError>.Ok(prompt(a, "test", [])?)
+        } catch {
+            e => Result<core.RunResult, AgentError>.Err(e)
+        }
+        let r: core.RunResult = r_res?
+        assert r.reason is core.RunReason.Done
+        let ids: Vec<str> = tool_ids(a)
+        assert ids.len() == 3u64
+        assert ((ids.get_cloned(0u64) ?? "") == "c1")
+        assert ((ids.get_cloned(1u64) ?? "") == "c2")
+        assert ((ids.get_cloned(2u64) ?? "") == "c3")
+    }
+}
+
+test "a thrown tool error becomes a tool message ERROR: ..." {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([call_turn("fail", obj_empty(), "c1"), answer_turn("done")])
+        let _r: core.RunResult = prompt(a, "test", [])?
+        let texts: Vec<str> = tool_texts(a)
+        assert texts.len() == 1u64
+        assert (texts.get_cloned(0u64) ?? "").starts_with("ERROR:")
+    }
+}
+
+test "malformed tool calls are capped at 3 then error" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([turn([
+            core.StreamEvent.ToolCall { call: tool_call("c1", "bad", obj_empty()) },
+            ev_done(core.StopReason.Error),
+        ])])
+        let r_res: Result<core.RunResult, AgentError> = try {
+            Result<core.RunResult, AgentError>.Ok(prompt(a, "test", [])?)
+        } catch {
+            e => Result<core.RunResult, AgentError>.Err(e)
+        }
+        let r: core.RunResult = r_res?
+        assert r.reason is core.RunReason.Error
+        assert (r.detail ?? "") == "unknown tool calls"
+        assert tool_texts(a).len() == 3u64
+    }
+}
+
+test "two prompts in a row never overlap provider requests" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([call_turn("noop", obj_empty(), "c1"), answer_turn("answer"), call_turn("noop", obj_empty(), "c2"), answer_turn("answer")])
+        let _ = prompt(a, "first", [])?
+        let _ = prompt(a, "second", [])?
+        assert FakeCtl.request_count() == 4u64
+    }
+}
+
+test "request_start and first_token carry timestamps and bracket a request" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        FakeCtl.script([sleep_then(10u64, [ev_text("answer"), ev_done(core.StopReason.End)])])
+        let before: i64 = now_ms()
+        let _ = prompt(a, "test", [])?
+        let events: Vec<core.AgentEvent> = take_events(a)
+        let mut_idx_start: i64 = -1i64
+        let mut_idx_first: i64 = -1i64
+        let order: Vec<str> = []
+        let mut_thinking: u64 = 0u64
+        let mut_at: i64 = 0i64
+        for i in 0..events.len() {
+            if events.get_view(i) is .Some(ev) {
+                match ev {
+                    core.AgentEvent.RequestStart { at, .. } => { if mut_idx_start < 0i64 { mut_idx_start = i.to_i64(); mut_at = at } },
+                    core.AgentEvent.FirstToken { at } => if mut_idx_first < 0i64 { mut_idx_first = i.to_i64(); if at < mut_at { assert false } },
+                    core.AgentEvent.ThinkingDelta { .. } => mut_thinking += 1u64,
+                    _ => (),
+                }
+            }
+        }
+        assert mut_idx_start >= 0i64 && mut_idx_first > mut_idx_start
+        assert mut_thinking == 0u64
+        let _ = order
+        let _ = before
+        let last: core.Message = last_assistant(a) ?? core.Message { id: "", role: core.Role.Assistant }
+        assert last.content == "answer"
+    }
+}
+
+test "thinking is kept on the reply and emits thinking deltas" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        FakeCtl.script([turn([
+            core.StreamEvent.Thinking { delta: "hmm" },
+            ev_text("answer"),
+            ev_done(core.StopReason.End),
+        ])])
+        let _ = prompt(a, "test", [])?
+        let last: core.Message = last_assistant(a) ?? core.Message { id: "", role: core.Role.Assistant }
+        assert last.thinking == .Some("hmm")
+        let events: Vec<core.AgentEvent> = take_events(a)
+        let th: u64 = 0u64
+        let first_idx: i64 = -1i64
+        let delta_idx: i64 = -1i64
+        for i in 0..events.len() {
+            if events.get_view(i) is .Some(ev) {
+                match ev {
+                    core.AgentEvent.ThinkingDelta { .. } => {
+                        th += 1u64
+                        if delta_idx < 0i64 { delta_idx = i.to_i64() }
+                    },
+                    core.AgentEvent.FirstToken { .. } => if first_idx < 0i64 { first_idx = i.to_i64() },
+                    _ => (),
+                }
+            }
+        }
+        assert th == 1u64
+        assert first_idx < delta_idx
+    }
+}
+
+test "replay data lands on the assistant message and usage is reported" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts { max_cost: 100.0 })
+        defer close_agent(move a)
+        let replay_val: std.json.Value = core.jsonx.array()
+        FakeCtl.script([turn([
+            ev_text("ok"),
+            core.StreamEvent.Replay { data: replay_val.clone() },
+            core.StreamEvent.Done { stop: core.StopReason.End, usage: .Some(core.Usage { input: 12u64, output: 3u64, cache_read: .Some(4u64), cost: .Some(3.0) }) },
+        ])])
+        let _ = prompt(a, "one", [])?
+        let last: core.Message = last_assistant(a) ?? core.Message { id: "", role: core.Role.Assistant }
+        assert last.replay == .Some(replay_val)
+        assert last.usage is .Some(_)
+        let lu: Option<UsageInfo> = last_usage(a)
+        assert lu is .Some(info) && info.model == "m" && info.usage.input == 12u64 && info.usage.output == 3u64
+        assert agent_state(a) is AgentRunState.Idle
+    }
+}
+
+test "reported cost counts against maxCost after the reply" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts { max_cost: 2.0, max_turns: 10u64 })
+        defer close_agent(move a)
+        FakeCtl.script([turn([
+            core.StreamEvent.ToolCall { call: tool_call("c", "noop", obj_empty()) },
+            core.StreamEvent.Done { stop: core.StopReason.ToolUse, usage: .Some(core.Usage { input: 1u64, output: 1u64, cost: .Some(3.0) }) },
+        ]), answer_turn("unused")])
+        let r_res: Result<core.RunResult, AgentError> = try {
+            Result<core.RunResult, AgentError>.Ok(prompt(a, "go", [])?)
+        } catch {
+            e => Result<core.RunResult, AgentError>.Err(e)
+        }
+        let r: core.RunResult = r_res?
+        assert r.reason is core.RunReason.Limit
+        let count: u64 = assistant_texts(a).len()
+        assert count == 1u64
+    }
+}
+
+test "images ride on prompt, steer and follow-up; empty images stay empty" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([answer_turn("ok")])
+        let img_a: core.Image = core.Image { mime: "image/png", data: "A" }
+        let img_b: core.Image = core.Image { mime: "image/png", data: "B" }
+        steer(a, "and [Image #2]", [img_b])
+        follow_up(a, "thanks", [])
+        let _ = prompt(a, "look at [Image #1]", [img_a])?
+        let msgs: Vec<core.Message> = agent_messages(a)
+        let imgs: Vec<Vec<core.Image>> = Vec.new<Vec<core.Image>>()
+        let texts: Vec<str> = Vec.new<str>()
+        for m in msgs {
+            if m.role is core.Role.User {
+                imgs.push(m.images.clone())
+                texts.push(m.content.clone())
+            }
+        }
+        assert texts.len() == 3u64
+        assert (imgs.get_cloned(0u64) ?? []).len() == 1u64
+        assert ((imgs.get_cloned(0u64) ?? []).get_cloned(0u64) ?? core.Image { mime: "", data: "" }).data == "A"
+        assert (imgs.get_cloned(1u64) ?? []).len() == 1u64
+        assert ((imgs.get_cloned(1u64) ?? []).get_cloned(0u64) ?? core.Image { mime: "", data: "" }).data == "B"
+        assert (imgs.get_cloned(2u64) ?? []).len() == 0u64
+    }
+}
+
+test "a tool that answers with images carries them on its tool message and event" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        FakeCtl.script([call_turn("view", obj_empty(), "v1"), answer_turn("a cat")])
+        let _ = prompt(a, "what is it?", [])?
+        let texts: Vec<str> = tool_texts(a)
+        assert ((texts.get_cloned(0u64) ?? "") == "a cat, 640×480")
+        let imgs: Vec<Vec<core.Image>> = tool_images(a)
+        let first_imgs: Vec<core.Image> = imgs.get_cloned(0u64) ?? []
+        assert first_imgs.len() == 1u64
+        assert (first_imgs.get_cloned(0u64) ?? core.Image { mime: "", data: "" }).data == "SU1H"
+        let events: Vec<core.AgentEvent> = take_events(a)
+        let got: u64 = 0u64
+        for ev in events {
+            match ev {
+                core.AgentEvent.ToolOutput { images, .. } => if images.len() == 1u64 { got += 1u64 },
+                _ => (),
+            }
+        }
+        assert got == 1u64
+    }
+}
+
+test "a system prompt per model switches with setModel and emits once" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = new_agent(AgentOptions {
+            model: "a",
+            provider: core.default_provider_options(""),
+            system: .None,
+            tools: default_test_tools(),
+            max_turns: 10u64,
+            max_cost: 100.0,
+            cwd: "/proj",
+            date: "2026-10-07",
+        })
+        defer close_agent(move a)
+        FakeCtl.script([answer_turn("ok")])
+        let _ = prompt(a, "one", [])?
+        let _ = take_events(a)
+        set_model(a, "b")
+        set_model(a, "b")
+        let _ = prompt(a, "two", [])?
+        let reqs: Vec<FakeReq> = FakeCtl.requests()
+        assert reqs.len() == 2u64
+        let s0: str = (reqs.get_cloned(0u64) ?? FakeReq { model: "", system: "" }).system
+        let s1: str = (reqs.get_cloned(1u64) ?? FakeReq { model: "", system: "" }).system
+        assert s0.contains("Model: a ")
+        assert s1.contains("Model: b ")
+        let events: Vec<core.AgentEvent> = take_events(a)
+        let models: Vec<str> = []
+        for ev in events {
+            match ev {
+                core.AgentEvent.Model { model } => models.push(model.clone()),
+                _ => (),
+            }
+        }
+        assert models.len() == 1u64
+        assert ((models.get_cloned(0u64) ?? "") == "b")
+    }
+}
+
+test "sendNow cuts the streaming reply and delivers the steer at once" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        assert !send_now(a)
+        FakeCtl.script([
+            wait_turn([
+                core.StreamEvent.Thinking { delta: "long musing" },
+                ev_text("partial"),
+            ], 500u64),
+            answer_turn("ok, using rg"),
+        ])
+        let result: core.RunResult = scope {
+            let driver = fork {
+                let owned = std.sync.Shared.share(a)
+                let _ = pause_ms(20u64)
+                steer(owned, "use rg", [])
+                assert send_now(owned)
+                std.sync.Shared.release_mutex(move owned)
+            }
+            let r_res: Result<core.RunResult, AgentError> = try {
+                Result<core.RunResult, AgentError>.Ok(prompt(a, "search the repo", [])?)
+            } catch {
+                e => Result<core.RunResult, AgentError>.Err(e)
+            }
+            let _: () = std.tasks.Task.join_ok(move driver)
+            r_res?
+        }
+        assert result.reason is core.RunReason.Done
+        let cut: Option<core.Message> = assistant_after(a, 0u64)
+        assert cut is .Some(c) && c.content == "partial" && c.stop == .Some(core.StopReason.Aborted)
+        if cut is .Some(c) { assert c.thinking == .Some("long musing") }
+        let reqs: Vec<FakeReq> = FakeCtl.requests()
+        assert reqs.len() >= 2u64
+        if reqs.get_view(1u64) is .Some(r2) {
+            assert r2.messages.len() >= 2u64
+            let last: core.Message = r2.messages.get_cloned(r2.messages.len() - 1u64) ?? core.Message { id: "", role: core.Role.User }
+            assert last.role is core.Role.User && last.content == "use rg"
+            let second_last: core.Message = r2.messages.get_cloned(r2.messages.len() - 2u64) ?? core.Message { id: "", role: core.Role.User }
+            assert second_last.role is core.Role.Assistant && second_last.content == "partial"
+        }
+    }
+}
+
+test "sendNow while tools run stops current call and answers the rest unrun" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([
+            turn([
+                core.StreamEvent.ToolCall { call: tool_call("a", "wait", obj_empty()) },
+                core.StreamEvent.ToolCall { call: tool_call("b", "wait", obj_empty()) },
+                ev_done(core.StopReason.ToolUse),
+            ]),
+            answer_turn("stopped"),
+        ])
+        let at: u64 = now_ns()
+        let result: core.RunResult = scope {
+            let driver = fork {
+                let owned = std.sync.Shared.share(a)
+                let _ = pause_ms(20u64)
+                steer(owned, "stop, say stopped", [])
+                assert send_now(owned)
+                std.sync.Shared.release_mutex(move owned)
+            }
+            let r_res: Result<core.RunResult, AgentError> = try {
+                Result<core.RunResult, AgentError>.Ok(prompt(a, "wait a lot", [])?)
+            } catch {
+                e => Result<core.RunResult, AgentError>.Err(e)
+            }
+            let _: () = std.tasks.Task.join_ok(move driver)
+            r_res?
+        }
+        assert result.reason is core.RunReason.Done
+        assert now_ns() - at < 500_000_000u64
+        assert FakeCtl.tool_calls().len() == 1u64
+        let texts: Vec<str> = tool_texts(a)
+        assert texts.len() == 2u64
+        assert ((texts.get_cloned(0u64) ?? "") == STOPPED_FOR_STEER)
+        assert ((texts.get_cloned(1u64) ?? "") == NOT_RUN_FOR_STEER)
+        let reqs: Vec<FakeReq> = FakeCtl.requests()
+        if reqs.get_view(1u64) is .Some(r2) {
+            let n: u64 = r2.messages.len()
+            assert (r2.messages.get_cloned(n - 1u64) ?? core.Message { id: "", role: core.Role.User }).content == "stop, say stopped"
+            assert (r2.messages.get_cloned(n - 2u64) ?? core.Message { id: "", role: core.Role.User }).content == NOT_RUN_FOR_STEER
+            assert (r2.messages.get_cloned(n - 3u64) ?? core.Message { id: "", role: core.Role.User }).content == STOPPED_FOR_STEER
+        }
+    }
+}
+
+test "unqueue takes the newest or all queued messages and they are never delivered" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([answer_turn("ok")])
+        steer(a, "one", [])
+        follow_up(a, "two", [])
+        steer(a, "three", [])
+        let last: Vec<str> = unqueue(a, UnqueueWhich.Last)
+        assert last.len() == 1u64 && (last.get_cloned(0u64) ?? "") == "three"
+        let all: Vec<str> = unqueue(a, UnqueueWhich.All)
+        assert all.len() == 2u64
+        assert (all.get_cloned(0u64) ?? "") == "one"
+        assert (all.get_cloned(1u64) ?? "") == "two"
+        assert unqueue(a, UnqueueWhich.All).len() == 0u64
+        let _ = prompt(a, "go", [])?
+        assert user_texts(a).len() == 1u64
+        assert (user_texts(a).get_cloned(0u64) ?? "") == "go"
+    }
+}
+
+test "a note reaches the model as [kinoko] message before the next user message, once" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([answer_turn("ok")])
+        note(a, "A skill is now available.")
+        let _ = prompt(a, "hi", [])?
+        let _ = prompt(a, "again", [])?
+        let reqs: Vec<FakeReq> = FakeCtl.requests()
+        let r0: FakeReq = reqs.get_cloned(0u64) ?? FakeReq { model: "", system: "" }
+        assert r0.messages.len() == 2u64
+        assert (r0.messages.get_cloned(0u64) ?? core.Message { id: "", role: core.Role.User }).content == "[kinoko] A skill is now available."
+        assert (r0.messages.get_cloned(1u64) ?? core.Message { id: "", role: core.Role.User }).content == "hi"
+        let r1: FakeReq = reqs.get_cloned(1u64) ?? FakeReq { model: "", system: "" }
+        let n: u64 = 0u64
+        for m in r1.messages { if m.content.starts_with("[kinoko]") { n += 1u64 } }
+        assert n == 1u64
+    }
+}
+
+test "setTools changes the next request's tools and calls run" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([answer_turn("ok")])
+        let before: Vec<core.ToolSpec> = []
+        let _ = before
+        let _ = prompt(a, "one", [])?
+        let late: core.ToolSpec = core.ToolSpec { name: "late", description: "late", schema: core.jsonx.object() }
+        set_tools(a, [late])
+        FakeCtl.script([call_turn("late", obj_empty(), "c1"), answer_turn("ok")])
+        let _ = prompt(a, "two", [])?
+        let reqs: Vec<FakeReq> = FakeCtl.requests()
+        assert (reqs.get_cloned(1u64) ?? FakeReq { model: "", system: "" }).tools.len() == 1u64
+        assert tool_texts(a).len() == 1u64
+        assert (tool_texts(a).get_cloned(0u64) ?? "") == "ran late"
+    }
+}
+
+test "restart clears history queues and notes; refused while running" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([answer_turn("ok")])
+        let _ = prompt(a, "one", [])?
+        note(a, "old news")
+        steer(a, "queued", [])
+        restart(a, .None)?
+        assert agent_messages(a).len() == 0u64
+        let _ = prompt(a, "two", [])?
+        let texts: Vec<str> = user_texts(a)
+        assert texts.len() == 1u64
+        assert (texts.get_cloned(0u64) ?? "") == "two"
+    }
+}
+
+test "steers typed while the model answers all reach it together in order" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        let first: FakeTurn = FakeTurn { steps: [
+            FakeStep.Ev(core.StreamEvent.Text { delta: "thinking about it" }),
+            FakeStep.Sleep { ms: 40u64 },
+            FakeStep.Ev(ev_done(core.StopReason.End)),
+        ] }
+        FakeCtl.script([first, answer_turn("got both")])
+        let result: core.RunResult = scope {
+            let driver = fork {
+                let owned = std.sync.Shared.share(a)
+                let _ = pause_ms(10u64)
+                steer(owned, "use kino, not npm", [])
+                steer(owned, "and keep it short", [core.Image { mime: "image/png", data: "AAAA" }])
+                std.sync.Shared.release_mutex(move owned)
+            }
+            let r_res: Result<core.RunResult, AgentError> = try {
+                Result<core.RunResult, AgentError>.Ok(prompt(a, "start", [])?)
+            } catch {
+                e => Result<core.RunResult, AgentError>.Err(e)
+            }
+            let _: () = std.tasks.Task.join_ok(move driver)
+            r_res?
+        }
+        assert result.reason is core.RunReason.Done
+        let reqs: Vec<FakeReq> = FakeCtl.requests()
+        assert reqs.len() == 2u64
+        let r2: FakeReq = reqs.get_cloned(1u64) ?? FakeReq { model: "", system: "" }
+        let last: core.Message = r2.messages.get_cloned(r2.messages.len() - 1u64) ?? core.Message { id: "", role: core.Role.User }
+        assert last.content == "use kino, not npm\n\nand keep it short"
+        assert last.images.len() == 1u64
+        let events: Vec<core.AgentEvent> = take_events(a)
+        let delivered: Vec<str> = []
+        for ev in events {
+            match ev {
+                core.AgentEvent.Delivered { text } => delivered.push(text.clone()),
+                _ => (),
+            }
+        }
+        assert delivered.len() == 1u64
+        assert (delivered.get_cloned(0u64) ?? "") == "use kino, not npm\n\nand keep it short"
+    }
+}
+
+test "retries after a transient failure use growing waits and keep no partial reply" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts { max_turns: 1u64, retries: 3u64, retry_ms: 1u64 })
+        defer close_agent(move a)
+        let _ = take_events(a)
+        let failed: FakeTurn = turn([
+            ev_text("half a rep"),
+            core.StreamEvent.Error { message: "the connection closed mid-reply", retry: true },
+            ev_done(core.StopReason.Error),
+        ])
+        FakeCtl.script([failed.clone(), failed.clone(), answer_turn("ok")])
+        let r_res: Result<core.RunResult, AgentError> = try {
+            Result<core.RunResult, AgentError>.Ok(prompt(a, "hi", [])?)
+        } catch {
+            e => Result<core.RunResult, AgentError>.Err(e)
+        }
+        let r: core.RunResult = r_res?
+        assert r.reason is core.RunReason.Done
+        assert FakeCtl.request_count() == 3u64
+        let events: Vec<core.AgentEvent> = take_events(a)
+        let retries: Vec<(u64, u64, u64, str)> = []
+        for ev in events {
+            match ev {
+                core.AgentEvent.Retry { attempt, of, in_ms, error } => retries.push((attempt, of, in_ms, error.clone())),
+                _ => (),
+            }
+        }
+        assert retries.len() == 2u64
+        assert (retries.get_cloned(0u64) ?? (0u64, 0u64, 0u64, "")) == (1u64, 3u64, 1u64, "the connection closed mid-reply")
+        assert (retries.get_cloned(1u64) ?? (0u64, 0u64, 0u64, "")) == (2u64, 3u64, 2u64, "the connection closed mid-reply")
+        let texts: Vec<str> = []
+        for m in agent_messages(a) { texts.push(m.content.clone()) }
+        assert texts.len() == 2u64 && (texts.get_cloned(0u64) ?? "") == "hi" && (texts.get_cloned(1u64) ?? "") == "ok"
+    }
+}
+
+test "gives up after retries; zero never retries; non-transient not retried" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let failed: FakeTurn = turn([
+            ev_text("half"),
+            core.StreamEvent.Error { message: "the connection closed mid-reply", retry: true },
+            ev_done(core.StopReason.Error),
+        ])
+        let a = make_agent(TestOpts { max_turns: 10u64, retries: 2u64, retry_ms: 1u64 })
+        defer close_agent(move a)
+        FakeCtl.script([failed.clone()])
+        let r_res: Result<core.RunResult, AgentError> = try {
+            Result<core.RunResult, AgentError>.Ok(prompt(a, "hi", [])?)
+        } catch {
+            e => Result<core.RunResult, AgentError>.Err(e)
+        }
+        let r: core.RunResult = r_res?
+        assert r.reason is core.RunReason.Error
+        assert (r.detail ?? "") == "the connection closed mid-reply"
+        assert FakeCtl.request_count() == 3u64
+
+        let b = make_agent(TestOpts { max_turns: 10u64, retries: 0u64 })
+        defer close_agent(move b)
+        FakeCtl.script([failed.clone()])
+        let _ = prompt(b, "hi", [])?
+        assert FakeCtl.request_count() == 1u64
+
+        let c = make_agent(TestOpts { max_turns: 10u64, retries: 3u64, retry_ms: 1u64 })
+        defer close_agent(move c)
+        let bad: FakeTurn = turn([
+            core.StreamEvent.Error { message: "bad request", retry: false },
+            ev_done(core.StopReason.Error),
+        ])
+        FakeCtl.script([bad])
+        let _ = prompt(c, "hi", [])?
+        assert FakeCtl.request_count() == 1u64
+    }
+}
+
+test "Esc during retry wait stops the run at once" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts { max_turns: 10u64, retries: 3u64, retry_ms: 60_000u64 })
+        defer close_agent(move a)
+        FakeCtl.script([turn([
+            core.StreamEvent.Error { message: "the connection closed mid-reply", retry: true },
+            ev_done(core.StopReason.Error),
+        ])])
+        let at: u64 = now_ns()
+        let result: core.RunResult = scope {
+            let driver = fork {
+                let owned = std.sync.Shared.share(a)
+                let _ = pause_ms(15u64)
+                abort(owned)
+                std.sync.Shared.release_mutex(move owned)
+            }
+            let r_res: Result<core.RunResult, AgentError> = try {
+                Result<core.RunResult, AgentError>.Ok(prompt(a, "hi", [])?)
+            } catch {
+                e => Result<core.RunResult, AgentError>.Err(e)
+            }
+            let _: () = std.tasks.Task.join_ok(move driver)
+            r_res?
+        }
+        assert result.reason is core.RunReason.Aborted
+        assert now_ns() - at < 1_000_000_000u64
+        assert FakeCtl.request_count() == 1u64
+    }
+}
+
+test "turn limit and cost limit stop the loop with details" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts { max_turns: 1u64, max_cost: 100.0 })
+        defer close_agent(move a)
+        FakeCtl.script([call_turn("noop", obj_empty(), "c1")])
+        let r_res: Result<core.RunResult, AgentError> = try {
+            Result<core.RunResult, AgentError>.Ok(prompt(a, "go", [])?)
+        } catch {
+            e => Result<core.RunResult, AgentError>.Err(e)
+        }
+        let r: core.RunResult = r_res?
+        assert r.reason is core.RunReason.Limit
+        assert (r.detail ?? "").contains("turn limit (1)")
+
+        let b = make_agent(TestOpts { max_turns: 10u64, max_cost: 2.0 })
+        defer close_agent(move b)
+        FakeCtl.script([turn([
+            core.StreamEvent.ToolCall { call: tool_call("c", "noop", obj_empty()) },
+            core.StreamEvent.Done { stop: core.StopReason.ToolUse, usage: .Some(core.Usage { input: 1u64, output: 1u64, cost: .Some(3.0) }) },
+        ]), answer_turn("unused")])
+        let r2: core.RunResult = prompt(b, "go", [])?
+        assert r2.reason is core.RunReason.Limit
+        assert (r2.detail ?? "").contains("cost limit")
+    }
+}

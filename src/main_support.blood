@@ -1,0 +1,370 @@
+/// Root main helpers: session routing, extension loading, jobs, signals and omarchy usage.
+namespace kinoko;
+
+pub fn root_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+pub fn root_out(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(text))?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn root_err(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn root_home() -> str needs { std.sys.Env } {
+    store.home.user_home() ?? "."
+}
+
+pub fn root_cwd() -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(".")? } catch {
+        std.sys.IoError { .. } => ".",
+    }
+}
+
+pub fn root_new_session_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    let made: Option<str> = try { .Some(std.Uuid.v4()?.text()) } catch { std.os.Errno { .. } => .None }
+    match made {
+        .Some(s) => s,
+        .None => "session-${root_now_ms()}",
+    }
+}
+
+pub fn root_route_options(
+    ephemeral: bool,
+    plain_db: bool,
+    db_path: Option<str>,
+    env_db: bool,
+) -> store.session.SessionRouteOptions {
+    let db_wanted: bool = !ephemeral && (env_db || db_path is .Some(_) || plain_db)
+    store.session.SessionRouteOptions {
+        store: if db_wanted { store.session.SessionStoreMode.Auto } else { store.session.SessionStoreMode.Jsonl },
+        ephemeral,
+        db: store.session.SessionDbOptions {
+            has_db: false,
+            native_db: db_wanted,
+            db_path: db_path.clone(),
+            db_mode: if plain_db { .Some("plain") } else { .None },
+            env_db,
+        },
+    }
+}
+
+pub fn root_session_create(
+    home: str,
+    cwd: str,
+    model: str,
+    route: store.session.SessionRouteOptions,
+) -> Result<store.session.Session, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let loc: store.session.SessionScope = store.session.SessionScope { home: home.clone(), cwd: cwd.clone(), model: model.clone() }
+    let backend: store.session.SessionBackend = store.session.route_backend(route.clone())
+    if backend is .Memory {
+        let id: str = root_new_session_id()
+        let created: i64 = root_now_ms()
+        let res: Result<store.session.Session, store.session.SessionError> = try {
+            Result.Ok(store.session.Session.create_memory(loc, id, created)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        return match res {
+            .Ok(s) => .Ok(s),
+            .Err(e) => .Err("could not create an ephemeral session: ${e}"),
+        }
+    }
+    if backend is .Db {
+        let id: str = root_new_session_id()
+        let created: i64 = root_now_ms()
+        let res: Result<store.session.Session, str> = try {
+            Result.Ok(store.session.Session.create_db_route(loc, id, created, route.clone())?)
+        } catch {
+            store.session.SessionError.DbUnavailable { detail } => Result.Err("could not create a DB session: ${detail}"),
+            store.session.SessionError.BadId { .. } => Result.Err("could not create a DB session"),
+            store.session.SessionError.BadMessage { .. } => Result.Err("could not create a DB session"),
+            store.session.SessionError.NotASession { .. } => Result.Err("could not create a DB session"),
+            store.session.SessionError.SessionNotFound { .. } => Result.Err("could not create a DB session"),
+            store.session.SessionError.MissingMessage { .. } => Result.Err("could not create a DB session"),
+            store.session.SessionError.AlreadyExists { .. } => Result.Err("could not create a DB session"),
+        }
+        return res
+    }
+    let res: Result<store.session.Session, str> = try {
+        Result.Ok(store.session.Session.create_now(loc)?)
+    } catch {
+        std.sys.IoError { .. } => Result.Err("could not create a session file"),
+        std.os.Errno { .. } => Result.Err("could not create a session id"),
+        store.session.SessionError.BadId { .. } => Result.Err("could not create a session"),
+        store.session.SessionError.BadMessage { .. } => Result.Err("could not create a session"),
+        store.session.SessionError.NotASession { .. } => Result.Err("could not create a session"),
+        store.session.SessionError.SessionNotFound { .. } => Result.Err("could not create a session"),
+        store.session.SessionError.MissingMessage { .. } => Result.Err("could not create a session"),
+        store.session.SessionError.AlreadyExists { .. } => Result.Err("could not create a session"),
+        store.session.SessionError.DbUnavailable { .. } => Result.Err("could not create a session"),
+    }
+    res
+}
+
+pub fn root_session_load(
+    id_or_ref: str,
+    home: str,
+    cwd: str,
+    route: store.session.SessionRouteOptions,
+) -> Result<store.session.Session, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let backend: store.session.SessionBackend = store.session.route_backend(route.clone())
+    let is_kdb: bool = id_or_ref.starts_with("kdb://")
+    let file_exists: bool = try { std.sys.Fs.exists(id_or_ref.clone())? } catch { std.sys.IoError { .. } => false }
+    let explicit_jsonl: bool = id_or_ref.ends_with(".jsonl") || (!is_kdb && file_exists)
+    if is_kdb || (backend is .Db && !explicit_jsonl) {
+        let loc: store.session.SessionScope = store.session.SessionScope { home: home.clone(), cwd: cwd.clone(), model: "" }
+        let res: Result<store.session.Session, str> = try {
+            Result.Ok(store.session.Session.load_db_route(id_or_ref.clone(), loc, route.clone())?)
+        } catch {
+            store.session.SessionError.DbUnavailable { detail } => Result.Err("could not open session ${id_or_ref}: ${detail}"),
+            store.session.SessionError.BadId { .. }
+                | store.session.SessionError.BadMessage { .. }
+                | store.session.SessionError.NotASession { .. }
+                | store.session.SessionError.SessionNotFound { .. }
+                | store.session.SessionError.MissingMessage { .. }
+                | store.session.SessionError.AlreadyExists { .. } => Result.Err("could not open session ${id_or_ref}"),
+        }
+        return res
+    }
+    let res: Result<store.session.Session, str> = try {
+        Result.Ok(store.session.Session.resume(home.clone(), cwd.clone(), id_or_ref.clone())?)
+    } catch {
+        std.sys.IoError { .. } => Result.Err("could not open session ${id_or_ref}"),
+        std.Malformed { .. } => Result.Err("could not open session ${id_or_ref}"),
+        store.session.SessionError.BadId { .. } => Result.Err("could not open session ${id_or_ref}"),
+        store.session.SessionError.BadMessage { .. } => Result.Err("could not open session ${id_or_ref}"),
+        store.session.SessionError.NotASession { .. } => Result.Err("could not open session ${id_or_ref}"),
+        store.session.SessionError.SessionNotFound { .. } => Result.Err("could not open session ${id_or_ref}"),
+        store.session.SessionError.MissingMessage { .. } => Result.Err("could not open session ${id_or_ref}"),
+        store.session.SessionError.AlreadyExists { .. } => Result.Err("could not open session ${id_or_ref}"),
+        store.session.SessionError.DbUnavailable { .. } => Result.Err("could not open session ${id_or_ref}"),
+    }
+    res
+}
+
+pub fn root_session_delete_empty(s: store.session.Session) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let res: bool = try {
+        store.session.Session.delete_if_empty(mut s.clone())?
+    } catch {
+        std.sys.IoError { .. } => false,
+        store.session.SessionError.BadId { .. } => false,
+        store.session.SessionError.BadMessage { .. } => false,
+        store.session.SessionError.NotASession { .. } => false,
+        store.session.SessionError.SessionNotFound { .. } => false,
+        store.session.SessionError.MissingMessage { .. } => false,
+        store.session.SessionError.AlreadyExists { .. } => false,
+        store.session.SessionError.DbUnavailable { .. } => false,
+    }
+    res
+}
+
+/// Loads extensions, logs each loaded path, and returns their names.
+pub fn root_load_extensions(cwd: str, home: str, project: bool) -> Vec<str> needs {
+    ExtHost,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let paths: Vec<str> = load_extensions(LoadOptions { cwd: cwd.clone(), home: .Some(home.clone()), project })
+    let names: Vec<str> = Vec.with_capacity(paths.len())
+    for i in 0..paths.len() {
+        let path: str = paths[i].clone()
+        std.sys.Stdio.eprintln("[ext] loaded ${path}")
+        names.push(extension_name(path))
+    }
+    names
+}
+
+pub fn root_sync_agent_tools(agent_handle: std.sync.Shared<std.sync.Mutex<agent.AgentState>>) needs { ExtHost } {
+    let tools: Vec<core.ToolSpec> = Vec.with_capacity(8u64)
+    for t in ktools.default_specs() { tools.push(t.clone()) }
+    for t in ExtHost.tools() { tools.push(t.clone()) }
+    agent.set_tools(agent_handle, tools)
+}
+
+pub fn root_extension_path(home: str, name: str) -> str needs { std.sys.Fs } {
+    let ext_dir: str = std.path.join(std.path.join(home.clone(), ".kinoko"), "ext")
+    let folder: str = std.path.join(ext_dir.clone(), name.clone())
+    let idx: str = std.path.join(folder.clone(), "index.blood")
+    if try { std.sys.Fs.exists(idx.clone())? } catch { std.sys.IoError { .. } => false } { return idx }
+    let legacy: str = std.path.join(ext_dir, "${name}.blood")
+    if try { std.sys.Fs.exists(legacy.clone())? } catch { std.sys.IoError { .. } => false } { return legacy }
+    std.path.join(folder, "main.blood")
+}
+
+pub fn root_skill_path(home: str, name: str) -> str needs { std.sys.Fs } {
+    let own: str = std.path.join(std.path.join(std.path.join(home.clone(), ".kinoko"), "skills"), name.clone())
+    let own_file: str = std.path.join(own, "SKILL.md")
+    if try { std.sys.Fs.exists(own_file.clone())? } catch { std.sys.IoError { .. } => false } { return own_file }
+    let shared: str = std.path.join(std.path.join(std.path.join(home.clone(), ".agents"), "skills"), name.clone())
+    std.path.join(shared, "SKILL.md")
+}
+
+pub fn root_tool_names() -> str needs { ExtHost } {
+    std.text.join(ExtHost.tool_names(), ",")
+}
+
+pub fn root_stop_new() -> std.sync.Shared<std.sync.Mutex<u64>> {
+    std.sync.Shared.new_mutex<u64>(0u64)
+}
+
+pub fn root_stop_set(stop: std.sync.Shared<std.sync.Mutex<u64>>, value: u64) {
+    std.sync.Shared.with_mutex<u64, ()>(stop, |mut v: u64| { v = value })
+}
+
+pub fn root_stop_get(stop: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(stop, |mut v: u64| -> u64 { v })
+}
+
+priv fn root_stop_release(move stop: std.sync.Shared<std.sync.Mutex<u64>>) {
+    std.sync.Shared.release_mutex(move stop)
+}
+
+priv fn root_agent_release(move a: std.sync.Shared<std.sync.Mutex<agent.AgentState>>) {
+    std.sync.Shared.release_mutex(move a)
+}
+
+priv fn root_jobs_release(move j: std.sync.Shared<std.sync.Mutex<agent.JobsState>>) {
+    std.sync.Shared.release_mutex(move j)
+}
+
+priv fn root_signal_release(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try { std.sys.SignalWatcher.close(move w)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Watches INT/TERM/HUP for a run with background jobs: INT aborts, TERM/HUP stop jobs and exit 143/129.
+pub fn root_watch_signals_with_jobs(
+    move agent_h: std.sync.Shared<std.sync.Mutex<agent.AgentState>>,
+    move jobs_h: std.sync.Shared<std.sync.Mutex<agent.JobsState>>,
+    move stop: std.sync.Shared<std.sync.Mutex<u64>>,
+) needs { std.sys.Signals, std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
+    let watcher_opt: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(watcher) = watcher_opt else {
+        root_agent_release(move agent_h)
+        root_jobs_release(move jobs_h)
+        root_stop_release(move stop)
+        return
+    }
+    let done: bool = false
+    while !done {
+        if root_stop_get(stop) != 0u64 { break }
+        let sig_opt: Option<std.sys.Signal> = try {
+            std.sys.Signals.try_recv(watcher)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match sig_opt {
+            .Some(sig) => match sig {
+                std.sys.Signal.Int => agent.abort(agent_h),
+                std.sys.Signal.Term => {
+                    agent.jobs_kill_all(jobs_h)
+                    std.sys.Process.exit(143u8)
+                },
+                std.sys.Signal.Hup => {
+                    agent.jobs_kill_all(jobs_h)
+                    std.sys.Process.exit(129u8)
+                },
+                _ => (),
+            },
+            .None => {
+                let _ = try { std.tasks.sleep(std.time.millis(20i64))?; true } catch {
+                    std.tasks.Cancelled { .. } => false,
+                }
+            },
+        }
+    }
+    root_signal_release(move watcher)
+    root_agent_release(move agent_h)
+    root_jobs_release(move jobs_h)
+    root_stop_release(move stop)
+}
+
+/// Watches INT for print mode: abort the run; TERM/HUP keep the default process behavior.
+pub fn root_watch_signals_int(
+    move agent_h: std.sync.Shared<std.sync.Mutex<agent.AgentState>>,
+    move stop: std.sync.Shared<std.sync.Mutex<u64>>,
+) needs { std.sys.Signals, std.tasks.Tasks, std.sys.Clock } {
+    let watcher_opt: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Int])?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(watcher) = watcher_opt else {
+        root_agent_release(move agent_h)
+        root_stop_release(move stop)
+        return
+    }
+    let done: bool = false
+    while !done {
+        if root_stop_get(stop) != 0u64 { break }
+        let sig_opt: Option<std.sys.Signal> = try {
+            std.sys.Signals.try_recv(watcher)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match sig_opt {
+            .Some(sig) => match sig {
+                std.sys.Signal.Int => agent.abort(agent_h),
+                _ => (),
+            },
+            .None => {
+                let _ = try { std.tasks.sleep(std.time.millis(20i64))?; true } catch {
+                    std.tasks.Cancelled { .. } => false,
+                }
+            },
+        }
+    }
+    root_signal_release(move watcher)
+    root_agent_release(move agent_h)
+    root_stop_release(move stop)
+}
+
+/// Polls background jobs for RPC mode (TUI polls inside TuiHost.poll_events).
+pub fn root_jobs_loop(
+    move agent_h: std.sync.Shared<std.sync.Mutex<agent.AgentState>>,
+    move jobs_h: std.sync.Shared<std.sync.Mutex<agent.JobsState>>,
+    move stop: std.sync.Shared<std.sync.Mutex<u64>>,
+) needs {
+    agent.Provider,
+    agent.ToolHost,
+    agent.Extensions,
+    agent.Events,
+    agent.UsageHook,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    let done: bool = false
+    while !done {
+        if root_stop_get(stop) != 0u64 { break }
+        agent.jobs_apply(agent_h, jobs_h)
+        let _ = try { std.tasks.sleep(std.time.millis(250i64))?; true } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+    }
+    root_agent_release(move agent_h)
+    root_jobs_release(move jobs_h)
+    root_stop_release(move stop)
+}
+
+pub layer UsageHook.Omarchy(home: str): agent.UsageHook needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    fn on_usage(model: str, usage: core.Usage, at: i64) {
+        let _ = model
+        let _ = usage
+        queue_omarchy_usage(home.clone(), at)
+    }
+}

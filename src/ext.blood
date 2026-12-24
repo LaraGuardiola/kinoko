@@ -1,0 +1,812 @@
+/// Kinoko extension registry and agent hooks in Blood.
+///
+/// Extensions are out-of-process executables speaking the JSONL protocol in ext_plugin.blood.
+/// `ExtHost.Live` carries the session-scoped registry, implements the control service `ExtHost`
+/// (for main/TUI/serve/RPC), and implements `agent.Extensions` (the loop hooks).
+namespace kinoko;
+
+pub struct ExtNamed {
+    pub name: str,
+    pub description: str,
+    owner: str = "",
+}
+
+pub struct ExtInfo {
+    pub name: str,
+    pub path: str,
+    pub events: Vec<str>,
+}
+
+pub enum ExtStartError {
+    Load { error: str },
+    Start { error: str },
+}
+
+struct ExtRuntimeEntry {
+    name: str,
+    path: str,
+    program: str,
+    args: Vec<str>,
+    events: Vec<str>,
+}
+
+struct ExtToolEntry {
+    owner: str,
+    name: str,
+    description: str,
+    schema: std.json.Value,
+    read_only: bool,
+}
+
+struct ExtRendererEntry {
+    owner: str,
+    lang: str,
+}
+
+struct ExtSession {
+    cwd: str,
+    model: str,
+    mode: str,
+}
+
+struct ExtState {
+    exts: Vec<ExtRuntimeEntry>,
+    tools: Vec<ExtToolEntry>,
+    commands: Vec<ExtNamed>,
+    renderers: Vec<ExtRendererEntry>,
+    keys: Vec<ExtNamed>,
+    logs: Vec<str>,
+    session: Option<ExtSession>,
+    timeout_ms: u64,
+}
+
+struct ExtRegistration {
+    events: Vec<str>,
+    tools: Vec<ExtToolEntry>,
+    commands: Vec<ExtNamed>,
+    renderers: Vec<ExtRendererEntry>,
+    keys: Vec<ExtNamed>,
+}
+
+/// Control surface for main/TUI/catalog/RPC. Provide `ExtHost.Live` (it also supplies
+/// `agent.Extensions`); host UI actions go through `ExtUiHost`.
+pub service ExtHost {
+    fn log(line: str);
+    fn logs() -> Vec<str>;
+    fn clear_logs();
+    fn set_timeout_ms(ms: u64);
+    fn timeout_ms() -> u64;
+
+    fn start_extension(name: str, path: str, program: str, args: Vec<str>) -> std.Result<str, ExtStartError>;
+    fn unload(name: str) -> bool;
+    fn loaded_extensions() -> Vec<ExtInfo>;
+
+    fn tools() -> Vec<core.ToolSpec>;
+    fn tool_names() -> Vec<str>;
+    fn tool_read_only(name: str) -> bool;
+    fn run_tool(name: str, args: std.json.Value, ctx: core.ToolContext) -> Option<core.ToolResult>;
+
+    fn command_names() -> Vec<str>;
+    fn command_list() -> Vec<ExtNamed>;
+    fn run_command(name: str, args: str) -> Option<str>;
+
+    fn renderer_langs() -> Vec<str>;
+    fn has_renderer(lang: str) -> bool;
+    fn render(lang: str, source: str, width: u64) -> Option<Vec<str>>;
+
+    fn key_list() -> Vec<ExtNamed>;
+    fn press_key(key: str) -> bool;
+}
+
+priv fn ext_state_new() -> ExtState {
+    ExtState {
+        exts: Vec.new(),
+        tools: Vec.new(),
+        commands: Vec.new(),
+        renderers: Vec.new(),
+        keys: Vec.new(),
+        logs: Vec.new(),
+        session: .None,
+        timeout_ms: EXT_DEFAULT_TIMEOUT_MS,
+    }
+}
+
+priv fn st_log(state: std.sync.Shared<std.sync.Mutex<ExtState>>, line: str) {
+    std.sync.Shared.with_mutex<ExtState, ()>(state, |mut st: ExtState| {
+        st.logs.push(line.clone())
+    })
+}
+
+priv fn st_logs(state: std.sync.Shared<std.sync.Mutex<ExtState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<ExtState, Vec<str>>(state, |mut st: ExtState| -> Vec<str> { st.logs.clone() })
+}
+
+priv fn st_clear_logs(state: std.sync.Shared<std.sync.Mutex<ExtState>>) {
+    std.sync.Shared.with_mutex<ExtState, ()>(state, |mut st: ExtState| { st.logs.clear() })
+}
+
+priv fn st_add_logs(state: std.sync.Shared<std.sync.Mutex<ExtState>>, logs: Vec<str>) {
+    if logs.len() == 0u64 { return }
+    std.sync.Shared.with_mutex<ExtState, ()>(state, |mut st: ExtState| {
+        for l in logs.clone() { st.logs.push(l.clone()) }
+    })
+}
+
+priv fn st_timeout(state: std.sync.Shared<std.sync.Mutex<ExtState>>) -> u64 {
+    std.sync.Shared.with_mutex<ExtState, u64>(state, |mut st: ExtState| -> u64 { st.timeout_ms })
+}
+
+priv fn st_set_timeout(state: std.sync.Shared<std.sync.Mutex<ExtState>>, ms: u64) {
+    std.sync.Shared.with_mutex<ExtState, ()>(state, |mut st: ExtState| { st.timeout_ms = ms })
+}
+
+priv fn st_session(state: std.sync.Shared<std.sync.Mutex<ExtState>>) -> Option<ExtSession> {
+    std.sync.Shared.with_mutex<ExtState, Option<ExtSession>>(state, |mut st: ExtState| -> Option<ExtSession> {
+        match st.session {
+            .Some(s) => .Some(ExtSession { cwd: s.cwd.clone(), model: s.model.clone(), mode: s.mode.clone() }),
+            .None => .None,
+        }
+    })
+}
+
+priv fn session_to_json(s: ExtSession) -> std.json.Value {
+    let b: std.json.ObjectBuilder = core.jsonx.builder()
+    b.push("cwd", core.jsonx.str_value(s.cwd))
+    b.push("model", core.jsonx.str_value(s.model))
+    b.push("mode", core.jsonx.str_value(s.mode))
+    b.finish()
+}
+
+priv fn request_base(name: str, path: str, session: Option<ExtSession>, op: str) -> std.json.ObjectBuilder {
+    let b: std.json.ObjectBuilder = core.jsonx.builder()
+    b.push("protocol", core.jsonx.u64_value(EXT_PROTOCOL_VERSION))
+    b.push("op", core.jsonx.str_value(op))
+    b.push("name", core.jsonx.str_value(name))
+    b.push("path", core.jsonx.str_value(path))
+    match session {
+        .Some(s) => b.push("session", session_to_json(s)),
+        .None => b.push("session", core.jsonx.null_value()),
+    }
+    b
+}
+
+priv fn ext_by_name(state: std.sync.Shared<std.sync.Mutex<ExtState>>, name: str) -> Option<ExtRuntimeEntry> {
+    std.sync.Shared.with_mutex<ExtState, Option<ExtRuntimeEntry>>(state, |mut st: ExtState| -> Option<ExtRuntimeEntry> {
+        for i in 0..st.exts.len() {
+            if st.exts.get_cloned(i) is .Some(e) && e.name == name {
+                return .Some(ExtRuntimeEntry {
+                    name: e.name.clone(), path: e.path.clone(), program: e.program.clone(),
+                    args: e.args.clone(), events: e.events.clone(),
+                })
+            }
+        }
+        .None
+    })
+}
+
+priv fn entries_for_event(state: std.sync.Shared<std.sync.Mutex<ExtState>>, event: str) -> Vec<ExtRuntimeEntry> {
+    std.sync.Shared.with_mutex<ExtState, Vec<ExtRuntimeEntry>>(state, |mut st: ExtState| -> Vec<ExtRuntimeEntry> {
+        let out: Vec<ExtRuntimeEntry> = Vec.new()
+        for e in st.exts.clone() {
+            if e.events.contains(event) {
+                out.push(ExtRuntimeEntry {
+                    name: e.name.clone(), path: e.path.clone(), program: e.program.clone(),
+                    args: e.args.clone(), events: e.events.clone(),
+                })
+            }
+        }
+        out
+    })
+}
+
+priv fn string_items(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if core.jsonx.array_elems(v) is .Some(items) {
+        for item in items { if item.as_str() is .Some(s) { out.push(s) } }
+    }
+    out
+}
+
+priv fn parse_registration(owner: str, result: std.json.Value) -> std.Result<ExtRegistration, str> {
+    if !result.is_object() { return std.Result.Err { error: "no default export (registration result missing)" } }
+    let reg: ExtRegistration = ExtRegistration {
+        events: Vec.new(), tools: Vec.new(), commands: Vec.new(), renderers: Vec.new(), keys: Vec.new(),
+    }
+    if core.jsonx.object_get(result, "events") is .Some(v) { reg.events = string_items(v) }
+    if core.jsonx.object_get(result, "tools") is .Some(tv) {
+        if core.jsonx.array_elems(tv) is .Some(items) {
+            for item in items {
+                let name_opt: Option<str> = core.jsonx.object_get_str(item, "name")
+                let .Some(name) = name_opt else { continue }
+                let description: str = core.jsonx.object_get_str(item, "description") ?? ""
+                let schema: std.json.Value = core.jsonx.object_get(item, "schema") ?? .Null
+                let read_only: bool = core.jsonx.object_get_bool(item, "read_only")
+                    ?? core.jsonx.object_get_bool(item, "readOnly") ?? false
+                reg.tools.push(ExtToolEntry { owner: owner.clone(), name, description, schema, read_only })
+            }
+        }
+    }
+    if core.jsonx.object_get(result, "commands") is .Some(cv) {
+        if core.jsonx.array_elems(cv) is .Some(items) {
+            for item in items {
+                let name_opt: Option<str> = core.jsonx.object_get_str(item, "name")
+                let .Some(name) = name_opt else { continue }
+                let description: str = core.jsonx.object_get_str(item, "description") ?? ""
+                reg.commands.push(ExtNamed { name, description, owner: owner.clone() })
+            }
+        } else if core.jsonx.array_elems(cv) is .None {
+            // commands may also be a plain string array
+            for name in string_items(cv) { reg.commands.push(ExtNamed { name: name.clone(), description: "", owner: owner.clone() }) }
+        }
+    }
+    if core.jsonx.object_get(result, "renderers") is .Some(rv) {
+        if core.jsonx.array_elems(rv) is .Some(items) {
+            for item in items {
+                if item.as_str() is .Some(lang) {
+                    reg.renderers.push(ExtRendererEntry { owner: owner.clone(), lang: std.text.lower(lang) })
+                } else if core.jsonx.object_get_str(item, "lang") is .Some(lang) {
+                    reg.renderers.push(ExtRendererEntry { owner: owner.clone(), lang: std.text.lower(lang) })
+                }
+            }
+        }
+    }
+    if core.jsonx.object_get(result, "keys") is .Some(kv) {
+        if core.jsonx.array_elems(kv) is .Some(items) {
+            for item in items {
+                if item.as_str() is .Some(key) {
+                    reg.keys.push(ExtNamed { name: key, description: "", owner: owner.clone() })
+                } else if core.jsonx.object_get_str(item, "key") is .Some(key) {
+                    let description: str = core.jsonx.object_get_str(item, "description") ?? ""
+                    reg.keys.push(ExtNamed { name: key, description, owner: owner.clone() })
+                }
+            }
+        }
+    }
+    std.Result.Ok { value: reg }
+}
+
+priv fn st_unload(state: std.sync.Shared<std.sync.Mutex<ExtState>>, name: str) -> bool {
+    std.sync.Shared.with_mutex<ExtState, bool>(state, |mut st: ExtState| -> bool {
+        let found: bool = false
+        let kept_tools: Vec<ExtToolEntry> = Vec.new()
+        for t in st.tools.clone() {
+            if t.owner == name { found = true } else { kept_tools.push(t.clone()) }
+        }
+        st.tools = kept_tools
+        let kept_commands: Vec<ExtNamed> = Vec.new()
+        for c in st.commands.clone() {
+            if c.owner == name { found = true } else { kept_commands.push(c.clone()) }
+        }
+        st.commands = kept_commands
+        let kept_renderers: Vec<ExtRendererEntry> = Vec.new()
+        for r in st.renderers.clone() {
+            if r.owner == name { found = true } else { kept_renderers.push(r.clone()) }
+        }
+        st.renderers = kept_renderers
+        let kept_keys: Vec<ExtNamed> = Vec.new()
+        for k in st.keys.clone() {
+            if k.owner == name { found = true } else { kept_keys.push(k.clone()) }
+        }
+        st.keys = kept_keys
+        let kept_exts: Vec<ExtRuntimeEntry> = Vec.new()
+        for e in st.exts.clone() {
+            if e.name != name { kept_exts.push(e.clone()) }
+        }
+        st.exts = kept_exts
+        found
+    })
+}
+
+/// Raw plugin call wrapper: appends extension log actions to the host log.
+priv fn call_plugin(
+    state: std.sync.Shared<std.sync.Mutex<ExtState>>,
+    program: str,
+    args: Vec<str>,
+    request: std.json.Value,
+    timeout_ms: u64,
+    cancel: Option<std.tasks.CancelToken>,
+) -> PluginResult needs { std.sys.Process, std.tasks.Tasks, ExtUiHost } {
+    let pr: PluginResult = run_plugin(program, args, request, timeout_ms, cancel)
+    st_add_logs(state, pr.logs.clone())
+    pr
+}
+
+priv fn invoke_hook(
+    state: std.sync.Shared<std.sync.Mutex<ExtState>>,
+    ext: ExtRuntimeEntry,
+    event: str,
+    payload: view std.json.Value,
+    cancel: Option<std.tasks.CancelToken>,
+) -> PluginResult needs { std.sys.Process, std.tasks.Tasks, ExtUiHost } {
+    let session: Option<ExtSession> = st_session(state)
+    let b: std.json.ObjectBuilder = request_base(ext.name, ext.path, session, "hook")
+    b.push("event", core.jsonx.str_value(event))
+    b.push("payload", payload.clone())
+    let timeout: u64 = st_timeout(state)
+    call_plugin(state, ext.program, ext.args, b.finish(), timeout, cancel)
+}
+
+priv fn log_hook_error(state: std.sync.Shared<std.sync.Mutex<ExtState>>, event: str, err: str) {
+    let msg: str = if err.len > 0u64 { err } else { "handler failed" }
+    st_log(state, "${event} handler threw, skipping: ${msg}")
+}
+
+priv fn start_ext(
+    state: std.sync.Shared<std.sync.Mutex<ExtState>>,
+    name: str,
+    path: str,
+    program: str,
+    args: Vec<str>,
+) -> std.Result<str, ExtStartError> needs { std.sys.Process, std.tasks.Tasks, ExtUiHost } {
+    let session: Option<ExtSession> = st_session(state)
+    let b: std.json.ObjectBuilder = request_base(name, path, session.clone(), "register")
+    let pr: PluginResult = call_plugin(state, program, args.clone(), b.finish(), st_timeout(state), Option.None)
+    if !pr.ok {
+        let msg: str = if pr.error.len > 0u64 { pr.error.clone() } else { "registration failed" }
+        if pr.responded {
+            return std.Result.Err { error: ExtStartError.Start { error: msg } }
+        };
+        return std.Result.Err { error: ExtStartError.Load { error: msg } }
+    }
+    let parsed: std.Result<ExtRegistration, str> = parse_registration(name, pr.result)
+    let reg: ExtRegistration = match parsed {
+        .Ok { value } => value,
+        .Err { error } => {
+            if error.starts_with("no default export") {
+                return std.Result.Err { error: ExtStartError.Load { error } }
+            };
+            return std.Result.Err { error: ExtStartError.Start { error } }
+        },
+    }
+    // Probe succeeded: now replace the old copy (unload old first), matching reload semantics.
+    let _ = st_unload(state, name)
+    let entry: ExtRuntimeEntry = ExtRuntimeEntry {
+        name: name.clone(), path: path.clone(), program: program.clone(), args: args.clone(), events: reg.events.clone(),
+    }
+    std.sync.Shared.with_mutex<ExtState, ()>(state, |mut st: ExtState| {
+        st.exts.push(entry.clone())
+        for t in reg.tools.clone() {
+            st.tools.push(ExtToolEntry {
+                owner: t.owner.clone(), name: t.name.clone(), description: t.description.clone(),
+                schema: t.schema.clone(), read_only: t.read_only,
+            })
+        }
+        for c in reg.commands.clone() {
+            let kept: Vec<ExtNamed> = Vec.new()
+            for old in st.commands.clone() {
+                if old.name != c.name { kept.push(old.clone()) }
+            }
+            kept.push(ExtNamed { name: c.name.clone(), description: c.description.clone(), owner: c.owner.clone() })
+            st.commands = kept
+        }
+        for r in reg.renderers.clone() {
+            let kept: Vec<ExtRendererEntry> = Vec.new()
+            for old in st.renderers.clone() {
+                if !(old.lang == r.lang) { kept.push(old.clone()) }
+            }
+            kept.push(ExtRendererEntry { owner: r.owner.clone(), lang: r.lang.clone() })
+            st.renderers = kept
+        }
+        for k in reg.keys.clone() {
+            let kept: Vec<ExtNamed> = Vec.new()
+            for old in st.keys.clone() {
+                if old.name != k.name { kept.push(old.clone()) }
+            }
+            kept.push(ExtNamed { name: k.name.clone(), description: k.description.clone(), owner: k.owner.clone() })
+            st.keys = kept
+        }
+    })
+    // Replay session_start to a late-starting extension (same as TS Extensions.start).
+    match session {
+        .Some(s) => if reg.events.contains("session_start") {
+            let payload: std.json.Value = session_to_json(s)
+            let r: PluginResult = invoke_hook(state, entry, "session_start", payload, Option.None)
+            if !r.ok { log_hook_error(state, "session_start", r.error) }
+        },
+        .None => (),
+    }
+    std.Result.Ok { value: name.clone() }
+}
+
+priv fn tool_entry(state: std.sync.Shared<std.sync.Mutex<ExtState>>, name: str) -> Option<ExtToolEntry> {
+    std.sync.Shared.with_mutex<ExtState, Option<ExtToolEntry>>(state, |mut st: ExtState| -> Option<ExtToolEntry> {
+        for i in 0..st.tools.len() {
+            let rev: u64 = st.tools.len() - 1u64 - i
+            if st.tools.get_cloned(rev) is .Some(t) && t.name == name {
+                return .Some(ExtToolEntry {
+                    owner: t.owner.clone(), name: t.name.clone(), description: t.description.clone(),
+                    schema: t.schema.clone(), read_only: t.read_only,
+                })
+            }
+        }
+        .None
+    })
+}
+
+priv fn find_named(list: Vec<ExtNamed>, key: str) -> Option<ExtNamed> {
+    for n in list {
+        if n.name == key { return .Some(n.clone()) }
+    }
+    .None
+}
+
+pub fn tool_result_from_plugin(pr: PluginResult, timeout_ms: u64) -> core.ToolResult {
+    if !pr.ok {
+        let msg: str = if pr.error.len > 0u64 { pr.error } else { "extension tool failed" }
+        let text: str = if msg == "Aborted by user" || msg == "Aborted" { "Aborted by user" } else if msg.starts_with("ERROR:") { msg.clone() } else { "ERROR: ${msg}" }
+        return core.ToolResult { text, ok: false }
+    };
+    match pr.result {
+        .Str { value } => core.ToolResult { text: value.clone(), ok: !value.starts_with("ERROR:") },
+        .Object { .. } => {
+            let text: str = core.jsonx.object_get_str(pr.result, "text") ?? ""
+            let ok: bool = core.jsonx.object_get_bool(pr.result, "ok") ?? !text.starts_with("ERROR:")
+            let diff: Option<str> = core.jsonx.object_get_str(pr.result, "diff")
+            let code: Option<str> = core.jsonx.object_get_str(pr.result, "code")
+            let images: Vec<core.Image> = Vec.new()
+            if core.jsonx.object_get(pr.result, "images") is .Some(iv) {
+                if core.jsonx.array_elems(iv) is .Some(items) {
+                    for item in items {
+                        if core.image_from_json(item) is .Some(img) { images.push(img) }
+                    }
+                }
+            }
+            let _ = timeout_ms
+            core.ToolResult { text, images, diff, code, ok }
+        },
+        .Null => core.ToolResult { text: "", ok: true },
+        _ => core.ToolResult { text: "", ok: true },
+    }
+}
+
+pub layer ExtHost.Live: ExtHost, agent.Extensions needs {
+    std.sys.Process,
+    std.tasks.Tasks,
+    ExtUiHost,
+} {
+    let state: std.sync.Shared<std.sync.Mutex<ExtState>> = std.sync.Shared.new_mutex<ExtState>(ext_state_new())
+
+    fn log(line: str) { st_log(state, line) }
+    fn logs() -> Vec<str> { st_logs(state) }
+    fn clear_logs() { st_clear_logs(state) }
+    fn set_timeout_ms(ms: u64) { st_set_timeout(state, ms) }
+    fn timeout_ms() -> u64 { st_timeout(state) }
+
+    fn start_extension(name: str, path: str, program: str, args: Vec<str>) -> std.Result<str, ExtStartError> {
+        start_ext(state, name, path, program, args)
+    }
+
+    fn unload(name: str) -> bool {
+        let found: bool = st_unload(state, name)
+        if found { st_log(state, "unloaded ${name}") }
+        found
+    }
+
+    fn loaded_extensions() -> Vec<ExtInfo> {
+        std.sync.Shared.with_mutex<ExtState, Vec<ExtInfo>>(state, |mut st: ExtState| -> Vec<ExtInfo> {
+            let out: Vec<ExtInfo> = Vec.new()
+            for e in st.exts.clone() {
+                out.push(ExtInfo { name: e.name.clone(), path: e.path.clone(), events: e.events.clone() })
+            }
+            out
+        })
+    }
+
+    fn tools() -> Vec<core.ToolSpec> {
+        std.sync.Shared.with_mutex<ExtState, Vec<core.ToolSpec>>(state, |mut st: ExtState| -> Vec<core.ToolSpec> {
+            let out: Vec<core.ToolSpec> = Vec.new()
+            for t in st.tools.clone() {
+                out.push(core.ToolSpec { name: t.name.clone(), description: t.description.clone(), schema: t.schema.clone() })
+            }
+            out
+        })
+    }
+
+    fn tool_names() -> Vec<str> {
+        std.sync.Shared.with_mutex<ExtState, Vec<str>>(state, |mut st: ExtState| -> Vec<str> {
+            let out: Vec<str> = Vec.new()
+            for t in st.tools.clone() { out.push(t.name.clone()) }
+            out
+        })
+    }
+
+    fn tool_read_only(name: str) -> bool {
+        match tool_entry(state, name) {
+            .Some(t) => t.read_only,
+            .None => false,
+        }
+    }
+
+    fn run_tool(name: str, args: std.json.Value, ctx: core.ToolContext) -> Option<core.ToolResult> {
+        let tool_opt: Option<ExtToolEntry> = tool_entry(state, name)
+        let tool: ExtToolEntry = match tool_opt { .Some(t) => t, .None => return .None }
+        let ext_opt: Option<ExtRuntimeEntry> = ext_by_name(state, tool.owner)
+        let ext: ExtRuntimeEntry = match ext_opt { .Some(e) => e, .None => return .None }
+        let b: std.json.ObjectBuilder = request_base(ext.name, ext.path, st_session(state), "tool")
+        b.push("tool", core.jsonx.str_value(name))
+        b.push("args", args)
+        let ctx_json = core.jsonx.builder()
+        ctx_json.push("cwd", core.jsonx.str_value(ctx.cwd))
+        ctx_json.push("background", core.jsonx.bool_value(ctx.background))
+        b.push("context", ctx_json.finish())
+        let timeout: u64 = st_timeout(state)
+        let pr: PluginResult = call_plugin(state, ext.program, ext.args, b.finish(), timeout, Option.Some(ctx.cancel))
+        if !pr.ok && pr.error == "Aborted by user" {
+            return .Some(core.ToolResult { text: "Aborted by user", ok: false })
+        }
+        .Some(tool_result_from_plugin(pr, timeout))
+    }
+
+    fn command_names() -> Vec<str> {
+        std.sync.Shared.with_mutex<ExtState, Vec<str>>(state, |mut st: ExtState| -> Vec<str> {
+            let out: Vec<str> = Vec.with_capacity(st.commands.len())
+            for c in st.commands.clone() { out.push(c.name.clone()) }
+            out.sort()
+            out
+        })
+    }
+
+    fn command_list() -> Vec<ExtNamed> {
+        std.sync.Shared.with_mutex<ExtState, Vec<ExtNamed>>(state, |mut st: ExtState| -> Vec<ExtNamed> {
+            let out: Vec<ExtNamed> = Vec.new()
+            for c in st.commands.clone() {
+                out.push(ExtNamed { name: c.name.clone(), description: if c.description.len > 0u64 { c.description.clone() } else { "an extension's command" }, owner: c.owner.clone() })
+            }
+            out.sort_by(|a: ExtNamed, b: ExtNamed| -> std.Ordering { a.name.cmp(b.name) })
+            out
+        })
+    }
+
+    fn run_command(name: str, args: str) -> Option<str> {
+        let cmds: Vec<ExtNamed> = std.sync.Shared.with_mutex<ExtState, Vec<ExtNamed>>(state, |mut st: ExtState| st.commands.clone())
+        let cmd: ExtNamed = match find_named(cmds, name) { .Some(c) => c, .None => return .None }
+        let ext_opt: Option<ExtRuntimeEntry> = ext_by_name(state, cmd.owner)
+        let ext: ExtRuntimeEntry = match ext_opt { .Some(e) => e, .None => return .None }
+        let b: std.json.ObjectBuilder = request_base(ext.name, ext.path, st_session(state), "command")
+        b.push("command", core.jsonx.str_value(name))
+        b.push("args", core.jsonx.str_value(args))
+        let pr: PluginResult = call_plugin(state, ext.program, ext.args, b.finish(), st_timeout(state), Option.None)
+        let _ = cmd
+        if !pr.ok {
+            st_log(state, "command ${name} handler failed: ${pr.error}")
+            return .None
+        }
+        match pr.result {
+            .Str { value } => .Some(value.clone()),
+            .Null => .Some(""),
+            _ => .Some(""),
+        }
+    }
+
+    fn renderer_langs() -> Vec<str> {
+        std.sync.Shared.with_mutex<ExtState, Vec<str>>(state, |mut st: ExtState| -> Vec<str> {
+            let out: Vec<str> = Vec.new()
+            for r in st.renderers.clone() { out.push(r.lang.clone()) }
+            out.sort()
+            out
+        })
+    }
+
+    fn has_renderer(lang: str) -> bool {
+        let lower: str = std.text.lower(lang)
+        std.sync.Shared.with_mutex<ExtState, bool>(state, |mut st: ExtState| -> bool {
+            for r in st.renderers.clone() { if r.lang == lower { return true } }
+            false
+        })
+    }
+
+    fn render(lang: str, source: str, width: u64) -> Option<Vec<str>> {
+        let lower: str = std.text.lower(lang)
+        let owner_opt: Option<str> = std.sync.Shared.with_mutex<ExtState, Option<str>>(state, |mut st: ExtState| -> Option<str> {
+            for r in st.renderers.clone() { if r.lang == lower { return .Some(r.owner.clone()) } }
+            .None
+        })
+        let owner: str = match owner_opt { .Some(o) => o, .None => return .None }
+        let ext_opt: Option<ExtRuntimeEntry> = ext_by_name(state, owner)
+        let ext: ExtRuntimeEntry = match ext_opt { .Some(e) => e, .None => return .None }
+        let b: std.json.ObjectBuilder = request_base(ext.name, ext.path, st_session(state), "renderer")
+        b.push("lang", core.jsonx.str_value(lang))
+        b.push("source", core.jsonx.str_value(source))
+        b.push("width", core.jsonx.u64_value(width))
+        let pr: PluginResult = call_plugin(state, ext.program, ext.args, b.finish(), st_timeout(state), Option.None)
+        if !pr.ok {
+            st_log(state, "renderer ${lang} handler failed: ${pr.error}")
+            return .None
+        }
+        match pr.result {
+            .List { .. } => {
+                let items: Vec<std.json.Value> = core.jsonx.array_elems(pr.result) ?? []
+                let out: Vec<str> = Vec.with_capacity(items.len())
+                let valid: bool = true
+                for item in items { if item.as_str() is .Some(s) { out.push(s) } else { valid = false } }
+                if valid { .Some(out) } else { .None }
+            },
+            _ => .None,
+        }
+    }
+
+    fn key_list() -> Vec<ExtNamed> {
+        std.sync.Shared.with_mutex<ExtState, Vec<ExtNamed>>(state, |mut st: ExtState| -> Vec<ExtNamed> {
+            let out: Vec<ExtNamed> = Vec.new()
+            for k in st.keys.clone() {
+                out.push(ExtNamed { name: k.name.clone(), description: if k.description.len > 0u64 { k.description.clone() } else { "an extension's key" }, owner: k.owner.clone() })
+            }
+            out
+        })
+    }
+
+    fn press_key(key: str) -> bool {
+        let owner_opt: Option<str> = std.sync.Shared.with_mutex<ExtState, Option<str>>(state, |mut st: ExtState| -> Option<str> {
+            for k in st.keys.clone() { if k.name == key { return .Some(k.owner.clone()) } }
+            .None
+        })
+        let owner: str = match owner_opt { .Some(o) => o, .None => return false }
+        let ext_opt: Option<ExtRuntimeEntry> = ext_by_name(state, owner)
+        let ext: ExtRuntimeEntry = match ext_opt { .Some(e) => e, .None => return false }
+        let b: std.json.ObjectBuilder = request_base(ext.name, ext.path, st_session(state), "key")
+        b.push("key", core.jsonx.str_value(key))
+        let pr: PluginResult = call_plugin(state, ext.program, ext.args, b.finish(), st_timeout(state), Option.None)
+        if !pr.ok { st_log(state, "key ${key} handler failed: ${pr.error}") }
+        true
+    }
+
+    // ---- agent.Extensions hooks ----
+
+    fn session_start(cwd: str, model: str, mode: str) {
+        std.sync.Shared.with_mutex<ExtState, ()>(state, |mut st: ExtState| {
+            st.session = .Some(ExtSession { cwd: cwd.clone(), model: model.clone(), mode: mode.clone() })
+        })
+        let s: ExtSession = ExtSession { cwd: cwd.clone(), model: model.clone(), mode: mode.clone() }
+        let payload: std.json.Value = session_to_json(s)
+        for ext in entries_for_event(state, "session_start") {
+            let pr: PluginResult = invoke_hook(state, ext, "session_start", payload, Option.None)
+            if !pr.ok { log_hook_error(state, "session_start", pr.error) }
+        }
+    }
+
+    fn context(messages: Vec<core.Message>) -> Vec<core.Message> {
+        let current: Vec<core.Message> = messages.clone()
+        for ext in entries_for_event(state, "context") {
+            let arr: std.json.Value = core.jsonx.array()
+            for m in current.clone() { let _ = core.jsonx.push_item(mut arr, core.message_to_json(m)) }
+            let payload_b = core.jsonx.builder()
+            payload_b.push("messages", arr)
+            let pr: PluginResult = invoke_hook(state, ext, "context", payload_b.finish(), Option.None)
+            if !pr.ok { log_hook_error(state, "context", pr.error); continue }
+            if core.jsonx.array_elems(pr.result) is .Some(items) {
+                let next: Vec<core.Message> = Vec.with_capacity(items.len())
+                let valid: bool = true
+                for item in items {
+                    if core.message_from_json(item) is .Some(m) { next.push(m) } else { valid = false }
+                }
+                if valid { current = next } else { st_log(state, "context handler returned invalid messages, keeping the previous ones") }
+            } else {
+                st_log(state, "context handler did not return messages, keeping the previous ones")
+            }
+        }
+        current
+    }
+
+    fn before_provider_request(mut request: core.ProviderRequest) {
+        for ext in entries_for_event(state, "before_provider_request") {
+            let payload_b = core.jsonx.builder()
+            payload_b.push("request", provider_request_to_json(request))
+            let pr: PluginResult = invoke_hook(state, ext, "before_provider_request", payload_b.finish(), Option.None)
+            if !pr.ok { log_hook_error(state, "before_provider_request", pr.error); continue }
+            apply_provider_request_result(mut request, pr.result)
+        }
+    }
+
+    fn before_tool(call: core.ToolCall, cancel: std.tasks.CancelToken) -> agent.ExtToolGate {
+        let current_call: core.ToolCall = call.clone()
+        let ask_reason: Option<str> = .None
+        let ask_by: Option<str> = .None
+        for ext in entries_for_event(state, "tool_call") {
+            let payload_b = core.jsonx.builder()
+            payload_b.push("name", core.jsonx.str_value(current_call.name))
+            payload_b.push("id", core.jsonx.str_value(current_call.id))
+            payload_b.push("args", current_call.args.clone())
+            let pr: PluginResult = invoke_hook(state, ext, "tool_call", payload_b.finish(), Option.Some(cancel))
+            if !pr.ok { log_hook_error(state, "tool_call", pr.error); continue }
+            let res: std.json.Value = pr.result
+            if res.is_object() {
+                if core.jsonx.object_get(res, "args") is .Some(new_args) {
+                    if new_args.is_object() || new_args is .List { .. } { current_call.args = new_args.clone() }
+                }
+                let decision: str = core.jsonx.object_get_str(res, "decision") ?? ""
+                let block: bool = core.jsonx.object_get_bool(res, "block") ?? false
+                let ask: bool = core.jsonx.object_get_bool(res, "ask") ?? false
+                let reason: str = core.jsonx.object_get_str(res, "reason") ?? ""
+                if block || decision == "block" {
+                    return agent.ExtToolGate {
+                        call: current_call.clone(),
+                        decision: core.GateDecision.Block,
+                        reason: if reason.len > 0u64 { .Some(reason) } else { .None },
+                        by: .Some(ext.name.clone()),
+                    }
+                }
+                if ask || decision == "ask" {
+                    if ask_reason is .None {
+                        ask_reason = if reason.len > 0u64 { .Some(reason) } else { .None }
+                        ask_by = .Some(ext.name.clone())
+                    }
+                }
+            }
+        }
+        if ask_reason is .Some {
+            return agent.ExtToolGate {
+                call: current_call,
+                decision: core.GateDecision.Ask,
+                reason: ask_reason,
+                by: ask_by,
+            }
+        }
+        agent.ExtToolGate { call: current_call, decision: core.GateDecision.Pass, reason: .None, by: .None }
+    }
+
+    fn tool_result(name: str, output: str) -> str {
+        let current: str = output.clone()
+        for ext in entries_for_event(state, "tool_result") {
+            let payload_b = core.jsonx.builder()
+            payload_b.push("name", core.jsonx.str_value(name))
+            payload_b.push("output", core.jsonx.str_value(current))
+            let pr: PluginResult = invoke_hook(state, ext, "tool_result", payload_b.finish(), Option.None)
+            if !pr.ok { log_hook_error(state, "tool_result", pr.error); continue }
+            match pr.result {
+                .Str { value } => current = value.clone(),
+                .Object { .. } => if core.jsonx.object_get_str(pr.result, "output") is .Some(v) { current = v },
+                _ => (),
+            }
+        }
+        current
+    }
+
+    fn turn_end(message: core.Message) {
+        let payload_b = core.jsonx.builder()
+        payload_b.push("message", core.message_to_json(message))
+        let payload: std.json.Value = payload_b.finish()
+        for ext in entries_for_event(state, "turn_end") {
+            let pr: PluginResult = invoke_hook(state, ext, "turn_end", payload, Option.None)
+            if !pr.ok { log_hook_error(state, "turn_end", pr.error) }
+        }
+    }
+
+    fn compact(before: u64, after: u64) {
+        let payload_b = core.jsonx.builder()
+        payload_b.push("before", core.jsonx.u64_value(before))
+        payload_b.push("after", core.jsonx.u64_value(after))
+        let payload: std.json.Value = payload_b.finish()
+        for ext in entries_for_event(state, "compact") {
+            let pr: PluginResult = invoke_hook(state, ext, "compact", payload, Option.None)
+            if !pr.ok { log_hook_error(state, "compact", pr.error) }
+        }
+    }
+
+    fn run_end(result: core.RunResult) {
+        let payload_b = core.jsonx.builder()
+        payload_b.push("result", core.run_result_to_json(result))
+        let payload: std.json.Value = payload_b.finish()
+        for ext in entries_for_event(state, "run_end") {
+            let pr: PluginResult = invoke_hook(state, ext, "run_end", payload, Option.None)
+            if !pr.ok { log_hook_error(state, "run_end", pr.error) }
+        }
+    }
+
+    fn agent_event(event: core.AgentEvent) {
+        let payload_b = core.jsonx.builder()
+        payload_b.push("event", core.agent_event_to_json(event))
+        let payload: std.json.Value = payload_b.finish()
+        for ext in entries_for_event(state, "agent_event") {
+            let pr: PluginResult = invoke_hook(state, ext, "agent_event", payload, Option.None)
+            if !pr.ok { log_hook_error(state, "agent_event", pr.error) }
+        }
+    }
+
+    fn interrupt() {
+        let payload: std.json.Value = core.jsonx.object()
+        for ext in entries_for_event(state, "interrupt") {
+            let pr: PluginResult = invoke_hook(state, ext, "interrupt", payload, Option.None)
+            if !pr.ok { log_hook_error(state, "interrupt", pr.error) }
+        }
+    }
+}

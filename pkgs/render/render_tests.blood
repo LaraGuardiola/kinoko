@@ -1,0 +1,534 @@
+/// Ported Kinoko rendering tests plus search fixtures for the Blood render package.
+namespace render
+
+fn t_join(items: [str], sep: str) -> str {
+    let out: str = ""
+    let sp: str = sep.clone()
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(sp) }
+        out.push(items[i].clone())
+    }
+    out
+}
+
+test "style: widths, cells, wrapping, clipping, tabs and ANSI" {
+    assert visible_length("abc") == 3u64
+    assert visible_length("\x1b[1mabc\x1b[0m") == 3u64
+    assert visible_length("日本") == 4u64
+    assert visible_length("e\u{0301}") == 1u64
+    assert char_width(0x1f680u32) == 2u64
+    assert char_width(0x0301u32) == 0u64
+    assert strip_ansi("\x1b[1mbold\x1b[0m") == "bold"
+    assert expand_tabs("a\tb", 4u64) == "a    b"
+
+    let rows: Vec<str> = wrap_words("one two three four", 9u64, "")
+    assert rows.len() == 3u64
+    assert rows[0] == "one two"
+    assert rows[1] == "three"
+    assert rows[2] == "four"
+
+    let styled = "\x1b[1malpha beta\x1b[0m"
+    let wrapped: Vec<str> = wrap_words(styled, 6u64, "")
+    assert wrapped.len() == 2u64
+    assert strip_ansi(wrapped[0]) == "alpha"
+    assert strip_ansi(wrapped[1]) == "beta"
+    for row in wrapped {
+        assert visible_length(row) <= 6u64
+    }
+    let hard: Vec<str> = wrap_ansi("\x1b[1mboldtextthatiswaytoolong\x1b[0m", 10u64)
+    assert hard.len() == 3u64
+    assert strip_ansi(hard[0]) == "boldtextth"
+    assert strip_ansi(hard[1]) == "atiswaytoo"
+    assert clip_ansi("abcdef", 4u64) == "abc…\x1b[0m"
+}
+
+test "highlight: keywords, strings, numbers, comments, calls, types and state" {
+    let run = highlight_line("const x: Foo = bar(42, \"s\"); // note", "ts", HighlightState {})
+    assert run.0.contains("${SYNTAX_KEYWORD}const")
+    assert run.0.contains("${SYNTAX_TYPE}Foo")
+    assert run.0.contains("${SYNTAX_FN}bar")
+    assert run.0.contains("${SYNTAX_NUMBER}42")
+    assert run.0.contains("${SYNTAX_STRING}\"s\"")
+    assert run.0.contains("${SYNTAX_COMMENT}// note")
+    assert strip_ansi(run.0) == "const x: Foo = bar(42, \"s\"); // note"
+
+    let typed = highlight_line("function f(a: string, n: number): boolean {}", "ts", HighlightState {})
+    assert typed.0.contains("${SYNTAX_TYPE}string")
+    assert typed.0.contains("${SYNTAX_TYPE}number")
+    assert typed.0.contains("${SYNTAX_TYPE}boolean")
+    assert highlight_line("let x: i32 = 0;", "rust", HighlightState {}).0.contains("${SYNTAX_TYPE}i32")
+    assert highlight_line("def f(a: int) -> str:", "py", HighlightState {}).0.contains("${SYNTAX_TYPE}str")
+
+    let first = highlight_line("a /* open", "c", HighlightState {})
+    assert first.1.in_block
+    let second = highlight_line("still */ b", "c", first.1)
+    assert second.0.starts_with("${SYNTAX_COMMENT}still */")
+    assert !second.1.in_block
+
+    assert highlight_line("{\"name\": \"x\"}", "json", HighlightState {}).0.contains("${SYNTAX_PROPERTY}\"name\"")
+    let sh = highlight_line("echo $$HOME # hi", "bash", HighlightState {})
+    assert sh.0.contains("${SYNTAX_VARIABLE}$$HOME")
+    assert sh.0.contains("${SYNTAX_COMMENT}# hi")
+    assert !highlight_line("url#anchor", "sh", HighlightState {}).0.contains(SYNTAX_COMMENT)
+    assert highlight_line("def f(): pass", "python", HighlightState {}).0.contains("${SYNTAX_KEYWORD}def")
+    assert highlight_line("+added", "diff", HighlightState {}).0 == "${SYNTAX_ADDED}+added\x1b[39m"
+}
+
+test "highlight: template interpolations, shell variables and markup tags" {
+    let run = highlight_line("`a $${count} b $${x.f()}`", "ts", HighlightState {})
+    assert run.0.contains("${SYNTAX_INTERP}$${")
+    assert run.0.contains("${SYNTAX_PLAIN}count")
+    assert run.0.contains("${SYNTAX_FN}f")
+    assert run.0.contains("${SYNTAX_STRING} b ")
+    assert strip_ansi(run.0) == "`a $${count} b $${x.f()}`"
+    assert highlight_line("echo \"at $$HOME now\"", "sh", HighlightState {}).0.contains("${SYNTAX_VARIABLE}$$HOME")
+    assert !highlight_line("'no $$HOME here'", "sh", HighlightState {}).0.contains(SYNTAX_VARIABLE)
+    assert strip_ansi(highlight_line("whatever **x**", "nope", HighlightState {}).0) == "whatever **x**"
+
+    let tag = highlight_line("<button @click=\"go\" :disabled=\"busy\">", "vue", HighlightState {}).0
+    assert tag.contains("${SYNTAX_KEYWORD}button")
+    assert tag.contains("${SYNTAX_PROPERTY}@click")
+    assert tag.contains("${SYNTAX_PROPERTY}:disabled")
+    assert tag.contains("${SYNTAX_STRING}\"go\"")
+    assert highlight_line("const a = useCounter()", "svelte", HighlightState {}).0.contains("${SYNTAX_KEYWORD}const")
+    assert highlight_line("<!-- note -->", "html", HighlightState {}).0.contains(SYNTAX_COMMENT)
+}
+
+test "markdown inline: bold, italic, strike, code, links, nesting, escapes and names" {
+    assert markdown_text("a **bold** *it* _also_ ~~gone~~ `code` here", 80u64, false) == "a bold it also gone code here"
+    assert markdown_text("**b**", 80u64, true) == "\x1b[1mb\x1b[0m"
+    let nested: str = markdown_text("**`plan` tool**", 80u64, true)
+    assert strip_ansi(nested) == "plan tool"
+    assert nested.contains("\x1b[0m\x1b[1m tool")
+    assert markdown_text("call my_var_name now", 80u64, false) == "call my_var_name now"
+    assert markdown_text("a **dangling and `open", 80u64, false) == "a **dangling and `open"
+    assert markdown_text("2 \\* 3 = 6", 80u64, false) == "2 * 3 = 6"
+    assert markdown_text("see [the docs](https://x.dev) now", 80u64, false) == "see the docs (https://x.dev) now"
+}
+
+test "markdown blocks: headings, lists, quotes, rules and paragraph wrapping" {
+    assert markdown_text("# Title\n## Sub\n### Small", 80u64, false) == "Title\nSub\nSmall"
+    assert markdown_text("# T", 80u64, true).contains("\x1b[38;2;232;36;36m")
+    assert markdown_text("## T", 80u64, true).contains("\x1b[38;2;238;222;186m")
+    assert markdown_text("- one\n* two\n  - nested\n1. first\n- [ ] todo\n- [x] done", 80u64, false)
+        == "• one\n• two\n  • nested\n1. first\n☐ todo\n☑ done"
+    assert markdown_text("- alpha beta gamma delta", 13u64, false) == "• alpha beta\n  gamma delta"
+    assert markdown_text("> quoted words here", 12u64, false) == "│ quoted\n│ words here"
+    assert markdown_text("---", 10u64, false) == "──────────"
+    assert markdown_text("the quick brown fox jumps", 10u64, false) == "the quick\nbrown fox\njumps"
+}
+
+test "markdown tables: box grid and width fitting" {
+    let table = t_join(["| Name | Size |", "| :--- | ---: |", "| **a** | 1 |", "| bb | 22 |"], "\n")
+    let out: Vec<str> = render_markdown(table, 80u64, false)
+    assert t_join(out, "\n") == t_join(["┌──────┬──────┐", "│ Name │ Size │", "├──────┼──────┤", "│ a    │    1 │", "│ bb   │   22 │", "└──────┴──────┘"], "\n")
+    let wide = t_join(["| key | description |", "| --- | --- |", "| x | ${std.text.repeat("word ", 20u64).trim()} |"], "\n")
+    let rows: Vec<str> = render_markdown(wide, 30u64, false)
+    assert visible_length(rows[0]) <= 30u64
+    for row in rows {
+        assert visible_length(row) == visible_length(rows[0])
+        assert visible_length(row) <= 30u64
+    }
+}
+
+test "markdown code panels: labels, margins, mono width, wrap, color and streaming" {
+    let code = t_join(["intro", "```ts", "const a = 1; // one", "function f() { return \"s\"; }", "```", "after"], "\n")
+    let rows: Vec<str> = render_markdown(code, 40u64, true)
+    assert strip_ansi(rows[0]) == "intro"
+    assert strip_ansi(rows[rows.len() - 1u64]) == "after"
+    let pane: Vec<str> = rows.slice(1u64, rows.len() - 2u64)
+    for row in pane {
+        assert visible_length(row) == 40u64
+    }
+    assert strip_ansi(pane[0]).trim() == ""
+    assert strip_ansi(pane[1]).trim_end().ends_with("TypeScript ⧉")
+    assert strip_ansi(pane[2]).starts_with("  const a = 1;")
+    assert strip_ansi(pane[3]).starts_with("  function f()")
+
+    let formatted: str = markdown_text("```js\nconst a = **b**;\n```", 40u64, true)
+    assert strip_ansi(formatted).contains("const a = **b**;")
+    assert formatted.contains("${SYNTAX_KEYWORD}const")
+
+    let cut: Vec<str> = render_markdown("```\n${std.text.repeat("x", 50u64)}\n```", 30u64, true)
+    assert cut.len() == 5u64
+    for row in cut {
+        assert visible_length(row) == 30u64
+    }
+    assert strip_ansi(cut[2]).starts_with("  xxx")
+    assert strip_ansi(cut[3]).starts_with("    xxx")
+
+    let line = "  const errors = messages.filter(m => m.role === \"tool\").some(m => m.text.startsWith(\"E\"));"
+    let wrapped: Vec<str> = render_markdown("```ts\n$line\n```", 62u64, true)
+    let plain: Vec<str> = wrapped.map { row => strip_ansi(row) }
+    assert plain[2].trim_end() == "    const errors = messages.filter(m => m.role === \"tool\")"
+    assert plain[3].starts_with("      .some(m => m.text")
+    for row in plain {
+        assert visible_length(row) == 62u64
+    }
+
+    assert language_name("ts") == "TypeScript"
+    assert language_name("py") == "Python"
+    assert language_name("sh") == "Shell"
+    assert language_name("elixir") == "Elixir"
+    let stream: Vec<str> = render_markdown("```py\ndef f():", 30u64, true)
+    assert strip_ansi(stream[2]).starts_with("  def f():")
+}
+
+test "markdown fence hook: drawn panels, math blocks/inline, failures and copy" {
+    let closed: str = strip_ansi(t_join(render_markdown_with("```mermaid\ngraph TD\n```", 40u64, true, t_hook_mermaid), "\n"))
+    assert closed.contains("Mermaid")
+    assert closed.contains("drawn 37")
+    let open: str = strip_ansi(t_join(render_markdown_with("```mermaid\ngraph TD", 40u64, true, t_hook_mermaid), "\n"))
+    assert open.contains("graph TD")
+
+    let math_doc: str = strip_ansi(t_join(render_markdown_with("$$$$x^2$$$$", 40u64, true, t_hook_math), "\n"))
+    let math_rows: Vec<str> = std.text.split(math_doc, "\n")
+    assert math_rows[0] == "${std.text.repeat(" ", 33u64)}Math ⧉"
+    assert math_rows[1] == "${std.text.repeat(" ", 15u64)}BLOCK<x^2>"
+    assert strip_ansi(t_join(render_markdown_with("$$$$\n\\frac{a}{b}\n$$$$", 40u64, true, t_hook_math), "\n")).contains("BLOCK<\\frac{a}{b}>")
+    assert strip_ansi(t_join(render_markdown_with("\\[\na = b\n\\]", 40u64, true, t_hook_math), "\n")).contains("BLOCK<a = b>")
+    assert !strip_ansi(t_join(render_markdown_with("$$$$\nx = 1", 40u64, true, t_hook_math), "\n")).contains("BLOCK")
+    let math_fence: str = strip_ansi(t_join(render_markdown_with("```math\nx\n```", 40u64, true, t_hook_math), "\n"))
+    assert std.text.split(math_fence, "\n")[0].contains("Math ⧉")
+    assert strip_ansi(t_join(render_markdown_with("area $\\pi r^2$ and \\(e^x\\)", 80u64, false, t_hook_math), "\n")) == "area m<\\pi r^2> and m<e^x>"
+    assert strip_ansi(t_join(render_markdown_with("costs $$5 and $$10 today", 80u64, false, t_hook_math), "\n")) == "costs $$5 and $$10 today"
+    assert strip_ansi(t_join(render_markdown_with("a \\$$ sign, $$ alone", 80u64, false, t_hook_math), "\n")) == "a $$ sign, $$ alone"
+    assert strip_ansi(t_join(render_markdown_with("left $$bad$$ as it is", 80u64, false, t_hook_math), "\n")) == "left $$bad$$ as it is"
+    assert strip_ansi(t_join(render_markdown_with("`$$x$$` in code", 80u64, false, t_hook_math), "\n")) == "$$x$$ in code"
+
+    assert strip_ansi(t_join(render_markdown_with("```none\nsource here\n```", 40u64, true, t_hook_none), "\n")).contains("source here")
+    assert strip_ansi(t_join(render_markdown_with("```wide\nsource here\n```", 40u64, true, t_hook_wide), "\n")).contains("source here")
+    assert strip_ansi(t_join(render_markdown("```mermaid\ngraph TD\n```", 40u64, true), "\n")).contains("graph TD")
+
+    let short: Vec<str> = render_markdown("```ts\nconst a = 1;\n```", 40u64, true)
+    let long: Vec<str> = render_markdown("```ts\nconst a = 1;\nconst b = 2;\n```", 40u64, true)
+    let short_below: Vec<str> = Vec.new<str>()
+    for i in 2..short.len() {
+        let row: str = " "
+        row.push(short[i].clone())
+        short_below.push(row)
+    }
+    short_below.push(" next paragraph")
+    assert copy_for(short_below.view_of()) == .Some("const a = 1;")
+    let long_below: Vec<str> = Vec.new<str>()
+    for i in 2..long.len() {
+        let row: str = " "
+        row.push(long[i].clone())
+        long_below.push(row)
+    }
+    assert copy_for(long_below.view_of()) == .Some("const a = 1;\nconst b = 2;")
+    assert copy_for([" nothing drawn like this"]) is .None
+}
+
+test "markdown tree panel and box rejection" {
+    let fenced: str = strip_ansi(t_join(render_markdown("```\nsrc/\n├── a.ts\n└── b.ts\n```", 40u64, true), "\n"))
+    assert fenced.contains("Tree")
+    assert strip_ansi(t_join(render_markdown("pkg/\n├── __init__.py\n└── core.py", 40u64, false), "\n"))
+        == "pkg/\n├── __init__.py\n└── core.py"
+    let box = t_join(["```", "┌────────────┐", "│  TITLE     │", "├────────────┤", "│ <script>   │", "├────────────┤", "└────────────┘", "```"], "\n")
+    assert !strip_ansi(t_join(render_markdown(box, 40u64, true), "\n")).contains("Tree")
+    assert !t_join(render_markdown(box, 40u64, true), "\n").contains("\x1b[3m")
+}
+
+test "code fold cache and explicit copy/fold state" {
+    reset_code_folds_cache_test()
+}
+
+fn reset_code_folds_cache_test() {
+    let cache: RenderCache = RenderCache.new()
+    let lines: Vec<str> = Vec.new<str>()
+    for i in 0..20u64 {
+        lines.push("line $i")
+    }
+    let key: str = "a long fenced block"
+    let opts_open: CodeOptions = CodeOptions { lang: "ts", width: 40u64, fold: .Some(key.clone()) }
+    let open_rows: Vec<str> = code_block_cached(lines.view_of(), opts_open, mut cache)
+    assert strip_ansi(t_join(open_rows, "\n")).contains("line 19")
+    toggle_code_fold(mut cache, key.clone())
+    let folded: Vec<str> = code_block_cached(lines.view_of(), opts_open, mut cache)
+    let folded_text: str = strip_ansi(t_join(folded, "\n"))
+    assert folded_text.contains("more lines (click to expand)")
+    assert !folded_text.contains("line 19")
+    toggle_code_fold(mut cache, key.clone())
+    let again: Vec<str> = code_block_cached(lines.view_of(), opts_open, mut cache)
+    assert strip_ansi(t_join(again, "\n")).contains("line 19")
+    reset_code_folds(mut cache)
+}
+
+test "diff blocks: classification, tints, word marks, language and transcript wrap" {
+    assert is_diff("diff", ["x"])
+    assert is_diff("", ["", "diff --git a/x b/x"])
+    assert is_diff("", ["--- a/x", "+++ b/x"])
+    assert is_diff("", ["@@ -1 +1 @@"])
+    assert !is_diff("", ["- a list item", "- another"])
+    assert !is_diff("ts", ["--- a/x", "+++ b/x"])
+
+    let out: Vec<DiffLine> = diff_lines(["--- a/x.txt", "+++ b/x.txt", "@@ -1,2 +1,2 @@", " same", "-old line", "+new thing"])
+    for i in 0..4u64 {
+        assert out[i].bg is .None
+    }
+    assert out[4].bg == .Some(REMOVED_BG.clone())
+    assert out[5].bg == .Some(ADDED_BG.clone())
+    let stripped: Vec<str> = out.map { line => strip_ansi(line.text) }
+    assert stripped == ["--- a/x.txt", "+++ b/x.txt", "@@ -1,2 +1,2 @@", " same", "-old line", "+new thing"]
+    assert !out[0].text.contains(SYNTAX_REMOVED)
+
+    let changed: Vec<DiffLine> = diff_lines(["-const timeout = 20_000;", "+const timeout = 8_000;"])
+    assert changed[0].text.contains("\x1b[48;2;122;46;58m2")
+    assert changed[1].text.contains("\x1b[48;2;46;102;64m8")
+    let unrelated: Vec<DiffLine> = diff_lines(["-alpha", "+zzzzzz"])
+    assert !unrelated[0].text.contains("48;2;122;46;58")
+    assert !unrelated[1].text.contains("48;2;46;102;64")
+
+    let ts: Vec<DiffLine> = diff_lines(["--- a/src/x.ts", "+++ b/src/x.ts", "+const a = 1;"])
+    assert ts[2].text.contains(SYNTAX_KEYWORD)
+    assert !diff_lines(["+const a = 1;"])[0].text.contains(SYNTAX_KEYWORD)
+
+    let rows: Vec<str> = render_markdown("```diff\n+${std.text.repeat("word ", 12u64).trim()}\n```", 30u64, true)
+    assert strip_ansi(rows[1]).contains("Diff")
+    let muted: Vec<str> = rows.filter { row => row.starts_with(ADDED_BG) }
+    assert muted.len() > 1u64
+}
+
+test "tree lines, ASCII guides, colours, wrapping and fence panels" {
+    for line in ["├── a", "│   └── b", "|-- c", "`-- d", "    \\-- e"] {
+        assert is_tree_line(line)
+    }
+    for line in ["a ├── b", "- item", "x--y", "├──────────┤", "│ ├── x  │", "└──────┘"] {
+        assert !is_tree_line(line)
+    }
+    assert !is_tree(["src/", "├── a.ts"])
+
+    let rows: Vec<str> = tree_rows(["app/", "|-- src/      # code", "|   `-- main.ts", "`-- README.md # docs"], 80u64, false)
+    assert rows == ["app/", "├── src/      # code", "│   └── main.ts", "└── README.md # docs"]
+
+    let colored: Vec<str> = tree_rows(["root", "├── lib", "│   └── x.ts", "└── y.ts"], 80u64, true)
+    assert colored[0].contains("\x1b[1m")
+    assert colored[1].contains("\x1b[1m")
+    assert !colored[3].contains("\x1b[1m")
+
+    let wrapped: Vec<str> = tree_rows(["├── tui/  # the terminal UI, raw ANSI and nothing else", "└── z"], 30u64, false)
+    assert wrapped[0] == "├── tui/  # the terminal UI,"
+    assert wrapped[1] == "│     raw ANSI and nothing"
+    assert wrapped[wrapped.len() - 1u64] == "└── z"
+}
+
+test "tools diff and eol helpers" {
+    assert unified_diff("a\nb\nc\n", "a\nB\nc\n", "x.ts") == t_join(["--- x.ts", "+++ x.ts", "@@ -1,3 +1,3 @@", " a", "-b", "+B", " c"], "\n")
+    assert unified_diff("b\nc\n", "a\nb\nc\n", "x.ts") == t_join(["--- x.ts", "+++ x.ts", "@@ -1,2 +1,3 @@", "+a", " b", " c"], "\n")
+    assert unified_diff("a\nb\n", "a\n", "x.ts") == t_join(["--- x.ts", "+++ x.ts", "@@ -1,2 +1,1 @@", " a", "-b"], "\n")
+    let before: str = {
+        let s: str = ""
+        for i in 1..=20u64 {
+            if i > 1u64 { s.push("\n") }
+            s.push("line $i")
+        }
+        s
+    }
+    let after: str = before.replace("line 2", "line two").replace("line 18", "line eighteen")
+    let patch: str = unified_diff(before, after, "x.ts")
+    assert patch.contains("@@ -1,5 +1,5 @@")
+    assert patch.contains("@@ -15,6 +15,6 @@")
+    assert patch.contains("-line 18")
+    assert patch.contains("+line eighteen")
+    assert unified_diff("a\r\nb\r\n", "a\nB\n", "x.ts") == t_join(["--- x.ts", "+++ x.ts", "@@ -1,2 +1,2 @@", " a", "-b", "+B"], "\n")
+    assert unified_diff("a\nb\n", "a\nb\n", "x.ts") == ""
+    let walk: Vec<DiffOp> = line_diff("a\nb\nc", "a\nx\ny\nc")
+    assert walk.len() == 5u64
+    assert walk[0].kind is .Equal && walk[0].text == "a"
+    assert walk[1].kind is .Delete && walk[1].text == "b"
+    assert walk[2].kind is .Insert && walk[2].text == "x"
+    let st: DiffStat = diff_stat("--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new\n+more")
+    assert st.added == 2u64 && st.removed == 1u64
+
+    assert is_crlf("a\r\nb\r\n")
+    assert !is_crlf("a\nb\n")
+    assert !is_crlf("one line")
+    assert with_endings("x\ny\n", true) == "x\r\ny\r\n"
+    assert with_endings("x\r\ny\n", true) == "x\r\ny\r\n"
+    assert with_endings("x\ny", false) == "x\ny"
+}
+
+fn t_hook_mermaid(lang: str, source: str, width: u64) -> Option<Vec<str>> {
+    if lang == "mermaid" { .Some(["drawn $width"]) } else { .None }
+}
+
+fn t_hook_math(lang: str, source: str, width: u64) -> Option<Vec<str>> {
+    if lang == "math" {
+        .Some(["BLOCK<$source>"])
+    } else if lang == "math-inline" {
+        if source == "bad" { .None } else { .Some(["m<$source>"]) }
+    } else {
+        .None
+    }
+}
+
+fn t_hook_none(lang: str, source: str, width: u64) -> Option<Vec<str>> {
+    .None
+}
+
+fn t_hook_wide(lang: str, source: str, width: u64) -> Option<Vec<str>> {
+    .Some([std.text.repeat("x", 100u64)])
+}
+
+test "splitStable: fence, table and math blocks are never cut" {
+    assert split_stable("one\ntwo\nthree", 80u64, 12u64) is .None
+    let done: Vec<str> = Vec.new<str>()
+    for i in 0..12u64 {
+        done.push("paragraph $i")
+    }
+    let text: str = t_join(done, "\n\n")
+    text.push("\n\nlive par")
+    let split = split_stable(text, 80u64, 12u64)
+    assert split is .Some(_)
+    match split {
+        .Some(s) => {
+            assert s.rest == "live par"
+            assert s.commit == t_join(done, "\n\n")
+            assert s.gap
+        },
+        .None => assert false,
+    }
+    let code: Vec<str> = Vec.new<str>()
+    code.push("intro")
+    code.push("")
+    code.push("```ts")
+    for i in 0..30u64 {
+        if i == 10u64 { code.push("") } else { code.push("line $i") }
+    }
+    let sp = split_stable(t_join(code, "\n"), 80u64, 12u64)
+    assert sp is .Some(_)
+    match sp {
+        .Some(s) => {
+            assert s.commit == "intro"
+            assert s.rest.starts_with("```ts")
+        },
+        .None => assert false,
+    }
+    let closed: Vec<str> = ["```ts"]
+    for i in 0..30u64 {
+        closed.push("const a$i = 1;")
+    }
+    closed.push("```")
+    closed.push("")
+    closed.push("after")
+    let cs = split_stable(t_join(closed, "\n"), 80u64, 12u64)
+    assert cs is .Some(_)
+    match cs {
+        .Some(s) => assert s.rest == "after",
+        .None => assert false,
+    }
+    let rows: Vec<str> = ["| a | b |", "| - | - |"]
+    let all_rows: Vec<str> = rows
+    for i in 0..30u64 {
+        all_rows.push("| $i | x |")
+    }
+    let ts = split_stable(t_join(all_rows, "\n"), 80u64, 12u64)
+    assert ts is .None
+}
+
+fn t_search_fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proj/src")?
+    std.sys.Fs.make_dir_all("/proj/.hidden")?
+    std.sys.write_text("/proj/src/a.txt", "Alpha\nbeta\nTODO: fix\n")?
+    std.sys.write_text("/proj/src/b.txt", "alpha\nBETA\n")?
+    std.sys.write_text("/proj/src/c.md", "todo item\n")?
+    std.sys.write_text("/proj/.hidden/h.txt", "TODO hidden\n")?
+}
+
+fn t_query(pattern: str, mode: SearchMode, glob: str) -> SearchQuery {
+    SearchQuery {
+        pattern: pattern.clone(),
+        mode: mode,
+        path: "/proj",
+        glob: glob.clone(),
+        context: 0u64,
+        max_tokens: 2000u64,
+        hidden: false,
+        no_ignore: false,
+    }
+}
+
+test "search: smart-case, glob, hidden, context, files, budget and abort" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        t_search_fixture()?
+        let out: SearchOutput = search(t_query("todo", .Content, "*.txt"), { => false })
+        assert out.text.contains("src/a.txt")
+        assert out.text.contains("3: TODO: fix")
+        assert !out.text.contains("c.md")
+        let sensitive: SearchOutput = search(t_query("TODO", .Content, ""), { => false })
+        assert sensitive.text.contains("src/a.txt")
+        assert !sensitive.text.contains("src/c.md")
+        let hidden: SearchOutput = search(t_query("TODO", .Content, ""), { => false })
+        assert !hidden.text.contains(".hidden/h.txt")
+        let hq: SearchQuery = t_query("TODO", .Content, "")
+        hq.hidden = true
+        assert search(hq, { => false }).text.contains(".hidden/h.txt")
+        let ctx_q: SearchQuery = t_query("beta", .Content, "*.txt")
+        ctx_q.context = 1u64
+        let ctx: SearchOutput = search(ctx_q, { => false })
+        assert ctx.text.contains("2: beta")
+        assert ctx.text.contains("1- Alpha")
+        assert ctx.text.contains("3- TODO: fix")
+        assert search(t_query("*.md", .Files, ""), { => false }).text.contains("src/c.md")
+        assert search(t_query("a.txt", .Files, ""), { => false }).text.contains("src/a.txt")
+        let bad: SearchOutput = search(t_query("(", .Content, ""), { => false })
+        assert bad.error.len > 0u64 && bad.text.starts_with("ERROR:")
+        let tiny: SearchQuery = t_query(".", .Content, "")
+        tiny.max_tokens = 4u64
+        let budgeted: SearchOutput = search(tiny, { => false })
+        assert budgeted.truncated && budgeted.text.contains("[budget reached after")
+        let aborted: SearchOutput = search(t_query("todo", .Content, ""), { => true })
+        assert aborted.aborted && aborted.text == "Aborted by user"
+        assert glob_matches("*.rs", "src/main.rs")
+        assert !glob_matches("src/*.rs", "src/a/b.rs")
+        assert glob_matches("a/**/b", "a/b") && glob_matches("a/**/b", "a/x/y/b")
+    }
+}
+
+priv layer TestFenceHooks: FenceHooks {
+    fn render(lang: str, source: str, width: u64) -> Option<Vec<str>> {
+        if lang == "mermaid" {
+            .Some(["drawn $width"])
+        } else if lang == "math" {
+            .Some(["BLOCK<$source>"])
+        } else if lang == "math-inline" {
+            if source == "bad" { .None } else { .Some(["m<$source>"]) }
+        } else if lang == "wide" {
+            .Some([std.text.repeat("x", 100u64)])
+        } else {
+            .None
+        }
+    }
+}
+
+test "markdown hooked services: fences, math, inline math in tables, and fallbacks" {
+    provide { TestFenceHooks } {
+        let closed: str = strip_ansi(markdown_text_hooked("```mermaid\ngraph TD\n```", 40u64, true))
+        assert closed.contains("Mermaid")
+        assert closed.contains("drawn 37")
+        let open: str = strip_ansi(markdown_text_hooked("```mermaid\ngraph TD", 40u64, true))
+        assert open.contains("graph TD")
+
+        let math_doc: str = strip_ansi(markdown_text_hooked("$$$$x^2$$$$", 40u64, true))
+        let math_rows: Vec<str> = std.text.split(math_doc, "\n")
+        assert math_rows[0] == "${std.text.repeat(" ", 33u64)}Math ⧉"
+        assert math_rows[1] == "${std.text.repeat(" ", 15u64)}BLOCK<x^2>"
+        assert strip_ansi(markdown_text_hooked("$$$$\n\\frac{a}{b}\n$$$$", 40u64, true)).contains("BLOCK<\\frac{a}{b}>")
+        assert strip_ansi(markdown_text_hooked("\\[\na = b\n\\]", 40u64, true)).contains("BLOCK<a = b>")
+        assert !strip_ansi(markdown_text_hooked("$$$$\nx = 1", 40u64, true)).contains("BLOCK")
+        let math_fence: str = strip_ansi(markdown_text_hooked("```math\nx\n```", 40u64, true))
+        assert std.text.split(math_fence, "\n")[0].contains("Math ⧉")
+
+        assert strip_ansi(markdown_text_hooked("area $\\pi r^2$ and \\(e^x\\)", 80u64, false)) == "area m<\\pi r^2> and m<e^x>"
+        assert strip_ansi(markdown_text_hooked("left $$bad$$ as it is", 80u64, false)) == "left $$bad$$ as it is"
+        assert strip_ansi(markdown_text_hooked("`$$x$$` in code", 80u64, false)) == "$$x$$ in code"
+        assert render_inline_hooked("x $$y$$ z", "", false) == "x m<y> z"
+
+        let table: str = strip_ansi(markdown_text_hooked("| Formula |\n| --- |\n| $$x$$ |", 40u64, false))
+        assert table.contains("m<x>")
+
+        assert strip_ansi(markdown_text_hooked("```none\nsource here\n```", 40u64, true)).contains("source here")
+        assert strip_ansi(markdown_text_hooked("```wide\nsource here\n```", 40u64, true)).contains("source here")
+    }
+}

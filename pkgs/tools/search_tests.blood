@@ -1,0 +1,144 @@
+namespace ktools;
+
+fn pad3(n: u64) -> str {
+    let s: str = "";
+    if n < 100u64 { s.push("0") };
+    if n < 10u64 { s.push("0") };
+    s.push_u64(n);
+    s
+}
+
+fn build_fixture(base: str, files: u64, lines: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join_in(std.path.host_flavor(), base, ".git"))?;
+    std.sys.Fs.make_dir_all(std.path.join_in(std.path.host_flavor(), base, "skip"))?;
+    std.sys.Fs.make_dir_all(std.path.join_in(std.path.host_flavor(), base, "sub"))?;
+    std.sys.Fs.write_atomic(std.path.join_in(std.path.host_flavor(), base, ".gitignore"), "skip/\n")?;
+    std.sys.Fs.write_atomic(std.path.join_in(std.path.host_flavor(), base, "skip/hidden.txt"), "needle hidden\n")?;
+    for i in 0..files {
+        let body: str = "";
+        for l in 0..lines {
+            if l > 0u64 { body.push("\n") };
+            if l % 4u64 == 0u64 { body.push("needle ${l} here") } else { body.push("filler ${l}") }
+        };
+        body.push("\n");
+        let path: str = std.path.join_in(std.path.host_flavor(), base, "sub/f${pad3(i)}.txt");
+        std.sys.Fs.write_atomic(path, body)?
+    }
+}
+
+
+
+test "search: rg and fallback backends return identical output, respect gitignore and no_ignore" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ktools-search")?;
+        defer { std.r#test.TempDir.close_quiet(move td) };
+        let dir: str = std.r#test.TempDir.path(td);
+        build_fixture(dir, 5u64, 8u64)?;
+        scope {
+            let ctx: core.ToolContext = core.ToolContext { cwd: dir.clone(), cancel: std.tasks.scope_token(), background: false };
+            let args: std.json.Value = core.jsonx.parse(r#"{"pattern":"needle"}"#)?;
+            let rg_out: core.ToolResult = search_tool_with_backend(args, ctx, false);
+            let fb_out: core.ToolResult = search_tool_with_backend(args, ctx, true);
+            assert rg_out.ok && fb_out.ok;
+            assert rg_out.text == fb_out.text;
+            assert !rg_out.text.contains("hidden.txt");
+            let cargs: std.json.Value = core.jsonx.parse(r#"{"pattern":"needle","context":1}"#)?;
+            let crg: core.ToolResult = search_tool_with_backend(cargs, ctx, false);
+            let cfb: core.ToolResult = search_tool_with_backend(cargs, ctx, true);
+            assert crg.ok && cfb.ok && crg.text == cfb.text;
+            let fargs: std.json.Value = core.jsonx.parse(r#"{"mode":"files","pattern":"*.txt"}"#)?;
+            let rg_files: core.ToolResult = search_tool_with_backend(fargs, ctx, false);
+            let fb_files: core.ToolResult = search_tool_with_backend(fargs, ctx, true);
+            assert rg_files.ok && fb_files.ok;
+            assert rg_files.text == fb_files.text;
+            assert !rg_files.text.contains("hidden.txt");
+            let ni: std.json.Value = core.jsonx.parse(r#"{"no_ignore":true,"pattern":"needle"}"#)?;
+            let rg_ni: core.ToolResult = search_tool_with_backend(ni, ctx, false);
+            let fb_ni: core.ToolResult = search_tool_with_backend(ni, ctx, true);
+            assert rg_ni.text == fb_ni.text;
+            assert rg_ni.text.contains("hidden.txt") && fb_ni.text.contains("hidden.txt");
+            let sub: str = std.path.join_in(std.path.host_flavor(), dir, "sub");
+            let sub_args: std.json.Value = core.jsonx.parse("{\"pattern\":\"needle\",\"path\":\"${sub}\"}")?;
+            let rg_abs: core.ToolResult = search_tool_with_backend(sub_args, ctx, false);
+            let fb_abs: core.ToolResult = search_tool_with_backend(sub_args, ctx, true);
+            assert rg_abs.text == fb_abs.text && rg_abs.text.contains("f000.txt")
+        }
+    }
+}
+
+test "search: budget cap and early exit on both backends" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ktools-search-budget")?;
+        defer { std.r#test.TempDir.close_quiet(move td) };
+        let dir: str = std.r#test.TempDir.path(td);
+        build_fixture(dir, 30u64, 80u64)?;
+        scope {
+            let ctx: core.ToolContext = core.ToolContext { cwd: dir.clone(), cancel: std.tasks.scope_token(), background: false };
+            let full_args: std.json.Value = core.jsonx.parse(r#"{"pattern":"needle","max_tokens":100000}"#)?;
+            let full: core.ToolResult = search_tool_with_backend(full_args, ctx, false);
+            let early_args: std.json.Value = core.jsonx.parse(r#"{"pattern":"needle","max_tokens":120}"#)?;
+            let early: core.ToolResult = search_tool_with_backend(early_args, ctx, false);
+            assert full.ok && early.ok && early.text.len < full.text.len;
+            assert estimate_tokens(early.text) <= 200u64;
+            assert early.text.contains("narrow with");
+            let early_fb: core.ToolResult = search_tool_with_backend(early_args, ctx, true);
+            assert early_fb.ok && early_fb.text.contains("narrow with")
+        }
+    }
+}
+
+test "search: empty results and bad arguments are clear and never throw" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ktools-search-args")?;
+        defer { std.r#test.TempDir.close_quiet(move td) };
+        let dir: str = std.r#test.TempDir.path(td);
+        build_fixture(dir, 2u64, 4u64)?;
+        scope {
+            let ctx: core.ToolContext = core.ToolContext { cwd: dir.clone(), cancel: std.tasks.scope_token(), background: false };
+            let no_hits: std.json.Value = core.jsonx.parse(r#"{"pattern":"zzz-nothing-matches-this"}"#)?;
+            let a: core.ToolResult = search_tool_with_backend(no_hits, ctx, false);
+            let b: core.ToolResult = search_tool_with_backend(no_hits, ctx, true);
+            assert a.ok && b.ok && a.text == b.text;
+            assert a.text.contains("[no matches for `zzz-nothing-matches-this`");
+            assert a.text != "";
+            let no_files: std.json.Value = core.jsonx.parse(r#"{"pattern":"*.nothing","mode":"files"}"#)?;
+            let af: core.ToolResult = search_tool_with_backend(no_files, ctx, false);
+            let bf: core.ToolResult = search_tool_with_backend(no_files, ctx, true);
+            assert af.text == bf.text && af.text.contains("[no files matching `*.nothing`");
+            let word: std.json.Value = core.jsonx.parse(r#"{"pattern":"needle","mode":"files"}"#)?;
+            let aw: core.ToolResult = search_tool_with_backend(word, ctx, false);
+            let bw: core.ToolResult = search_tool_with_backend(word, ctx, true);
+            assert aw.text == bw.text && aw.text.contains("in files mode `pattern` is a glob");
+            assert aw.text.contains("use mode \"content\"");
+            let bad: core.ToolResult = run_tool("search", core.jsonx.parse(r#"{"pattern":"needle("}"#)?, ctx);
+            assert !bad.ok && bad.text.starts_with("ERROR: search: invalid regex pattern");
+            let missing: core.ToolResult = run_tool("search", core.jsonx.parse(r#"{"pattern":"needle","path":"nope"}"#)?, ctx);
+            assert missing.text == "ERROR: search: path not found: nope";
+            let missing_files: core.ToolResult = run_tool("search", core.jsonx.parse(r#"{"pattern":"*.txt","mode":"files","path":"nope"}"#)?, ctx);
+            assert missing_files.text == "ERROR: search: path not found: nope";
+            let not_dir: core.ToolResult = run_tool("search", core.jsonx.parse(r#"{"pattern":"needle","path":".gitignore"}"#)?, ctx);
+            assert not_dir.text.starts_with("ERROR: search: not a directory: .gitignore");
+            let empty: core.ToolResult = run_tool("search", core.jsonx.parse(r#"{"pattern":""}"#)?, ctx);
+            assert empty.text == "ERROR: search: pattern must be a non-empty string";
+            let abs_dir: std.json.Value = core.jsonx.parse(r#"{"pattern":"needle"}"#)?;
+            let _ = abs_dir
+        }
+    }
+}
+
+test "search: abort cancels an in-flight rg run" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ktools-search-abort")?;
+        defer { std.r#test.TempDir.close_quiet(move td) };
+        let dir: str = std.r#test.TempDir.path(td);
+        build_fixture(dir, 10u64, 20u64)?;
+        let args: std.json.Value = core.jsonx.parse(r#"{"pattern":"needle","max_tokens":100000}"#)?;
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new();
+        let tok: std.tasks.CancelToken = std.tasks.CancelSource.token(src);
+        std.tasks.CancelSource.cancel(src);
+        let ctx: core.ToolContext = core.ToolContext { cwd: dir.clone(), cancel: tok, background: false };
+        let res: core.ToolResult = search_tool_with_backend(args, ctx, false);
+        std.tasks.CancelSource.close(move src);
+        assert res.text == "Aborted by user" && !res.ok
+    }
+}

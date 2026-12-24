@@ -1,0 +1,33 @@
+/// Thinking level state: chosen profile, label, and the effect to apply to the agent.
+namespace tui
+
+pub struct ThinkingLevel {
+    pub label: str = ""
+    pub name: Option<str> = .None
+    pub budgets: bool = false
+}
+
+pub fn ThinkingLevel.new(label: str, name: Option<str>, budgets: bool) -> ThinkingLevel {
+    ThinkingLevel { label: label.clone(), name: name.clone(), budgets }
+}
+
+pub fn ThinkingLevel.choose_by_name(mut t: ThinkingLevel, name: str) -> Option<(Option<str>, Option<i64>, str)> {
+    match thinking_by_name(name) {
+        .None => .None,
+        .Some(level) => {
+            let budget: Option<i64> = if t.budgets { .Some(level.budget) } else { .None }
+            t.name = .Some(level.name.clone())
+            t.label = profile_label(level.clone(), t.budgets)
+            let note: str = "thinking: ${t.label} from the next request"
+            .Some((.Some(level.effort.clone()), budget, note))
+        },
+    }
+}
+
+pub fn ThinkingLevel.choose_profile(mut t: ThinkingLevel, level: ThinkingProfile) -> (Option<str>, Option<i64>, str) {
+    let budget: Option<i64> = if t.budgets { .Some(level.budget) } else { .None }
+    t.name = .Some(level.name.clone())
+    t.label = profile_label(level.clone(), t.budgets)
+    let note: str = "thinking: ${t.label} from the next request"
+    (.Some(level.effort.clone()), budget, note)
+}

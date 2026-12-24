@@ -1,0 +1,70 @@
+namespace store.history_tests;
+
+test "prompt history loads newest and skips malformed lines" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs } {
+        assert store.history.load_prompt_history("/home").len() == 0u64
+        store.history.add_to_prompt_history("/home", "first\nline")?
+        store.history.add_to_prompt_history("/home", "second \"quoted\"")?
+        std.sys.Fs.make_dir_all("/home/.kinoko")?
+        let fd: std.os.Fd = std.sys.Fs.open("/home/.kinoko/history.jsonl", std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "\"cut short\n")?
+        std.sys.Fs.write_all(fd, "123\n")?
+        let got: Vec<str> = store.history.load_prompt_history("/home")
+        assert got.len() == 2u64
+        assert got[0] == "first\nline"
+        assert got[1] == "second \"quoted\""
+    }
+}
+
+test "prompt history caps at 200 and compacts past 1000 lines" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/.kinoko")?
+        let out: str = ""
+        for i in 0..1005u64 {
+            let line: str = core.jsonx.stringify(core.jsonx.str_value("p${i}"))
+            out.push("${line}\n")
+        }
+        std.sys.Fs.write_atomic("/home/.kinoko/history.jsonl", out)?
+        let got: Vec<str> = store.history.load_prompt_history("/home")
+        assert got.len() == store.history.HISTORY_SIZE
+        assert got[0] == "p805"
+        assert got[199] == "p1004"
+        let raw: str = std.sys.Fs.read_text("/home/.kinoko/history.jsonl")?
+        let lines: Vec<str> = raw.split("\n")
+        let count: u64 = 0u64
+        for line in lines { if line.len > 0u64 { count += 1u64 } }
+        assert count == store.history.HISTORY_SIZE
+    }
+}
+
+test "prompt history dedupes keeping newest occurrence order" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs } {
+        store.history.add_to_prompt_history("/home", "a")?
+        store.history.add_to_prompt_history("/home", "b")?
+        store.history.add_to_prompt_history("/home", "a")?
+        store.history.add_to_prompt_history("/home", "c")?
+        let got: Vec<str> = store.history.load_prompt_history("/home")
+        assert got.len() == 3u64
+        assert got[0] == "b" && got[1] == "a" && got[2] == "c"
+    }
+}
+
+test "prompt history file is private on disk" (seed: u64) {
+    let _ = seed
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home: str = std.r#test.TempDir.join(dir, "home")?
+        store.history.add_to_prompt_history(home, "first")?
+        store.history.add_to_prompt_history(home, "two\nlines")?
+        let path: str = store.history.history_path(home)
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        assert (st.mode & 511u16) == 384u16
+        let got: Vec<str> = store.history.load_prompt_history(home)
+        assert got.len() == 2u64 && got[0] == "first" && got[1] == "two\nlines"
+    }
+}

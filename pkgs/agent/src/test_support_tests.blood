@@ -1,0 +1,403 @@
+/// Shared fake provider/tool host/control layers for the agent tests.
+namespace agent
+
+pub enum FakeStep {
+    Ev(core.StreamEvent),
+    WaitCancel { timeout_ms: u64 },
+    Sleep { ms: u64 },
+}
+
+pub struct FakeTurn {
+    pub steps: Vec<FakeStep> = [],
+}
+
+pub fn turn(events: Vec<core.StreamEvent>) -> FakeTurn {
+    let steps: Vec<FakeStep> = Vec.with_capacity(events.len())
+    for e in events { steps.push(FakeStep.Ev(e.clone())) }
+    FakeTurn { steps }
+}
+
+pub fn wait_turn(first: Vec<core.StreamEvent>, timeout_ms: u64) -> FakeTurn {
+    let steps: Vec<FakeStep> = Vec.new<FakeStep>()
+    for e in first { steps.push(FakeStep.Ev(e.clone())) }
+    steps.push(FakeStep.WaitCancel { timeout_ms })
+    FakeTurn { steps }
+}
+
+pub fn sleep_then(ms: u64, events: Vec<core.StreamEvent>) -> FakeTurn {
+    let steps: Vec<FakeStep> = Vec.new<FakeStep>()
+    steps.push(FakeStep.Sleep { ms })
+    for e in events { steps.push(FakeStep.Ev(e.clone())) }
+    FakeTurn { steps }
+}
+
+pub struct FakeReq {
+    pub model: str,
+    pub system: str,
+    pub messages: Vec<core.Message> = [],
+    pub tools: Vec<core.ToolSpec> = [],
+    pub effort: Option<str> = .None,
+    pub budget: Option<i64> = .None,
+}
+
+pub struct FakeState {
+    pub turns: Vec<FakeTurn> = [],
+    pub index: u64 = 0u64,
+    pub requests: Vec<FakeReq> = [],
+    pub model_ids: Vec<str> = [],
+    pub tool_calls: Vec<core.ToolCall> = [],
+}
+
+pub service FakeCtl {
+    fn script(turns: Vec<FakeTurn>);
+    fn set_models(ids: Vec<str>);
+    fn take_turn() -> FakeTurn;
+    fn record(req: core.ProviderRequest);
+    fn record_tool(call: core.ToolCall);
+    fn requests() -> Vec<FakeReq>;
+    fn request_count() -> u64;
+    fn models_list() -> Vec<str>;
+    fn tool_calls() -> Vec<core.ToolCall>;
+}
+
+pub layer FakeCtl.Mem: FakeCtl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState {})
+    fn script(turns: Vec<FakeTurn>) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, |mut st: FakeState| {
+            st.turns = turns.clone()
+            st.index = 0u64
+            st.requests = []
+            st.tool_calls = []
+        })
+    }
+    fn set_models(ids: Vec<str>) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, |mut st: FakeState| { st.model_ids = ids.clone() })
+    }
+    fn take_turn() -> FakeTurn {
+        std.sync.Shared.with_mutex<FakeState, FakeTurn>(state, |mut st: FakeState| -> FakeTurn {
+            if st.turns.len() == 0u64 { return FakeTurn {} }
+            let at: u64 = if st.index < st.turns.len() { st.index } else { st.turns.len() - 1u64 }
+            st.index += 1u64
+            match st.turns.get_cloned(at) {
+                .Some(t) => t,
+                .None => FakeTurn {},
+            }
+        })
+    }
+    fn record(req: core.ProviderRequest) {
+        let fr: FakeReq = FakeReq {
+            model: req.model.clone(),
+            system: req.system.clone(),
+            messages: req.messages.clone(),
+            tools: req.tools.clone(),
+            effort: req.effort.clone(),
+            budget: req.budget,
+        }
+        std.sync.Shared.with_mutex<FakeState, ()>(state, |mut st: FakeState| {
+            st.requests.push(fr.clone())
+        })
+    }
+    fn record_tool(call: core.ToolCall) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, |mut st: FakeState| {
+            st.tool_calls.push(call.clone())
+        })
+    }
+    fn requests() -> Vec<FakeReq> {
+        std.sync.Shared.with_mutex<FakeState, Vec<FakeReq>>(state, |mut st: FakeState| -> Vec<FakeReq> {
+            st.requests.clone()
+        })
+    }
+    fn request_count() -> u64 {
+        std.sync.Shared.with_mutex<FakeState, u64>(state, |mut st: FakeState| -> u64 { st.requests.len() })
+    }
+    fn models_list() -> Vec<str> {
+        std.sync.Shared.with_mutex<FakeState, Vec<str>>(state, |mut st: FakeState| -> Vec<str> {
+            st.model_ids.clone()
+        })
+    }
+    fn tool_calls() -> Vec<core.ToolCall> {
+        std.sync.Shared.with_mutex<FakeState, Vec<core.ToolCall>>(state, |mut st: FakeState| -> Vec<core.ToolCall> {
+            st.tool_calls.clone()
+        })
+    }
+}
+
+pub layer Provider.Fake: Provider needs { FakeCtl, std.tasks.Tasks } {
+    fn stream(
+        options: core.ProviderOptions,
+        request: core.ProviderRequest,
+        on_event: |core.StreamEvent| -> bool,
+    ) -> core.StreamResult {
+        let _ = options
+        let started_ns: u64 = std.perf.now_ns()
+        FakeCtl.record(request)
+        let turn_data: FakeTurn = FakeCtl.take_turn()
+        let all: Vec<core.StreamEvent> = Vec.new<core.StreamEvent>()
+        for step in turn_data.steps {
+            match step {
+                FakeStep.Ev(ev) => {
+                    all.push(ev.clone())
+                    if !on_event(ev) {
+                        return core.StreamResult { stop: core.StopReason.Aborted, usage: .None, tool_calls: [] }
+                    }
+                },
+                FakeStep.WaitCancel { timeout_ms } => {
+                    let deadline: u64 = started_ns + timeout_ms * 1_000_000u64
+                    while !std.tasks.CancelToken.is_cancelled(request.cancel) && std.perf.now_ns() < deadline {
+                        let _ = pause_ms(1u64)
+                    }
+                    if std.tasks.CancelToken.is_cancelled(request.cancel) {
+                        return core.StreamResult { stop: core.StopReason.Aborted, usage: .None, tool_calls: [] }
+                    }
+                },
+                FakeStep.Sleep { ms } => {
+                    let _ = pause_ms(ms)
+                },
+            }
+        }
+        let stop: core.StopReason = core.StopReason.End
+        let usage: Option<core.Usage> = .None
+        for ev in all {
+            match ev {
+                .Done { stop: s, usage: u } => {
+                    stop = s
+                    if u is .Some(val) { usage = .Some(val) }
+                },
+                _ => (),
+            }
+        }
+        core.StreamResult { stop, usage, tool_calls: [] }
+    }
+    fn models(
+        options: core.ProviderOptions,
+        timeout_ms: u64,
+        cancel: std.tasks.CancelToken,
+    ) -> Result<Vec<sse.Served>, sse.ListModelsError> {
+        let _ = options
+        let _ = timeout_ms
+        let _ = cancel
+        let ids: Vec<str> = FakeCtl.models_list()
+        let out: Vec<sse.Served> = Vec.with_capacity(ids.len())
+        for id in ids { out.push(sse.Served { id: id.clone(), context_window: .None }) }
+        .Ok(out)
+    }
+}
+
+pub layer ToolHost.Fake: ToolHost needs { FakeCtl, std.tasks.Tasks } {
+    fn run(name: str, args: std.json.Value, ctx: core.ToolContext) -> core.ToolResult {
+        let call: core.ToolCall = core.ToolCall { id: "", name: name.clone(), args: args.clone() }
+        FakeCtl.record_tool(call)
+        if name == "slow" || name == "wait" {
+            while !std.tasks.CancelToken.is_cancelled(ctx.cancel) {
+                let _ = pause_ms(1u64)
+            }
+            return core.ToolResult { text: "killed", ok: false }
+        }
+        if name == "fail" {
+            return core.ToolResult { text: "boom", ok: false }
+        }
+        if name == "write" {
+            return core.ToolResult { text: "wrote 3 lines (40 chars) to a.ts", ok: true }
+        }
+        if name == "check" {
+            return core.ToolResult { text: "1 error", ok: true }
+        }
+        if name == "patched" {
+            return core.ToolResult { text: "edited a.ts", diff: .Some("--- a.ts\n+++ a.ts\n@@ -1 +1 @@\n-old\n+new"), ok: true }
+        }
+        if name == "view" {
+            return core.ToolResult {
+                text: "a cat, 640×480",
+                images: [core.Image { mime: "image/png", data: "SU1H" }],
+                ok: true,
+            }
+        }
+        if name == "echo" {
+            let text: str = core.jsonx.object_get_str(args, "text") ?? "same"
+            return core.ToolResult { text, ok: true }
+        }
+        if name == "bash" {
+            return core.ToolResult { text: "ran", ok: true }
+        }
+        if name == "late" {
+            return core.ToolResult { text: "ran late", ok: true }
+        }
+        if name == "done" {
+            return core.ToolResult { text: "done", ok: true }
+        }
+        core.ToolResult { text: "", ok: true }
+    }
+    fn read_only(name: str) -> bool {
+        name == "read" || name == "search" || name == "todo" || name == "echo" || name == "check"
+    }
+}
+
+pub struct TestOpts {
+    pub model: str = "m",
+    pub system: Option<str> = .Some("be brief"),
+    pub max_turns: u64 = 50u64,
+    pub max_cost: f64 = 100.0,
+    pub retries: u64 = 3u64,
+    pub retry_ms: u64 = 1u64,
+    pub approval_timeout_ms: u64 = 60_000u64,
+    pub context_window: u64 = 0u64,
+}
+
+pub fn make_agent(opts: TestOpts) -> std.sync.Shared<std.sync.Mutex<AgentState>> {
+    new_agent(AgentOptions {
+        model: opts.model.clone(),
+        provider: core.default_provider_options(""),
+        system: opts.system.clone(),
+        tools: default_test_tools(),
+        max_turns: opts.max_turns,
+        max_cost: opts.max_cost,
+        context_window: opts.context_window,
+        retries: opts.retries,
+        retry_ms: opts.retry_ms,
+        approval_timeout_ms: opts.approval_timeout_ms,
+        cwd: "/proj",
+        date: "2026-10-07",
+    })
+}
+
+pub fn default_test_tools() -> Vec<core.ToolSpec> {
+    let out: Vec<core.ToolSpec> = Vec.new<core.ToolSpec>()
+    let names: Vec<str> = ["read", "write", "edit", "bash", "search", "todo", "echo", "fail", "check", "slow", "wait", "noop", "patched", "view", "r1", "r2", "s1", "late", "done"]
+    for name in names {
+        out.push(core.ToolSpec {
+            name: name.clone(),
+            description: "${name} tool",
+            schema: core.jsonx.object(),
+        })
+    }
+    out
+}
+
+pub fn msg_text(msg: core.Message) -> str {
+    msg.content.clone()
+}
+
+pub fn last_assistant(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> Option<core.Message> {
+    let msgs: Vec<core.Message> = agent_messages(a)
+    let out: Option<core.Message> = .None
+    for m in msgs {
+        if m.role is core.Role.Assistant { out = .Some(m.clone()) }
+    }
+    out
+}
+
+pub fn user_texts(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> Vec<str> {
+    let msgs: Vec<core.Message> = agent_messages(a)
+    let out: Vec<str> = Vec.new<str>()
+    for m in msgs {
+        if m.role is core.Role.User { out.push(m.content.clone()) }
+    }
+    out
+}
+
+pub fn tool_texts(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> Vec<str> {
+    let msgs: Vec<core.Message> = agent_messages(a)
+    let out: Vec<str> = Vec.new<str>()
+    for m in msgs {
+        if m.role is core.Role.Tool { out.push(m.content.clone()) }
+    }
+    out
+}
+
+pub fn assistant_texts(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> Vec<str> {
+    let msgs: Vec<core.Message> = agent_messages(a)
+    let out: Vec<str> = Vec.new<str>()
+    for m in msgs {
+        if m.role is core.Role.Assistant { out.push(m.content.clone()) }
+    }
+    out
+}
+
+pub fn obj_empty() -> std.json.Value {
+    core.jsonx.object()
+}
+
+pub fn obj1(key: str, value: str) -> std.json.Value {
+    let o: std.json.Value = core.jsonx.object()
+    let _ = core.jsonx.set_field(mut o, key, core.jsonx.str_value(value))
+    o
+}
+
+pub fn obj2(k1: str, v1: str, k2: str, v2: str) -> std.json.Value {
+    let o: std.json.Value = core.jsonx.object()
+    let _ = core.jsonx.set_field(mut o, k1, core.jsonx.str_value(v1))
+    let _ = core.jsonx.set_field(mut o, k2, core.jsonx.str_value(v2))
+    o
+}
+
+pub fn tool_call(id: str, name: str, args: std.json.Value) -> core.ToolCall {
+    core.ToolCall { id: id.clone(), name: name.clone(), args: args.clone() }
+}
+
+pub fn answer_turn(text: str) -> FakeTurn {
+    turn([
+        core.StreamEvent.Text { delta: text.clone() },
+        core.StreamEvent.Done { stop: core.StopReason.End, usage: .None },
+    ])
+}
+
+pub fn call_turn(name: str, args: std.json.Value, id: str) -> FakeTurn {
+    turn([
+        core.StreamEvent.ToolCall { call: tool_call(id, name, args) },
+        core.StreamEvent.Done { stop: core.StopReason.ToolUse, usage: .None },
+    ])
+}
+
+pub fn tool_ids(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> Vec<str> {
+    let msgs: Vec<core.Message> = agent_messages(a)
+    let out: Vec<str> = Vec.new<str>()
+    for m in msgs {
+        if m.role is core.Role.Tool {
+            let id: str = match m.tool_call_id.clone() {
+                .Some(v) => v.clone(),
+                .None => "",
+            }
+            out.push(id)
+        }
+    }
+    out
+}
+
+pub fn tool_images(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> Vec<Vec<core.Image>> {
+    let msgs: Vec<core.Message> = agent_messages(a)
+    let out: Vec<Vec<core.Image>> = Vec.new<Vec<core.Image>>()
+    for m in msgs {
+        if m.role is core.Role.Tool { out.push(m.images.clone()) }
+    }
+    out
+}
+
+pub fn assistant_after(a: std.sync.Shared<std.sync.Mutex<AgentState>>, index: u64) -> Option<core.Message> {
+    let msgs: Vec<core.Message> = agent_messages(a)
+    let out: Option<core.Message> = .None
+    let seen: u64 = 0u64
+    for m in msgs {
+        if m.role is core.Role.Assistant {
+            if seen == index { return .Some(m.clone()) }
+            seen += 1u64
+        }
+    }
+    out
+}
+
+pub shareable service TestLog {
+    fn push(text: str);
+    fn take() -> Vec<str>;
+}
+
+pub layer TestLog.Mem: TestLog {
+    let st: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn push(text: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(st, |mut xs: Vec<str>| { xs.push(text.clone()) })
+    }
+    fn take() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(st, |mut xs: Vec<str>| -> Vec<str> {
+            std.mem.take(mut xs)
+        })
+    }
+}

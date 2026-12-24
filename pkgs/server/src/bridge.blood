@@ -1,0 +1,603 @@
+/// Telegram bridge task: long-poll the bot, relay hub events, commands, approvals and files.
+namespace server
+
+struct BridgeVars {
+    pub selected: str = "",
+    pub about: Map<i64, str> = Map.new(),
+    pub ask_msg: Map<str, i64> = Map.new(),
+    pub ask_text: Map<str, str> = Map.new(),
+    pub run_start: Map<str, u64> = Map.new(),
+    pub run_reply: Map<str, str> = Map.new(),
+    pub from_chat: Vec<str> = [],
+    pub pending_text: str = "",
+    pub pending_images: Vec<core.Image> = [],
+    pub has_pending: bool = false,
+    pub choices: Vec<str> = [],
+    pub offset: Option<i64> = .None,
+    pub token: str = "",
+    pub commands_for: str = "",
+    pub cursor: u64 = 0u64,
+}
+
+pub fn bridge_task(move state: std.sync.Shared<std.sync.Mutex<HubState>>, home: str)
+    needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let mut_b: BridgeVars = BridgeVars {}
+    mut_b.cursor = hub_out_head(state)
+    loop {
+        if hub_is_stopped(state) { break }
+        let msgs: Vec<OutMsg> = hub_out_since(state, mut_b.cursor)
+        for m in msgs {
+            mut_b.cursor = m.seq
+            if m.kind == 1u8 {
+                bridge_event(state, mut mut_b, m.agent, m.json, home)
+            }
+        }
+        let all: integrations.settings.Integrations = integrations.settings.read_integrations(home)
+        let tg_set: Option<integrations.settings.TelegramSettings> = all.telegram
+        let active: bool = match tg_set.clone() {
+            .Some(t) => t.on && t.token.len() > 0u64 && t.chat is .Some,
+            .None => false,
+        }
+        if !active {
+            let _ = bridge_sleep(500u64)
+            continue
+        }
+        let t: integrations.settings.TelegramSettings = tg_set ?? integrations.settings.TelegramSettings { token: "" }
+        let chat: i64 = t.chat ?? 0i64
+        if t.token != mut_b.token { mut_b.token = t.token.clone() }
+        let api: integrations.telegram.Telegram = integrations.telegram.Telegram.new(t.token)
+        if mut_b.commands_for != t.token {
+            mut_b.commands_for = t.token.clone()
+            let cmds: Vec<integrations.telegram.TgCommand> = [
+                integrations.telegram.TgCommand { command: "agents", description: "Pick an agent" },
+                integrations.telegram.TgCommand { command: "new", description: "Start an agent in a project" },
+                integrations.telegram.TgCommand { command: "status", description: "What the selected agent does" },
+                integrations.telegram.TgCommand { command: "stop", description: "Stop its run" },
+                integrations.telegram.TgCommand { command: "compact", description: "Summarize its history" },
+                integrations.telegram.TgCommand { command: "models", description: "Switch its model" },
+                integrations.telegram.TgCommand { command: "help", description: "What I do" },
+            ]
+            let _ = try {
+                api.set_my_commands(cmds, 10_000u64)?
+            } catch {
+                integrations.telegram.TelegramError { .. } => false,
+            }
+        }
+        let got: Result<Vec<integrations.telegram.TgUpdate>, integrations.telegram.TelegramError> = try {
+            Result.Ok(api.get_updates(mut_b.offset, 0u64, 1500u64)?)
+        } catch {
+            _ => Result.Err(integrations.telegram.TelegramError { status: 0u16, message: "poll failed" }),
+        }
+        match got {
+            .Ok(updates) => {
+                if updates.len() == 0u64 {
+                    let _ = bridge_sleep(50u64)
+                } else {
+                    for u in updates {
+                        mut_b.offset = .Some(u.update_id.to_i64() + 1i64)
+                        bridge_update(state, mut mut_b, home, t, chat, api, u)
+                    }
+                }
+            },
+            .Err(_) => { let _ = bridge_sleep(1500u64) },
+        }
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn bridge_sleep(ms: u64) -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.millis(ms.to_i64()))?
+        true
+    } catch {
+        std.tasks.Cancelled { .. } => false,
+    }
+}
+
+priv fn tg_send(
+    api: integrations.telegram.Telegram,
+    chat: i64,
+    text: str,
+    buttons: Option<Vec<Vec<integrations.telegram.TgButton>>>,
+) -> Option<i64> needs { http.Client } {
+    let got: Result<integrations.telegram.TgMessage, integrations.telegram.TelegramError> = try {
+        Result.Ok(api.send_message(chat, text, 15_000u64, buttons, Option.None)?)
+    } catch {
+        _ => Result.Err(integrations.telegram.TelegramError { status: 0u16, message: "send failed" }),
+    }
+    match got {
+        .Ok(m) => Option.Some(m.message_id),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn bridge_remember(mut b: BridgeVars, message: i64, agent: str) {
+    b.about.insert(message, agent.clone())
+    if b.about.len() > 500u64 {
+        let first: Option<i64> = .None
+        for k in b.about.keys_view() {
+            if first is .None { first = .Some(k) }
+        }
+        match first {
+            .Some(k) => { let _ = b.about.remove(k) },
+            .None => (),
+        }
+    }
+}
+
+priv fn bridge_info_from_json(v: std.json.Value) -> integrations.bridge_text.AgentInfo {
+    let approval: Option<integrations.bridge_text.AgentApproval> = match field(v, "approval") {
+        .Some(ap) => {
+            let aid: str = field_str(ap, "id") ?? ""
+            let call: Option<core.ToolCall> = match field(ap, "call") {
+                .Some(c) => core.tool_call_from_json(c),
+                .None => .None,
+            }
+            match call {
+                .Some(c) => Option.Some(integrations.bridge_text.AgentApproval { id: aid, call: c, reason: field_str(ap, "reason") ?? "" }),
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+    let session: Option<str> = field_str(v, "session")
+    let title: Option<str> = field_str(v, "title")
+    let error: Option<str> = field_str(v, "error")
+    let ended: Option<str> = field_str(v, "ended")
+    let last: Option<str> = field_str(v, "last")
+    integrations.bridge_text.AgentInfo {
+        id: field_str(v, "id") ?? "",
+        origin: field_str(v, "origin") ?? "app",
+        cwd: field_str(v, "cwd") ?? "",
+        project: field_str(v, "project") ?? "",
+        model: field_str(v, "model") ?? "",
+        state: field_str(v, "state") ?? "idle",
+        session,
+        title,
+        started: (field_u64(v, "started") ?? 0u64).to_i64(),
+        activity: (field_u64(v, "activity") ?? 0u64).to_i64(),
+        error,
+        ended,
+        last,
+        jobs: field_u64(v, "jobs"),
+        approval,
+    }
+}
+
+priv fn bridge_agents(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> Vec<integrations.bridge_text.AgentInfo> {
+    let arr: std.json.Value = hub_agents_list_json(state)
+    let out: Vec<integrations.bridge_text.AgentInfo> = []
+    match core.jsonx.array_elems(arr) {
+        .Some(items) => {
+            for item in items { out.push(bridge_info_from_json(item)) }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn bridge_find_info(infos: Vec<integrations.bridge_text.AgentInfo>, id: str) -> Option<integrations.bridge_text.AgentInfo> {
+    for a in infos {
+        if a.id == id { return .Some(a.clone()) }
+    }
+    .None
+}
+
+priv fn bridge_buttons_for(infos: Vec<integrations.bridge_text.AgentInfo>) -> Option<Vec<Vec<integrations.telegram.TgButton>>> {
+    let rows: Vec<Vec<integrations.telegram.TgButton>> = integrations.bridge.agent_buttons(infos)
+    if rows.len() == 0u64 { Option.None } else { Option.Some(rows) }
+}
+
+priv fn bridge_event(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    mut b: BridgeVars,
+    agent: str,
+    event_json: str,
+    home: str,
+) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let ev_opt: Option<std.json.Value> = parse(event_json)
+    let .Some(ev) = ev_opt else { return }
+    let kind: str = field_str(ev, "type") ?? ""
+    if kind == "run_start" {
+        b.run_start.insert(agent.clone(), now_ms())
+        b.run_reply.insert(agent.clone(), "")
+    } else if kind == "message_end" {
+        match field(ev, "message") {
+            .Some(m) => {
+                let role: str = field_str(m, "role") ?? ""
+                let content: str = field_str(m, "content") ?? ""
+                if role == "assistant" && std.text.trim(content).len() > 0u64 {
+                    b.run_reply.insert(agent.clone(), content)
+                }
+            },
+            .None => (),
+        }
+    } else if kind == "run_end" {
+        bridge_ended(state, mut b, agent, ev, home)
+    } else if kind == "approval_request" {
+        bridge_ask(state, mut b, agent, ev, home)
+    } else if kind == "approval_end" {
+        bridge_answered(mut b, ev, home)
+    }
+}
+
+priv fn bridge_ended(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    mut b: BridgeVars,
+    agent: str,
+    ev: std.json.Value,
+    home: str,
+) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let start: u64 = b.run_start.get_cloned(agent.clone()) ?? now_ms()
+    let _ = b.run_start.remove(agent.clone())
+    let reply: str = b.run_reply.get_cloned(agent.clone()) ?? ""
+    let _ = b.run_reply.remove(agent.clone())
+    let asked: bool = b.from_chat.contains(agent.clone())
+    let kept: Vec<str> = []
+    for x in b.from_chat.clone() { if x != agent { kept.push(x.clone()) } }
+    b.from_chat = kept
+    let reason: str = field_str(ev, "reason") ?? ""
+    let detail: Option<str> = field_str(ev, "detail")
+    let all: integrations.settings.Integrations = integrations.settings.read_integrations(home)
+    let .Some(t) = all.telegram else { return }
+    let chat: i64 = t.chat ?? return
+    if !(t.on && (t.notify || asked)) || reason == "aborted" { return }
+    let infos: Vec<integrations.bridge_text.AgentInfo> = bridge_agents(state)
+    let .Some(info) = bridge_find_info(infos, agent) else { return }
+    let text: str = integrations.bridge_text.ended_text(info, reason, now_ms() - start, reply, detail)
+    let api: integrations.telegram.Telegram = integrations.telegram.Telegram.new(t.token)
+    match tg_send(api, chat, text, Option.None) {
+        .Some(mid) => {
+            bridge_remember(mut b, mid, agent)
+            b.selected = agent.clone()
+        },
+        .None => (),
+    }
+}
+
+priv fn bridge_ask(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    mut b: BridgeVars,
+    agent: str,
+    ev: std.json.Value,
+    home: str,
+) needs { http.Client, std.sys.Fs } {
+    let all: integrations.settings.Integrations = integrations.settings.read_integrations(home)
+    let .Some(t) = all.telegram else { return }
+    if !(t.on && t.approvals) { return }
+    let chat: i64 = t.chat ?? return
+    let id: str = field_str(ev, "id") ?? ""
+    let reason: str = field_str(ev, "reason") ?? ""
+    let call: Option<core.ToolCall> = match field(ev, "call") {
+        .Some(c) => core.tool_call_from_json(c),
+        .None => .None,
+    }
+    let .Some(call_ok) = call else { return }
+    let infos: Vec<integrations.bridge_text.AgentInfo> = bridge_agents(state)
+    let project: str = match bridge_find_info(infos, agent) {
+        .Some(info) => info.project,
+        .None => agent.clone(),
+    }
+    let text: str = integrations.bridge_text.approval_text(project, call_ok, reason)
+    let buttons: Option<Vec<Vec<integrations.telegram.TgButton>>> = Option.Some(integrations.bridge.approval_buttons(agent, id))
+    let api: integrations.telegram.Telegram = integrations.telegram.Telegram.new(t.token)
+    match tg_send(api, chat, text, buttons) {
+        .Some(mid) => {
+            b.ask_msg.insert(id.clone(), mid)
+            b.ask_text.insert(id, text)
+            bridge_remember(mut b, mid, agent)
+        },
+        .None => (),
+    }
+}
+
+priv fn bridge_answered(mut b: BridgeVars, ev: std.json.Value, home: str) needs { http.Client, std.sys.Fs } {
+    let id: str = field_str(ev, "id") ?? ""
+    let allow: bool = field_bool(ev, "allow") ?? false
+    let by_name: str = field_str(ev, "by") ?? "app"
+    let by: core.ApprovalBy = core.approval_by_from_name(by_name) ?? core.ApprovalBy.App
+    let msg_opt: Option<i64> = b.ask_msg.remove(id.clone())
+    let text: str = b.ask_text.get_cloned(id.clone()) ?? ""
+    let _ = b.ask_text.remove(id)
+    let .Some(mid) = msg_opt else { return }
+    let all: integrations.settings.Integrations = integrations.settings.read_integrations(home)
+    let .Some(t) = all.telegram else { return }
+    let chat: i64 = t.chat ?? return
+    let api: integrations.telegram.Telegram = integrations.telegram.Telegram.new(t.token)
+    let _ = try {
+        let _ = api.edit_message_text(chat, mid, integrations.bridge_text.answered_text(text, allow, by), 10_000u64, Option.None)?
+        true
+    } catch {
+        integrations.telegram.TelegramError { .. } => false,
+    }
+}
+
+priv fn bridge_queue(state: std.sync.Shared<std.sync.Mutex<HubState>>, agent: str, mut cmd: std.json.Value, tag: str) {
+    let _ = core.jsonx.set_field(mut cmd, "id", jstr(tag))
+    hub_queue_agent_cmd(state, agent, 0u8, encode(cmd))
+}
+
+priv fn bridge_start(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    mut b: BridgeVars,
+    chat: i64,
+    api: integrations.telegram.Telegram,
+    cwd: str,
+) needs { http.Client, std.sys.Clock } {
+    let info: std.json.Value = hub_add_app_agent(state, cwd, "", "")
+    let id: str = field_str(info, "id") ?? ""
+    let project: str = field_str(info, "project") ?? base_name(cwd)
+    b.selected = id.clone()
+    let text: str = "🍄 started in <b>${integrations.telegram.escape_html(project)}</b>: tell me what to do"
+    match tg_send(api, chat, text, Option.None) {
+        .Some(mid) => bridge_remember(mut b, mid, id),
+        .None => (),
+    }
+}
+
+priv fn bridge_deliver(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    mut b: BridgeVars,
+    chat: i64,
+    api: integrations.telegram.Telegram,
+    agent: str,
+    text: str,
+    images: Vec<core.Image>,
+) needs { http.Client, std.sys.Clock } {
+    let infos: Vec<integrations.bridge_text.AgentInfo> = bridge_agents(state)
+    let .Some(info) = bridge_find_info(infos, agent) else { return }
+    b.selected = agent.clone()
+    let busy: bool = info.state == "running" || info.state == "starting"
+    if !busy { b.from_chat.push(agent.clone()) }
+    let kind: str = if busy { "steer" } else { "prompt" }
+    let mut_cmd: std.json.Value = bridge_obj_with_type(kind)
+    let _ = core.jsonx.set_field(mut mut_cmd, "text", jstr(text))
+    if images.len() > 0u64 {
+        let arr: std.json.Value = jarr()
+        for img in images {
+            let io: std.json.ObjectBuilder = jobj()
+            io.push("mime", jstr(img.mime))
+            io.push("data", jstr(img.data))
+            jpush(mut arr, io.finish())
+        }
+        let _ = core.jsonx.set_field(mut mut_cmd, "images", arr)
+    }
+    bridge_queue(state, agent, mut mut_cmd, "tg-${now_ms()}")
+    let who: str = integrations.telegram.escape_html(info.project)
+    let msg: str = if busy { "↪ sent to <b>${who}</b> as a steer" } else { "▶ <b>${who}</b> is on it" }
+    match tg_send(api, chat, msg, Option.None) {
+        .Some(mid) => bridge_remember(mut b, mid, agent),
+        .None => (),
+    }
+}
+
+priv fn bridge_update(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    mut b: BridgeVars,
+    home: str,
+    t: integrations.settings.TelegramSettings,
+    chat: i64,
+    api: integrations.telegram.Telegram,
+    u: integrations.telegram.TgUpdate,
+) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    match u.callback_query {
+        .Some(q) => bridge_button(state, mut b, t, chat, api, q),
+        .None => match u.message {
+            .Some(m) => bridge_message(state, mut b, home, t, chat, api, m),
+            .None => (),
+        },
+    }
+}
+
+priv fn bridge_button(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    mut b: BridgeVars,
+    t: integrations.settings.TelegramSettings,
+    chat: i64,
+    api: integrations.telegram.Telegram,
+    q: integrations.telegram.TgCallback,
+) needs { http.Client, std.sys.Clock } {
+    if q.from.id != chat { return }
+    let action: integrations.bridge.CallbackAction = integrations.bridge.callback_action(q.data)
+    let note: Option<str> = .None
+    match action {
+        integrations.bridge.CallbackAction.Approval { answer, agent, request } => {
+            let cmd: std.json.Value = bridge_obj_with_type("approve")
+            let _ = core.jsonx.set_field(mut cmd, "request", jstr(request))
+            let _ = core.jsonx.set_field(mut cmd, "allow", jbool(answer != "n"))
+            let _ = core.jsonx.set_field(mut cmd, "remember", jbool(answer == "s"))
+            let _ = core.jsonx.set_field(mut cmd, "by", jstr("telegram"))
+            bridge_queue(state, agent, mut cmd, "tg-${now_ms()}")
+            note = Option.Some(if answer == "n" { "denied" } else { "allowed" })
+        },
+        integrations.bridge.CallbackAction.Select { agent } => {
+            let infos: Vec<integrations.bridge_text.AgentInfo> = bridge_agents(state)
+            match bridge_find_info(infos, agent) {
+                .Some(info) => {
+                    b.selected = agent.clone()
+                    note = Option.Some(info.project)
+                    if b.has_pending {
+                        let text: str = b.pending_text.clone()
+                        let imgs: Vec<core.Image> = b.pending_images.clone()
+                        b.has_pending = false
+                        b.pending_text = ""
+                        b.pending_images = []
+                        bridge_deliver(state, mut b, chat, api, agent, text, imgs)
+                    }
+                },
+                .None => (),
+            }
+        },
+        integrations.bridge.CallbackAction.New { index } => {
+            if index < b.choices.len() {
+                let cwd: str = b.choices[index].clone()
+                bridge_start(state, mut b, chat, api, cwd)
+            }
+        },
+        integrations.bridge.CallbackAction.Model { index } => {
+            if b.selected.len() > 0u64 && index < b.choices.len() {
+                let cmd: std.json.Value = bridge_obj_with_type("command")
+                let _ = core.jsonx.set_field(mut cmd, "name", jstr("models"))
+                let _ = core.jsonx.set_field(mut cmd, "arg", jstr(b.choices[index].clone()))
+                bridge_queue(state, b.selected, mut cmd, "tg-${now_ms()}")
+                note = Option.Some(b.choices[index].clone())
+            }
+        },
+        integrations.bridge.CallbackAction.None => (),
+    }
+    let cb: str = q.id
+    let _ = try {
+        let _ = api.answer_callback_query(cb, 10_000u64, note)?
+        true
+    } catch {
+        integrations.telegram.TelegramError { .. } => false,
+    }
+}
+
+priv fn bridge_message(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    mut b: BridgeVars,
+    home: str,
+    t: integrations.settings.TelegramSettings,
+    chat: i64,
+    api: integrations.telegram.Telegram,
+    m: integrations.telegram.TgMessage,
+) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if m.chat.id != chat { return }
+    if integrations.bridge.is_stale(m.date, now_ms()) { return }
+    if !t.prompts {
+        let _ = tg_send(api, chat, "Prompts from Telegram are off (kinoko: /integrations).", Option.None)
+        return
+    }
+    let mut_text: str = std.text.trim(m.text ?? "")
+    if mut_text.starts_with("/") {
+        bridge_command(state, mut b, home, t, chat, api, mut_text)
+        return
+    }
+    let mut_images: Vec<core.Image> = []
+    let found: Option<integrations.bridge_files.FileChoice> = integrations.bridge_files.file_of(m, now_ms())
+    if found is .Some(_) {
+        let dir: str = std.path.join(std.path.join(home, ".kinoko"), "telegram")
+        match integrations.bridge_files.receive(api, m, dir, now_ms(), 30_000u64) {
+            .Ok(got) => {
+                mut_text = integrations.bridge_files.file_prompt(m.caption, got)
+                match got.image {
+                    .Some(img) => mut_images.push(img),
+                    .None => (),
+                }
+            },
+            .Err(why) => {
+                let _ = tg_send(api, chat, "⚠️ ${integrations.telegram.escape_html(why)}", Option.None)
+                return
+            },
+        }
+    }
+    let about: Option<str> = match m.reply_to_message {
+        .Some(r) => b.about.get_cloned(r.message_id),
+        .None => .None,
+    }
+    let target: str = about ?? b.selected.clone()
+    let infos: Vec<integrations.bridge_text.AgentInfo> = bridge_agents(state)
+    if target.len == 0u64 || bridge_find_info(infos, target) is .None {
+        b.has_pending = true
+        b.pending_text = mut_text
+        b.pending_images = mut_images
+        let btns: Option<Vec<Vec<integrations.telegram.TgButton>>> = bridge_buttons_for(infos)
+        let _ = tg_send(api, chat, "Which agent?", btns)
+        return
+    }
+    bridge_deliver(state, mut b, chat, api, target, mut_text, mut_images)
+}
+
+priv fn bridge_command(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    mut b: BridgeVars,
+    home: str,
+    t: integrations.settings.TelegramSettings,
+    chat: i64,
+    api: integrations.telegram.Telegram,
+    text: str,
+) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let parsed: Option<integrations.bridge.SlashCommand> = integrations.bridge.parse_command(text)
+    let .Some(sc) = parsed else { return }
+    let name: str = sc.name.clone()
+    let arg: str = sc.arg.clone()
+    if name == "start" || name == "help" {
+        let _ = tg_send(api, chat, integrations.bridge_text.HELP, Option.None)
+        return
+    }
+    let infos: Vec<integrations.bridge_text.AgentInfo> = bridge_agents(state)
+    if name == "agents" {
+        let sel: Option<str> = if b.selected.len() > 0u64 { Option.Some(b.selected.clone()) } else { Option.None }
+        let _ = tg_send(api, chat, integrations.bridge_text.agents_text(infos, sel), bridge_buttons_for(infos))
+        return
+    }
+    if name == "new" {
+        let projects_list: Vec<ProjectSummary> = projects(hub_sessions_dir(state))
+        let wanted: str = std.text.lower(arg)
+        let match_cwd: str = ""
+        for p in projects_list.clone() {
+            if wanted.len() > 0u64 {
+                let pn: str = std.text.lower(p.name)
+                if pn == wanted || pn.starts_with(wanted) { match_cwd = p.cwd.clone(); break }
+            }
+        }
+        if match_cwd.len() > 0u64 {
+            bridge_start(state, mut b, chat, api, match_cwd)
+            return
+        }
+        b.choices = []
+        let rows: Vec<Vec<integrations.telegram.TgButton>> = []
+        let limit: u64 = std.num.min<u64>(10u64, projects_list.len())
+        for i in 0..limit {
+            let p: ProjectSummary = projects_list[i].clone()
+            b.choices.push(p.cwd.clone())
+            let btn: integrations.telegram.TgButton = integrations.telegram.TgButton {
+                text: p.name.clone(),
+                callback_data: integrations.bridge.new_callback(i),
+            }
+            rows.push([btn])
+        }
+        if rows.len() == 0u64 {
+            let _ = tg_send(api, chat, "No projects yet: kinoko lists the folders it has worked in.", Option.None)
+        } else {
+            let head: str = if wanted.len() == 0u64 { "Start an agent in:" } else { "No project “${integrations.telegram.escape_html(arg)}”. Start one in:".clone() }
+            let _ = tg_send(api, chat, head, Option.Some(rows))
+        }
+        return
+    }
+    if b.selected.len() == 0u64 || bridge_find_info(infos, b.selected) is .None {
+        let _ = tg_send(api, chat, "No agent selected: /agents or /new.", Option.None)
+        return
+    }
+    let selected: str = b.selected.clone()
+    let .Some(info) = bridge_find_info(infos, selected) else { return }
+    if name == "status" {
+        let title: str = match info.title.clone() { .Some(v) if v.len() > 0u64 => "\n${integrations.telegram.escape_html(v)}", _ => "" }
+        let last: str = match info.last.clone() { .Some(v) if v.len() > 0u64 => "\n\n${integrations.telegram.escape_html(v)}", _ => "" }
+        let msg: str = "<b>${integrations.telegram.escape_html(info.project)}</b> · ${integrations.bridge_text.state_word(info)}${title}${last}"
+        let _ = tg_send(api, chat, msg, Option.None)
+    } else if name == "stop" {
+        let cmd: std.json.Value = bridge_obj_with_type("abort")
+        bridge_queue(state, selected, mut cmd, "tg-${now_ms()}")
+        let _ = tg_send(api, chat, "⏹ stopping <b>${integrations.telegram.escape_html(info.project)}</b>", Option.None)
+    } else if name == "compact" || name == "models" {
+        let cmd: std.json.Value = bridge_obj_with_type("command")
+        let _ = core.jsonx.set_field(mut cmd, "name", jstr(name))
+        let _ = core.jsonx.set_field(mut cmd, "arg", jstr(arg))
+        bridge_queue(state, selected, mut cmd, "tg-${now_ms()}")
+        if name == "models" && arg.len() == 0u64 {
+            let _ = tg_send(api, chat, "Model switching sent (see terminal for the list).", Option.None)
+        } else {
+            let _ = tg_send(api, chat, "Running /${name}…", Option.None)
+        }
+    } else {
+        let _ = tg_send(api, chat, "I do not know /${integrations.telegram.escape_html(name)}.\n\n${integrations.bridge_text.HELP}", Option.None)
+    }
+}
+
+priv fn bridge_obj_with_type(kind: str) -> std.json.Value {
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("type", jstr(kind))
+    o.finish()
+}

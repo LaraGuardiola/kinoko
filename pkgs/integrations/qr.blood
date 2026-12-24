@@ -1,0 +1,444 @@
+// QR encoder (byte mode, ECC level M, versions 1..40), ported from kinoko's src/serve/qr.ts.
+// Pure logic: no host services. Provides matrix rows, terminal Unicode blocks, ASCII and SVG.
+namespace integrations.qr
+
+@derive(Copy)
+pub struct QrTooLong {}
+
+/// Flat row-major matrix: cell (x, y) is `modules[y * size + x]`.
+pub struct QrCode {
+    pub size: u64,
+    pub modules: Vec<u8>,
+}
+
+pub fn QrCode.dark(c: QrCode, x: u64, y: u64) -> bool {
+    if x >= c.size || y >= c.size { return false }
+    c.modules[y * c.size + x] != 0u8
+}
+
+priv const ECC_PER_BLOCK: [u64; 41] = [-1i64.to_u64(), 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28]
+priv const BLOCKS: [u64; 41] = [-1i64.to_u64(), 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49]
+
+priv const FORMAT_M: u64 = 0
+
+priv fn raw_modules(ver: u64) -> u64 {
+    let result: u64 = (16 * ver + 128) * ver + 64
+    if ver >= 2 {
+        let align: u64 = ver / 7 + 2
+        result -= (25 * align - 10) * align - 55
+        if ver >= 7 { result -= 36 }
+    }
+    result
+}
+
+priv fn data_codewords(ver: u64) -> u64 {
+    raw_modules(ver) / 8 - ECC_PER_BLOCK[ver] * BLOCKS[ver]
+}
+
+priv fn gf_mul(x: u64, y: u64) -> u64 {
+    let z: u64 = 0
+    loop (i: u64 = 7) {
+        z = (z << 1) ^ ((z >> 7) * 0x11d)
+        z ^= ((y >> i) & 1) * x
+        if i == 0 { break z }
+        continue(i - 1)
+    }
+}
+
+priv fn divisor(degree: u64) -> Vec<u64> {
+    let result: Vec<u64> = Vec.with_capacity(degree)
+    for i in 0..degree {
+        result.push(if i + 1 == degree { 1 } else { 0 })
+    }
+    let root: u64 = 1
+    for _ in 0..degree {
+        for j in 0..result.len() {
+            result[j] = gf_mul(result[j], root)
+            if j + 1 < result.len() {
+                result[j] = result[j] ^ result[j + 1]
+            }
+        }
+        root = gf_mul(root, 0x02)
+    }
+    result
+}
+
+priv fn remainder(data: [u64], div: [u64]) -> Vec<u64> {
+    let result: Vec<u64> = Vec.with_capacity(div.len())
+    for _ in 0..div.len() { result.push(0) }
+    for bi in 0..data.len() {
+        let b: u64 = data[bi]
+        let factor: u64 = b ^ result[0]
+        for j in 0..div.len() {
+            if j + 1 < div.len() {
+                result[j] = result[j + 1]
+            } else {
+                result[j] = 0
+            }
+        }
+        for i in 0..div.len() {
+            result[i] = result[i] ^ gf_mul(div[i], factor)
+        }
+    }
+    result
+}
+
+priv fn push_bits(mut bits: Vec<u8>, value: u64, length: u64) {
+    if length == 0 { return }
+    let i: u64 = length
+    loop {
+        let shift: u64 = i - 1
+        bits.push(((value >> shift) & 1).to_u8())
+        if shift == 0 { break }
+        i = shift
+    }
+}
+
+priv fn codewords(bytes: [u8], ver: u64) -> Vec<u64> {
+    let capacity: u64 = data_codewords(ver)
+    let bits: Vec<u8> = Vec.with_capacity(capacity * 8)
+    push_bits(mut bits, 0b0100, 4)
+    push_bits(mut bits, bytes.len, if ver <= 9 { 8 } else { 16 })
+    for i in 0..bytes.len() {
+        push_bits(mut bits, bytes[i].to_u64(), 8)
+    }
+    let room: u64 = capacity * 8 - bits.len()
+    push_bits(mut bits, 0, std.num.min<u64>(4, room))
+    let rem: u64 = (8 - (bits.len() % 8)) % 8
+    push_bits(mut bits, 0, rem)
+    let data: Vec<u64> = Vec.with_capacity(capacity)
+    let at: u64 = 0
+    loop {
+        if at >= bits.len() { break }
+        let b: u64 = 0
+        for j in 0..8 {
+            b = (b << 1) | bits[at + j].to_u64()
+        }
+        data.push(b)
+        at += 8
+    }
+    let pad: u64 = 0xec
+    while data.len() < capacity {
+        data.push(pad)
+        pad = pad ^ (0xec ^ 0x11)
+    }
+
+    let blocks: u64 = BLOCKS[ver]
+    let ecc_len: u64 = ECC_PER_BLOCK[ver]
+    let raw: u64 = raw_modules(ver) / 8
+    let short: u64 = blocks - (raw % blocks)
+    let short_len: u64 = raw / blocks
+    let div: Vec<u64> = divisor(ecc_len)
+    let all: Vec<Vec<u64>> = Vec.with_capacity(blocks)
+    let k: u64 = 0
+    for i in 0..blocks {
+        let take: u64 = short_len - ecc_len + (if i < short { 0 } else { 1 })
+        let dat: Vec<u64> = Vec.with_capacity(take + ecc_len + 1)
+        for j in 0..take { dat.push(data[k + j]) }
+        k += take
+        let ecc: Vec<u64> = remainder(dat.view_of(), div.view_of())
+        if i < short { dat.push(0) }
+        for j in 0..ecc.len() { dat.push(ecc[j]) }
+        all.push(move dat)
+    }
+    let out: Vec<u64> = Vec.with_capacity(raw)
+    let columns: u64 = all[0].len()
+    for i in 0..columns {
+        for j in 0..blocks {
+            if i == short_len - ecc_len && j < short { continue }
+            if i < all[j].len() { out.push(all[j][i]) }
+        }
+    }
+    out
+}
+
+priv fn alignment(ver: u64) -> Vec<u64> {
+    if ver == 1 { return Vec.new() }
+    let count: u64 = ver / 7 + 2
+    let step: u64 = if ver == 32 { 26 } else { ((ver * 4 + 4 + (count * 2 - 2) - 1) / (count * 2 - 2)) * 2 }
+    let result: Vec<u64> = Vec.with_capacity(count)
+    for _ in 0..count { result.push(0) }
+    result[0] = 6
+    let pos: u64 = ver * 4 + 17 - 7
+    let idx: u64 = count - 1
+    loop {
+        result[idx] = pos
+        if idx == 1 { break }
+        idx -= 1
+        pos -= step
+    }
+    result
+}
+
+priv fn mask_bit(mask: u64, x: u64, y: u64) -> bool {
+    match mask {
+        0 => (x + y) % 2 == 0,
+        1 => y % 2 == 0,
+        2 => x % 3 == 0,
+        3 => (x + y) % 3 == 0,
+        4 => (x / 3 + y / 2) % 2 == 0,
+        5 => ((x * y) % 2) + ((x * y) % 3) == 0,
+        6 => (((x * y) % 2) + ((x * y) % 3)) % 2 == 0,
+        _ => (((x + y) % 2) + ((x * y) % 3)) % 2 == 0,
+    }
+}
+
+priv struct Builder {
+    size: u64,
+    cells: Vec<u8>,
+    fixed: Vec<u8>,
+}
+
+priv fn Builder.new(size: u64) -> Builder {
+    let cells: Vec<u8> = Vec.with_capacity(size * size)
+    let fixed: Vec<u8> = Vec.with_capacity(size * size)
+    for _ in 0..size * size {
+        cells.push(0)
+        fixed.push(0)
+    }
+    Builder { size, cells, fixed }
+}
+
+priv fn Builder.set(mut b: Builder, x: i64, y: i64, dark: bool) {
+    if x < 0 || y < 0 || x.to_u64() >= b.size || y.to_u64() >= b.size { return }
+    let at: u64 = y.to_u64() * b.size + x.to_u64()
+    b.cells[at] = if dark { 1 } else { 0 }
+    b.fixed[at] = 1
+}
+
+priv fn Builder.get(b: Builder, x: u64, y: u64) -> bool {
+    if x >= b.size || y >= b.size { return false }
+    b.cells[y * b.size + x] != 0
+}
+
+priv fn Builder.draw_format(mut b: Builder, mask: u64) {
+    let data: u64 = (FORMAT_M << 3) | mask
+    let rem: u64 = data
+    for _ in 0..10 {
+        rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+    }
+    let bits: u64 = ((data << 10) | rem) ^ 0x5412
+    let size: i64 = b.size.to_i64()
+    for i in 0..=5 { b.set(8, i.to_i64(), ((bits >> i) & 1) != 0) }
+    b.set(8, 7, ((bits >> 6) & 1) != 0)
+    b.set(8, 8, ((bits >> 7) & 1) != 0)
+    b.set(7, 8, ((bits >> 8) & 1) != 0)
+    for i in 9..15 { b.set(14 - i.to_i64(), 8, ((bits >> i) & 1) != 0) }
+    for i in 0..8 { b.set(size - 1 - i.to_i64(), 8, ((bits >> i) & 1) != 0) }
+    for i in 8..15 { b.set(8, size - 15 + i.to_i64(), ((bits >> i) & 1) != 0) }
+    b.set(8, size - 8, true)
+}
+
+priv fn Builder.penalty(b: Builder) -> u64 {
+    let size: u64 = b.size
+    let score: u64 = 0
+    let dark: u64 = 0
+    for a in 0..size {
+        let run_row: u64 = 1
+        let run_col: u64 = 1
+        for bb in 1..size {
+            let r0: bool = b.cells[a * size + bb] != 0
+            let r1: bool = b.cells[a * size + bb - 1] != 0
+            run_row = if r0 == r1 { run_row + 1 } else { 1 }
+            let c0: bool = b.cells[bb * size + a] != 0
+            let c1: bool = b.cells[(bb - 1) * size + a] != 0
+            run_col = if c0 == c1 { run_col + 1 } else { 1 }
+            if run_row == 5 { score += 3 } else if run_row > 5 { score += 1 }
+            if run_col == 5 { score += 3 } else if run_col > 5 { score += 1 }
+        }
+    }
+    for y in 0..size {
+        for x in 0..size {
+            let v: bool = b.cells[y * size + x] != 0
+            if v { dark += 1 }
+            if x + 1 < size && y + 1 < size {
+                let r: bool = b.cells[y * size + x + 1] != 0
+                let d: bool = b.cells[(y + 1) * size + x] != 0
+                let dr: bool = b.cells[(y + 1) * size + x + 1] != 0
+                if v == r && v == d && v == dr { score += 3 }
+            }
+        }
+    }
+    let total: i64 = (size * size).to_i64()
+    let diff: i64 = dark.to_i64() * 20 - total * 10
+    let adiff: i64 = if diff < 0 { -diff } else { diff }
+    score + (adiff / total).to_u64() * 10
+}
+
+priv fn Builder.apply_mask(mut b: Builder, mask: u64) {
+    for y in 0..b.size {
+        for x in 0..b.size {
+            let at: u64 = y * b.size + x
+            if b.fixed[at] == 0 && mask_bit(mask, x, y) {
+                b.cells[at] = if b.cells[at] == 0 { 1 } else { 0 }
+            }
+        }
+    }
+}
+
+pub fn encode(text: str) -> QrCode fails { QrTooLong } {
+    let bytes: [u8] = text
+    let ver: u64 = 1
+    while ver < 40 && 4u64 + (if ver <= 9 { 8u64 } else { 16u64 }) + bytes.len * 8u64 > data_codewords(ver) * 8u64 {
+        ver += 1
+    }
+    if 4u64 + 16u64 + bytes.len * 8u64 > data_codewords(ver) * 8u64 {
+        fail QrTooLong {}
+    }
+    let size: u64 = ver * 4 + 17
+    let b: Builder = Builder.new(size)
+
+    for i in 0..size {
+        b.set(6, i.to_i64(), i % 2 == 0)
+        b.set(i.to_i64(), 6, i % 2 == 0)
+    }
+    let centers: [[i64; 2]; 3] = [[3, 3], [size.to_i64() - 4, 3], [3, size.to_i64() - 4]]
+    for ci in 0..3 {
+        let cx: i64 = centers[ci][0]
+        let cy: i64 = centers[ci][1]
+        for dy in -4i64..=4 {
+            for dx in -4i64..=4 {
+                let ax: i64 = if dx < 0 { -dx } else { dx }
+                let ay: i64 = if dy < 0 { -dy } else { dy }
+                let dist: i64 = if ax > ay { ax } else { ay }
+                b.set(cx + dx, cy + dy, dist != 2 && dist != 4)
+            }
+        }
+    }
+    let align: Vec<u64> = alignment(ver)
+    for ai in 0..align.len() {
+        for aj in 0..align.len() {
+            if (ai == 0 && aj == 0) || (ai == 0 && aj == align.len() - 1) || (ai == align.len() - 1 && aj == 0) { continue }
+            let ax: i64 = align[ai].to_i64()
+            let ay: i64 = align[aj].to_i64()
+            for dy in -2i64..=2 {
+                for dx in -2i64..=2 {
+                    let axd: i64 = if dx < 0 { -dx } else { dx }
+                    let ayd: i64 = if dy < 0 { -dy } else { dy }
+                    let dist: i64 = if axd > ayd { axd } else { ayd }
+                    b.set(ax + dx, ay + dy, dist != 1)
+                }
+            }
+        }
+    }
+    b.draw_format(0)
+    if ver >= 7 {
+        let rem: u64 = ver
+        for _ in 0..12 {
+            rem = (rem << 1) ^ ((rem >> 11) * 0x1f25)
+        }
+        let bits: u64 = (ver << 12) | rem
+        for i in 0..18 {
+            let dark: bool = ((bits >> i) & 1) != 0
+            let a: i64 = (size - 11 + (i % 3)).to_i64()
+            let bpos: i64 = (i / 3).to_i64()
+            b.set(a, bpos, dark)
+            b.set(bpos, a, dark)
+        }
+    }
+
+    let data: Vec<u64> = codewords(bytes, ver)
+    let mut_i: u64 = 0
+    let right: i64 = size.to_i64() - 1
+    while right >= 1 {
+        if right == 6 { right = 5 }
+        for vert in 0..size {
+            for j in 0..2 {
+                let x: i64 = right - j.to_i64()
+                let y: i64 = if ((right + 1) & 2) == 0 { (size - 1 - vert).to_i64() } else { vert.to_i64() }
+                if x >= 0 && y >= 0 && x.to_u64() < size && y.to_u64() < size {
+                    let at: u64 = y.to_u64() * size + x.to_u64()
+                    if b.fixed[at] == 0 && mut_i < data.len() * 8 {
+                        let byte: u64 = data[mut_i >> 3]
+                        b.cells[at] = ((byte >> (7 - (mut_i & 7))) & 1).to_u8()
+                        mut_i += 1
+                    }
+                }
+            }
+        }
+        right -= 2
+    }
+
+    let best: u64 = 0
+    let lowest: u64 = std.u64.MAX
+    for mask in 0..8 {
+        b.apply_mask(mask)
+        b.draw_format(mask)
+        let score: u64 = b.penalty()
+        if score < lowest {
+            lowest = score
+            best = mask
+        }
+        b.apply_mask(mask)
+    }
+    b.apply_mask(best)
+    b.draw_format(best)
+    QrCode { size, modules: b.cells }
+}
+
+/// ANSI 24-bit-style terminal QR: two rows per line in half blocks, black on white, 2-module quiet zone.
+pub fn text(code: QrCode) -> str {
+    let quiet: i64 = 2
+    let size: i64 = code.size.to_i64() + quiet * 2
+    let lines: str = ""
+    let y: i64 = 0
+    loop {
+        if y >= size { break }
+        let line: str = "\x1b[30;47m"
+        for x in 0..size {
+            let top: bool = cell_at(code, x, y, quiet)
+            let bottom: bool = y + 1 < size && cell_at(code, x, y + 1, quiet)
+            if top && bottom { line.push("█") }
+            else if top { line.push("▀") }
+            else if bottom { line.push("▄") }
+            else { line.push(" ") }
+        }
+        line.push("\x1b[0m")
+        lines.push(line)
+        y += 2
+        if y < size { lines.push("\n") }
+    }
+    lines
+}
+
+priv fn cell_at(code: QrCode, x: i64, y: i64, quiet: i64) -> bool {
+    let gx: i64 = x - quiet
+    let gy: i64 = y - quiet
+    if gx < 0 || gy < 0 { return false }
+    code.dark(gx.to_u64(), gy.to_u64())
+}
+
+/// Plain ASCII QR, two columns per module, with a 2-module quiet zone.
+pub fn ascii(code: QrCode) -> str {
+    let quiet: u64 = 2
+    let size: u64 = code.size + quiet * 2
+    let out: str = ""
+    for y in 0..size {
+        for x in 0..size {
+            let gx: i64 = x.to_i64() - quiet.to_i64()
+            let gy: i64 = y.to_i64() - quiet.to_i64()
+            let dark: bool = gx >= 0 && gy >= 0 && gx.to_u64() < code.size && gy.to_u64() < code.size && code.dark(gx.to_u64(), gy.to_u64())
+            out.push(if dark { "##" } else { "  " })
+        }
+        if y + 1 < size { out.push("\n") }
+    }
+    out
+}
+
+/// SVG with one unit per module and a 2-module quiet zone (background white, path fill black).
+pub fn svg(code: QrCode) -> str {
+    let quiet: u64 = 2
+    let size: u64 = code.size + quiet * 2
+    let out: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $size $size\" shape-rendering=\"crispEdges\"><rect width=\"$size\" height=\"$size\" fill=\"#fff\"/><path fill=\"#000\" d=\""
+    for y in 0..code.size {
+        for x in 0..code.size {
+            if code.dark(x, y) {
+                let px: u64 = x + quiet
+                let py: u64 = y + quiet
+                out.push("M$px ${py}h1v1h-1z")
+            }
+        }
+    }
+    out.push("\"/></svg>")
+    out
+}

@@ -1,0 +1,52 @@
+namespace kterm;
+
+priv fn key(name: KeyName) -> Key { Key.simple(name) }
+priv fn key_alt(name: KeyName) -> Key { Key { name, alt: true } }
+priv fn key_char_alt(ch: str) -> Key { Key { name: .Char, char: Option.Some(ch.clone()), alt: true } }
+
+priv fn idle() -> KeyContext { KeyContext { running: false, editor_empty: true } }
+priv fn running() -> KeyContext { KeyContext { running: true, editor_empty: true } }
+priv fn typing() -> KeyContext { KeyContext { running: false, editor_empty: false } }
+
+test "Enter sends/steers via editor; Alt+Enter follow-up/submit; Shift+Enter editor" {
+    assert action_for(key(.Enter), idle()) is .Editor
+    assert action_for(key(.Enter), running()) is .Editor
+    assert action_for(key_alt(.Enter), running()) is .FollowUp
+    assert action_for(key_alt(.Enter), idle()) is .Submit
+    assert action_for(key(.ShiftEnter), idle()) is .Editor
+    assert action_for(key(.ShiftEnter), running()) is .Editor
+}
+
+test "Esc aborts while running and does nothing when idle" {
+    assert action_for(key(.Escape), running()) is .Abort
+    assert action_for(key(.Escape), idle()) is .None
+    assert action_for(key(.Escape), typing()) is .None
+}
+
+test "Ctrl-C is the ladder abort, clear, quit" {
+    assert action_for(key(.CtrlC), running()) is .Abort
+    assert action_for(key(.CtrlC), typing()) is .ClearEditor
+    assert action_for(key(.CtrlC), idle()) is .Quit
+    assert action_for(key(.CtrlC), KeyContext { running: true, editor_empty: false }) is .Abort
+}
+
+test "Ctrl-D quits only on empty editor" {
+    assert action_for(key(.CtrlD), idle()) is .Quit
+    assert action_for(key(.CtrlD), typing()) is .None
+}
+
+test "Alt+Up pulls queued; plain Up goes to editor; Alt+X/C while running" {
+    assert action_for(key_alt(.Up), running()) is .PullQueued
+    assert action_for(key(.Up), idle()) is .Editor
+    assert action_for(key_char_alt("x"), running()) is .SendNow
+    assert action_for(key_char_alt("c"), running()) is .CancelQueued
+    assert action_for(key_char_alt("x"), idle()) is .Editor
+    assert action_for(key(.CtrlV), idle()) is .PasteImage
+}
+
+test "everything else goes to the editor" {
+    let names: Vec<KeyName> = [.Char, .Paste, .Backspace, .Delete, .Left, .Right, .Down, .Home, .End, .CtrlA, .CtrlE, .CtrlK, .CtrlU, .CtrlW, .CtrlP, .CtrlN, .CtrlO, .Tab, .PageUp, .PageDown]
+    for i in 0..names.len() {
+        assert action_for(key(names[i]), idle()) is .Editor
+    }
+}

@@ -1,0 +1,512 @@
+/// Pure TUI tests: marker, sprouts, glow, model check, approval, snippets, mushroom art,
+/// menu, view, tools, panel, changes parsing, backend stats, files, replay, startup, thinking.
+namespace tui
+
+test "marker keeps last note, tone and timed lifetime" {
+    let m: Marker = Marker.new()
+    assert m.peek_text(0u64) == ""
+    m.inform("copied: 3 lines", .Some(10_000u64), 1000u64)
+    assert m.peek_text(1999u64) == "copied: 3 lines"
+    assert m.peek_tone(1999u64) is .Info
+    assert m.peek_text(11_000u64) == ""
+    assert m.peek_tone(11_000u64) is .Warning
+    m.alert("Interrupted")
+    assert m.peek_tone(0u64) is .Alert
+    m.warn("no plan yet")
+    assert m.peek_text(0u64) == "no plan yet"
+    assert m.peek_tone(0u64) is .Warning
+    m.clear()
+    assert m.peek_text(0u64) == ""
+}
+
+test "sprouts sprout left to right and vanish left to right" {
+    assert sprouts(0u64) == "🍄        "
+    assert sprouts(280u64) == "🍄🍄      "
+    assert sprouts(1120u64) == "🍄🍄🍄🍄🍄"
+    assert sprouts(1400u64) == "  🍄🍄🍄🍄"
+    assert sprouts(2520u64) == "          "
+    assert sprouts(2800u64) == "🍄        "
+    let reading: CompactProgress = CompactProgress { phase: .Reading, done: 0u64, total: .Some(28_100u64) }
+    assert compacting_note(reading, 0u64).ends_with("compacting… reading ~28,100 tokens")
+    let writing: CompactProgress = CompactProgress { phase: .Writing, done: 412u64, total: .None }
+    assert compacting_note(writing, 0u64).ends_with("compacting… writing the summary · 412 tokens")
+}
+
+test "rule glow blooms on start and dissolves on stop" {
+    let g: RuleGlowState = RuleGlowState.new()
+    assert g.frame(0u64) is .None
+    g.start(1000u64)
+    let at_start: Option<RuleGlow> = g.frame(1000u64)
+    assert at_start is .None
+    assert g.frame(1100u64) is .Some(f0) && f0.mix > 0.01 && f0.mix < 0.9
+    assert g.frame(1320u64) is .Some(f1) && f1.mix > 0.99
+    g.stop(1320u64)
+    assert g.frame(1800u64) is .Some(f2) && f2.mix > 0.01 && f2.mix < 0.99
+    assert g.frame(1920u64) is .None
+    assert g.frame(2000u64) is .None
+    g.reset()
+    assert g.frame(0u64) is .None
+    let r: str = rule_segment(0u64, 4u64, .None, false)
+    assert r == "${render.ANSI_AMANITA}────${render.ANSI_RESET}"
+}
+
+test "model check names the model file and lists what is served" {
+    assert model_name("/home/u/Downloads/qwen-local-Q4_K_M.gguf") == "qwen-local-Q4_K_M"
+    assert model_name("minicpm") == "minicpm"
+    assert mismatch_note("minicpm", ["minicpm"], "h") is .None
+    assert mismatch_note("minicpm", [], "h") is .None
+    assert mismatch_note("x", ["a", "b", "c", "d", "e"], "api") is .Some(n) && n == "x is not what api serves: it serves a, b, c and 2 more. In /models, D on the right one makes it the default."
+}
+
+test "approval keys and rows: y, n, a, esc and the command shown" {
+    let k_y: kterm.Key = kterm.Key.with_char(.Char, "y", false)
+    let a: ApprovalAnswer = match approval_key(k_y) { .Some(v) => v, .None => ApprovalAnswer { allow: false, remember: false } }
+    assert a.allow && !a.remember
+    let k_a: kterm.Key = kterm.Key.with_char(.Char, "a", false)
+    let aa: ApprovalAnswer = match approval_key(k_a) { .Some(v) => v, .None => ApprovalAnswer { allow: false, remember: false } }
+    assert aa.allow && aa.remember
+    let k_n: kterm.Key = kterm.Key.with_char(.Char, "n", false)
+    let an: ApprovalAnswer = match approval_key(k_n) { .Some(v) => v, .None => ApprovalAnswer { allow: true, remember: false } }
+    assert !an.allow
+    assert approval_key(kterm.Key.simple(.Escape)) is .Some(v) && !v.allow
+    let call: core.ToolCall = core.ToolCall { id: "c", name: "bash", args: core.jsonx.parse("{\"command\":\"ls\"}") ?? std.json.Value.Null }
+    assert command_of(call.clone()) == "$ ls"
+    let view: ApprovalView = ApprovalView { id: "1", call, reason: "asks to run" }
+    let rows: Vec<str> = approval_rows(view)
+    assert rows[1].contains("asks to run")
+    assert rows[2].contains("$ ls")
+    assert rows[3].contains("y allow")
+    assert answered_note(true, .App) == "allowed from the phone"
+    assert answered_note(false, .Timeout) == "nobody answered: denied"
+    assert answered_note(true, .Tui) == ""
+}
+
+test "snippets collect code and math blocks newest first" {
+    let a: core.Message = core.Message { id: "a", role: .Assistant, content: "Here:\n```ts\nconst a = 1;\nconst b = 2;\n```\nand\n~~~\nls -la\n~~~" }
+    let u: core.Message = core.Message { id: "u", role: .User, content: "```py\nprint(1)\n```" }
+    let b: core.Message = core.Message { id: "b", role: .Assistant, content: "```diff\n-a\n+b\n```\n```\n\n```" }
+    let list: Vec<Snippet> = snippets([a, u, b])
+    assert list.len() == 3u64
+    assert list[0].lang == "diff"
+    assert list[1].lang == "" && list[1].code == "ls -la"
+    assert list[2].lang == "ts" && list[2].code == "const a = 1;\nconst b = 2;"
+    let m: core.Message = core.Message { id: "m", role: .Assistant, content: "see\n$$$$x^2$$$$\nand\n\\[\na = b\n\\]" }
+    let math: Vec<Snippet> = snippets([m])
+    assert math.len() == 2u64
+    assert math[0].lang == "math" && math[0].code == "a = b"
+    assert math[1].code == "x^2"
+}
+
+test "mushroom art per profile keeps 20 columns and distinct faces" {
+    for profile in ["", "amanita", "psilocybe", "shiitake", "morchella", "cordyceps", "mycena"] {
+        let rows: Vec<str> = mushroom_art(profile.clone())
+        assert rows.len() >= 7u64 && rows.len() <= 9u64
+        for row in rows {
+            assert render.visible_length(row) == 20u64
+        }
+    }
+    let amanita: str = std.text.join(mushroom_art("amanita"), "\n")
+    assert amanita.contains("255;196;0")
+    let psilo: str = std.text.join(mushroom_art("psilocybe"), "\n")
+    assert psilo.contains("255;122;217")
+    let cordy: str = std.text.join(mushroom_art("cordyceps"), "\n")
+    assert cordy.contains("110;231;249")
+    let unknown: str = std.text.join(mushroom_art("my-own"), "\n")
+    let plain: str = std.text.join(mushroom_art(""), "\n")
+    assert unknown == plain
+}
+
+test "menu state: arrows wrap, headers skipped, filters and page back" {
+    let m: Menu = Menu.new()
+    m.step(-1i64, 3u64, false)
+    assert m.index == 2u64
+    m.step(1i64, 3u64, false)
+    assert m.index == 0u64
+    m.step(2i64, 3u64, false)
+    m.clamp(1u64)
+    assert m.index == 0u64
+    let grouped: Vec<MenuItem> = [
+        MenuItem { name: "llama", description: "box", header: true },
+        MenuItem { name: "  a", description: "" },
+        MenuItem { name: "strata", description: "", header: true },
+        MenuItem { name: "  b", description: "" },
+    ]
+    let page: MenuPage = MenuPage.list("Models", .None)
+    page.items = grouped.clone()
+    m.open(page)
+    assert m.index == 1u64
+    m.step(1i64, grouped.len(), true)
+    assert m.index == 3u64
+    m.step(1i64, grouped.len(), true)
+    assert m.index == 1u64
+    let rows: Vec<str> = list_rows(grouped, 3u64, "", "", .None, "")
+    assert render.strip_ansi(rows[2]) == "  strata"
+    assert render.strip_ansi(rows[rows.len() - 1u64]) == "  (2/2)"
+    let tp: MenuPage = thinking_page(.Some("medium"))
+    m.open(tp)
+    assert m.index == 2u64
+    assert m.back()
+    assert m.page is .None
+    assert !m.back()
+    let filtered: Vec<MenuItem> = filter_root(root_menu_entries(), "/th")
+    assert filtered.len() == 1u64 && filtered[0].name == "thinking"
+    assert filter_root(root_menu_entries(), "/zz").len() == 0u64
+    assert profile_label(thinking_by_name("low").unwrap_or(ThinkingProfile { name: "", effort: "", budget: 0i64, description: "" }), true) == "LOW · 2048"
+    assert profile_label(thinking_by_name("low").unwrap_or(ThinkingProfile { name: "", effort: "", budget: 0i64, description: "" }), false) == "LOW"
+    assert thinking_page(.Some("low")).items[1].current
+}
+
+test "list rows show title, current mark, count and window" {
+    let items: Vec<MenuItem> = []
+    for i in 0..20u64 {
+        let mut_name: str = "item"
+        std.text.push_u64(mut mut_name, i)
+        items.push(MenuItem { name: mut_name, description: "about", key: .None, removable: false, current: false, off: false, header: false })
+    }
+    let rows: Vec<str> = list_rows(items, 15u64, "Models", "", .None, "")
+    assert rows[0].contains(ORANGE)
+    assert render.strip_ansi(rows[rows.len() - 1u64]) == "  (16/20)"
+    let plain: Vec<str> = []
+    for r in rows { plain.push(render.strip_ansi(r)) }
+    let hits: u64 = for r in plain.clone() { if r.starts_with("→") { break 1u64 } } else { 0u64 }
+    assert hits == 1u64
+    let think: MenuPage = thinking_page(.Some("low"))
+    let prows: Vec<str> = page_rows(think, 0u64, "", .None)
+    assert render.strip_ansi(prows[0]) == "Thinking"
+    let empty_page: MenuPage = MenuPage.list("Models", .None)
+    empty_page.empty = "asking…"
+    let erows: Vec<str> = page_rows(empty_page, 0u64, "", .None)
+    assert render.strip_ansi(erows[1]) == "  asking…"
+}
+
+test "view: format blocks, live region idle/editor/marker/queue/status" {
+    assert format_block(.User, "hello", .None) == "${render.ANSI_USER}hello${render.ANSI_RESET}"
+    assert format_block(.System, "Kinoko can inspect and change this project.\n  Skills: x", .Some(20u64)) == "Kinoko can inspect\nand change this\nproject.\n  Skills: x"
+    let input: RegionInput = RegionInput { viewport_rows: .Some(10u64), viewport_cols: .Some(20u64), editor_lines: [""], status: " IDLE " }
+    let reg: Region = live_region(input)
+    assert reg.lines.len() == 5u64
+    assert render.strip_ansi(reg.lines[0]) == ""
+    assert render.strip_ansi(reg.lines[1]) == "──────────────────"
+    assert reg.lines[2] == "${render.ANSI_INVERSE} ${render.ANSI_RESET}"
+    assert render.strip_ansi(reg.lines[4]) == " IDLE "
+    assert reg.row == 2u64
+    let input2: RegionInput = RegionInput { editor_lines: ["abc"], editor_col: 1u64, viewport_rows: .Some(10u64), viewport_cols: .Some(20u64) }
+    let reg2: Region = live_region(input2)
+    assert reg2.lines[2] == "a${render.ANSI_INVERSE}b${render.ANSI_RESET}c"
+    let input3: RegionInput = RegionInput { place: "~/p (master)", viewport_rows: .Some(10u64), viewport_cols: .Some(40u64), editor_lines: [""], status: "S" }
+    let reg3: Region = live_region(input3)
+    assert reg3.lines[reg3.lines.len() - 2u64] == "${render.ANSI_CREAM}~/p${render.ANSI_RESET} ${render.ANSI_AMANITA}(master)${render.ANSI_RESET}"
+    let input4: RegionInput = RegionInput { marker: "Interrupted", marker_alert: true, open: .Some(OpenBlock { kind: .Assistant, text: "partial", gap: false }), viewport_rows: .Some(10u64), viewport_cols: .Some(40u64), editor_lines: [""] }
+    let reg4: Region = live_region(input4)
+    assert reg4.lines[0] == "partial"
+    assert reg4.lines[1] == ""
+    assert reg4.lines[2] == "${render.ANSI_AMANITA}Interrupted${render.ANSI_RESET}"
+    let queued: RegionInput = RegionInput { queued: [QueuedView { kind: .Steer, text: "use rg" }], viewport_rows: .Some(10u64), viewport_cols: .Some(60u64), editor_lines: [""] }
+    let rq: Region = live_region(queued)
+    assert render.strip_ansi(rq.lines[1]).contains("alt+x send now")
+    assert render.strip_ansi(rq.lines[2]) == "[steer] use rg"
+    let multi: RegionInput = RegionInput { queued: [QueuedView { kind: .FollowUp, text: "line1\nline2\nline3" }], viewport_rows: .Some(10u64), viewport_cols: .Some(80u64), editor_lines: [""] }
+    let rm: Region = live_region(multi)
+    assert render.strip_ansi(rm.lines[2]) == "[follow-up] line1 …"
+}
+
+test "status line shows model, usage, cache, cost and backend speed" {
+    let toks: Tokens = Tokens { context: 1240u64, input: 1200u64, cache_read: 300u64, output: 40u64 }
+    let line: str = format_status_line(false, "/home/u/qwen-local-Q4_K_M.gguf", toks, 1000u64, 0.0, .None)
+    assert line.starts_with("IDLE")
+    assert line.contains("qwen-local-Q4_K_M")
+    assert line.contains("1,240/1,000 tok 124%")
+    assert line.contains("↑ 1,200 ↓ 40")
+    assert line.contains("cache 25%")
+    assert format_status_line(false, "m", toks, 1000u64, 0.0, .Some(BackendStats { tok_s: .Some(42.24), live: true })).contains("🍄 42.2 tok/s")
+    assert format_status_line(false, "m", toks, 1000u64, 0.0, .Some(BackendStats { tok_s: .Some(42.24), live: false })).contains("~ 42.2 tok/s")
+    assert !format_status_line(false, "m", toks, 1000u64, 0.0, .Some(BackendStats { tok_s: .None, live: false })).contains("tok/s")
+}
+
+test "tools: summary, failure, pulse and blocks" {
+    assert tool_summary("read", core.jsonx.parse("{\"path\":\"src/x.ts\"}") ?? std.json.Value.Null, true) == "src/x.ts"
+    assert tool_summary("bash", core.jsonx.parse("{\"cmd\":\"ls -la\"}") ?? std.json.Value.Null, true) == "ls -la"
+    assert tool_summary("search", core.jsonx.parse("{\"pattern\":\"x\",\"path\":\"src\"}") ?? std.json.Value.Null, true) == "x in src"
+    assert tool_failed("ERROR: nope")
+    assert tool_failed("oops\n[exit code 1]")
+    assert !tool_failed("all good")
+    assert pulse_level(0u64) == 0.0
+    assert pulse_level(99u64) == 0.0
+    assert pulse_level(600u64) == 1.0
+    assert pulse_level(300u64) == 0.5
+    assert pulse_level(1200u64) == 0.0
+    assert pulse_dot(0.0) == "\u{1b}[38;2;70;58;22m"
+    assert pulse_dot(1.0) == "\u{1b}[38;2;255;215;95m"
+    let tool: ToolView = ToolView { name: "bash", args: "ls", output: "one\ntwo\nthree\nfour", aborted: false }
+    let folded: str = tool_block(tool.clone(), false, 80u64)
+    assert render.strip_ansi(folded.clone()).contains("● bash")
+    assert folded.contains("… 1 more lines (click to expand)")
+    let whole: str = tool_block(tool.clone(), true, 80u64)
+    assert whole.contains("four")
+    assert !whole.contains("click to expand")
+    let aborted: str = tool_block(ToolView { name: "bash", args: "", output: "", aborted: true }, false, 80u64)
+    assert aborted.contains("aborted")
+    let err: str = error_block("HTTP 500: bad", 80u64)
+    assert err.contains("\u{1b}[48;2;50;30;36m")
+    assert err.contains("Stopped")
+    assert lang_of_path("src/a.MD") == "md"
+    assert lang_of_path("Dockerfile") == "dockerfile"
+}
+
+test "panel: layout, wide threshold, short paths and unfolding" {
+    assert wide_enough(180u64, .Some(0.7))
+    assert !wide_enough(180u64, .Some(0.5))
+    assert wide_enough(150u64, .None)
+    assert !wide_enough(120u64, .None)
+    assert !wide_enough(90u64, .Some(1.0))
+    assert panel_width(100u64) == 36u64
+    assert panel_width(180u64) == 49u64
+    assert panel_width(300u64) == 60u64
+    let plan_todos: Vec<Todo> = [
+        Todo { text: "read the loop", status: .Done },
+        Todo { text: "draw the panel", status: .InProgress },
+        Todo { text: "tests", status: .Pending },
+    ]
+    let changes: Vec<FileChange> = [
+        FileChange { path: "src/tui/app.ts", added: 48u64, removed: 12u64 },
+        FileChange { path: "src/tui/panel.ts", added: 214u64, removed: 0u64, fresh: true },
+        FileChange { path: "logo.png", added: 0u64, removed: 0u64, binary: true },
+    ]
+    let facts: PanelFacts = PanelFacts { todos: plan_todos, changes: .Some(changes), head: .None }
+    let rows: Vec<str> = panel_rows(facts, 40u64, 12u64, PlanView {})
+    assert rows.len() == 12u64
+    for row in rows {
+        assert render.visible_length(row) == 40u64
+        assert row.starts_with(PANEL_BG)
+    }
+    let text: Vec<str> = []
+    for r in rows { text.push(std.text.trim_end(render.strip_ansi(r))) }
+    assert text[1] == " Plan                               1/3"
+    assert text[3] == " ✓ read the loop"
+    assert text[4] == " ● draw the panel"
+    assert text[7] == " Changes               3 files +262 −12"
+    assert text[8].contains("src/tui/app.ts")
+    assert text[9].contains("new +214")
+    assert text[10].contains("bin")
+    let none: Vec<str> = panel_rows(PanelFacts { todos: [], changes: .None, head: .None }, 36u64, 7u64, PlanView {})
+    assert std.text.trim(render.strip_ansi(none[2])) == "no plan yet"
+    assert std.text.trim(render.strip_ansi(none[4])) == "Changes"
+    assert std.text.trim(render.strip_ansi(none[5])) == "not a git repository"
+    assert split_room(3u64, 4u64, 10u64) == (3u64, 4u64)
+    assert split_room(2u64, 20u64, 10u64) == (2u64, 8u64)
+    assert split_room(20u64, 2u64, 10u64) == (8u64, 2u64)
+    assert split_room(20u64, 20u64, 10u64) == (5u64, 5u64)
+    assert short_path("src/tui/app.ts", 20u64) == "src/tui/app.ts"
+    assert short_path("src/very/deep/dir/app.ts", 16u64) == "…/dir/app.ts"
+    assert short_path("src/a-very-long-file-name.ts", 12u64) == "…ile-name.ts"
+    let long_todos: Vec<Todo> = []
+    for i in 0..12u64 {
+        let mut_text: str = "step "
+        std.text.push_u64(mut mut_text, i + 1u64)
+        long_todos.push(Todo { text: mut_text, status: if i < 5u64 { .Done } else if i == 5u64 { .InProgress } else { .Pending } })
+    }
+    let lf: PanelFacts = PanelFacts { todos: long_todos.clone(), changes: .Some([FileChange { path: "a.ts", added: 1u64, removed: 0u64 }]), head: .Some("abc1234") }
+    let top: Vec<str> = panel_rows(lf.clone(), 40u64, 12u64, PlanView { expanded: true, scroll: 0u64 })
+    assert render.strip_ansi(top[1]).contains("↑↓ scroll · ctrl+o fold")
+    assert render.strip_ansi(top[3]).contains("✓ step 1")
+    assert render.strip_ansi(top[8]).contains("↓ 7 more tasks")
+    assert max_scroll(long_todos.clone(), 40u64, 12u64) == 7u64
+    let mid: Vec<str> = panel_rows(lf, 40u64, 12u64, PlanView { expanded: true, scroll: 4u64 })
+    assert render.strip_ansi(mid[3]).contains("↑ 4 earlier tasks")
+}
+
+test "working tree numstat parser" {
+    let got: Vec<FileChange> = parse_numstat("12\t3\tsrc/a.ts\n-\t-\timg.png\n1\t0\tmy file.md\n\n")
+    assert got.len() == 3u64
+    assert got[0].path == "src/a.ts" && got[0].added == 12u64 && got[0].removed == 3u64
+    assert got[1].path == "img.png" && got[1].binary
+    assert got[2].path == "my file.md" && got[2].added == 1u64
+}
+
+test "backend stats: prometheus, strata json, counter deltas and watcher" {
+    let ds: Option<f64> = delta_speed(100.0, 1000u64, 350.0, 6000u64)
+    assert match ds { .Some(v) => v == 50.0, .None => false }
+    assert delta_speed(350.0, 6000u64, 350.0, 11000u64) is .None
+    let prom_opt: Option<BackendStats> = parse_prometheus("llamacpp:predicted_tokens_total 250\nllamacpp:predicted_tokens_seconds 52.3\n", 500u64)
+    let prom: BackendStats = match prom_opt { .Some(p) => p, .None => BackendStats {} }
+    assert prom.total == .Some(250.0)
+    assert prom.tok_s == .Some(52.3)
+    let vllm_opt: Option<BackendStats> = parse_prometheus("vllm:generation_tokens_total{model_name=\"m\"} 100\n", 1u64)
+    let vllm: BackendStats = match vllm_opt { .Some(v) => v, .None => BackendStats {} }
+    assert vllm.total == .Some(100.0)
+    let json_opt: Option<BackendStats> = parse_strata_json("{\"live\":{\"tok_s\":50.4,\"tok_s_mean\":null},\"requests\":[{\"decode_tok_s\":49.1}]}")
+    let js: BackendStats = match json_opt { .Some(j) => j, .None => BackendStats {} }
+    assert js.tok_s == .Some(50.4)
+    assert js.live
+    let idle_opt: Option<BackendStats> = parse_strata_json("{\"live\":{\"tok_s\":null,\"tok_s_mean\":44.2},\"requests\":[]}")
+    let idle: BackendStats = match idle_opt { .Some(i) => i, .None => BackendStats {} }
+    assert idle.tok_s == .Some(44.2)
+    assert !idle.live
+    let last_opt: Option<BackendStats> = parse_strata_json("{\"live\":{\"tok_s\":null,\"tok_s_mean\":null},\"requests\":[{\"decode_tok_s\":48.7}]}")
+    let last: BackendStats = match last_opt { .Some(l) => l, .None => BackendStats {} }
+    assert last.tok_s == .Some(48.7)
+    assert !last.live
+    let w: BackendWatcher = BackendWatcher.new()
+    let first_opt: Option<BackendStats> = w.apply(.Some(BackendStats { tok_s: .Some(52.3), live: true, total: .Some(100.0), at: .Some(1000u64) }))
+    let first: BackendStats = match first_opt { .Some(f) => f, .None => BackendStats {} }
+    assert !first.live
+    let second_opt: Option<BackendStats> = w.apply(.Some(BackendStats { tok_s: .Some(52.3), live: true, total: .Some(350.0), at: .Some(6000u64) }))
+    let second: BackendStats = match second_opt { .Some(s) => s, .None => BackendStats {} }
+    assert second.live
+    assert second.tok_s == .Some(50.0)
+    let idle2_opt: Option<BackendStats> = w.apply(.Some(BackendStats { tok_s: .Some(52.3), live: true, total: .Some(350.0), at: .Some(11000u64) }))
+    let idle2: BackendStats = match idle2_opt { .Some(i) => i, .None => BackendStats {} }
+    assert !idle2.live
+    assert idle2.tok_s == .Some(50.0)
+    assert w.apply(.None) is .None
+}
+
+test "files: @ query, split, narrow, picker state and completion" {
+    assert at_query("@", 1u64) is .Some(q) && q.start == 0u64 && q.query == ""
+    assert at_query("look at @src/tu", 15u64) is .Some(q) && q.start == 8u64 && q.query == "src/tu"
+    assert at_query("look at @src/tu and", 19u64) is .None
+    assert at_query("mail me@host", 12u64) is .None
+    let sq: SplitQuery = split_query("src/tu")
+    assert sq.dir == "src/" && sq.prefix == "tu"
+    let sq2: SplitQuery = split_query("REA")
+    assert sq2.dir == "." && sq2.prefix == "REA"
+    let entries: Vec<FileEntry> = [
+        FileEntry { name: "main.ts", dir: false },
+        FileEntry { name: "domain", dir: true },
+        FileEntry { name: "manual.md", dir: false },
+        FileEntry { name: "maps", dir: true },
+        FileEntry { name: ".mailrc", dir: false },
+    ]
+    let narrowed: Vec<FileEntry> = narrow(entries.clone(), "ma")
+    assert narrowed.len() == 4u64
+    assert narrowed[0].name == "maps" && narrowed[1].name == "main.ts" && narrowed[2].name == "manual.md" && narrowed[3].name == "domain"
+    assert narrow(entries, ".ma").len() == 1u64 && narrow(entries, ".ma")[0].name == ".mailrc"
+    let p: FilePicker = FilePicker.new()
+    p.sync("see @", 5u64)
+    assert p.open()
+    assert p.visible_entries() is .None
+    p.set_entries([FileEntry { name: "src", dir: true }, FileEntry { name: "README.md", dir: false }])
+    assert p.accept() is .Some(e) && e.start == 4u64 && e.end == 5u64 && e.text == "@src/"
+    p.sync("see @src/", 9u64)
+    p.set_entries([FileEntry { name: "app.ts", dir: false }])
+    assert p.where_dir == "src/"
+    assert p.accept() is .Some(e2) && e2.text == "@src/app.ts "
+    p.sync("see @src/app.ts ", 16u64)
+    assert !p.open()
+    p.sync("@", 1u64)
+    p.dismiss()
+    assert !p.open()
+    p.sync("@R", 2u64)
+    assert !p.open()
+    p.sync("", 0u64)
+    p.sync("@", 1u64)
+    assert p.open()
+}
+
+test "replay blocks: user, answer, tools in order; no thinking, no nudges" {
+    provide { render.FenceHooks.None } {
+        let history: Vec<core.Message> = [
+            core.Message { id: "s", role: .User, content: "<compacted_summary>\nObjective: x\n</compacted_summary>" },
+            core.Message { id: "u", role: .User, content: "make the game" },
+            core.Message { id: "a", role: .Assistant, content: "On it.", thinking: .Some("private"), tool_calls: [core.ToolCall { id: "c", name: "write", args: core.jsonx.parse("{\"path\":\"a.ts\",\"content\":\"x\"}") ?? std.json.Value.Null }] },
+            core.Message { id: "t", role: .Tool, tool_call_id: .Some("c"), content: "wrote 1 lines (1 chars) to a.ts", code: .Some("const a = 1;\nconst b = 2;") },
+            core.Message { id: "n", role: .User, content: "[kinoko] Your last reply hit the output token limit" },
+            core.Message { id: "a2", role: .Assistant, content: "Done." },
+        ]
+        let blocks: Vec<ReplayBlock> = replay_blocks(history, 60u64, [])
+        assert blocks.len() == 5u64
+        assert blocks[0].kind is .System
+        assert blocks[1].kind is .User && render.strip_ansi(blocks[1].text) == "make the game"
+        assert blocks[2].kind is .Assistant
+        assert blocks[3].kind is .Tool
+        let t3: str = render.strip_ansi(blocks[3].text)
+        assert t3.contains("write a.ts")
+        assert t3.contains("const a = 1;")
+        assert blocks[4].kind is .Assistant
+        let all: str = ""
+        for b in blocks.clone() { all.push(render.strip_ansi(b.text)); all.push("\n") }
+        assert !all.contains("private")
+        assert !all.contains("[kinoko]")
+        let long: str = "l0\nl1\nl2\nl3\nl4\nl5\nl6\nl7\nl8"
+        let msgs: Vec<core.Message> = [
+            core.Message { id: "a", role: .Assistant, content: "", tool_calls: [core.ToolCall { id: "one", name: "bash", args: core.jsonx.parse("{\"command\":\"ls\"}") ?? std.json.Value.Null }] },
+            core.Message { id: "t1", role: .Tool, tool_call_id: .Some("one"), content: long },
+        ]
+        let folded: Vec<ReplayBlock> = replay_blocks(msgs.clone(), 60u64, [])
+        assert render.strip_ansi(folded[0].text).contains("more lines (click to expand)")
+        let whole_blocks: Vec<ReplayBlock> = replay_blocks(msgs, 60u64, ["one"])
+        assert !render.strip_ansi(whole_blocks[0].text).contains("click to expand")
+    }
+}
+
+test "todos parse and latest list in history" {
+    let args: std.json.Value = core.jsonx.parse("{\"items\":[{\"text\":\"one\",\"status\":\"done\"},{\"text\":\"two\",\"status\":\"in_progress\"}]}") ?? std.json.Value.Null
+    let todos: Vec<Todo> = match todos_of(args.clone()) { .Some(v) => v, .None => [] }
+    assert todos.len() == 2u64 && todos[0].status is .Done && todos[1].text == "two"
+    assert todos_of(core.jsonx.parse("{\"items\":[]}") ?? std.json.Value.Null) is .None
+    let msgs: Vec<core.Message> = [
+        core.Message { id: "a", role: .Assistant, content: "", tool_calls: [core.ToolCall { id: "c1", name: TODO_TOOL.clone(), args }] },
+        core.Message { id: "t", role: .Tool, tool_call_id: .Some("c1"), content: "ERROR: bad" },
+    ]
+    assert latest_todos(msgs).len() == 0u64
+}
+
+test "startup capabilities rewrite and farewell" {
+    let panel: str = "kinoko\n\n[Capabilities]\n  Profile: x\n  Skills: a\n\nhello"
+    let fresh: str = "kinoko\n\n[Capabilities]\n  Profile: y\n  Skills: b\n\nhello"
+    let got: str = with_capabilities(panel, fresh)
+    assert got.contains("Profile: y") && got.contains("Skills: b") && got.ends_with("hello")
+    assert farewell("abc", false, false).contains("kinoko --session abc")
+    assert farewell("abc", true, false) == ""
+}
+
+test "thinking level chooses profile and builds note" {
+    let t: ThinkingLevel = ThinkingLevel.new("LOW · 2048", .Some("low"), true)
+    let chosen: Option<(Option<str>, Option<i64>, str)> = t.choose_by_name("off")
+    let c: (Option<str>, Option<i64>, str) = match chosen { .Some(v) => v, .None => (.None, .None, "") }
+    assert c.0 == .Some("off")
+    assert c.1 == .Some(0i64)
+    assert c.2.contains("OFF")
+    assert t.label == "OFF"
+    assert t.choose_by_name("nope") is .None
+}
+
+test "models menus: endpoint normalization, grouping and choices" {
+    assert endpoint_of(" 127.0.0.1:8080/v1/ ") is .Some(v) && v == "http://127.0.0.1:8080/v1"
+    assert endpoint_of("https://api.example.com/v1") is .Some(v) && v == "https://api.example.com/v1"
+    assert endpoint_of("  ") is .None
+    assert host_of("http://127.0.0.1:8080/v1") == "127.0.0.1:8080"
+    let saved: Vec<core.SavedModel> = [
+        core.SavedModel { model: "qwen", base_url: "http://local:8081/v1", api_key: "", provider: .None, context_window: .None, label: .Some("strata"), created: 0i64, rotated_at: .None },
+        core.SavedModel { model: "/models/vision-Q4_K_M.gguf", base_url: "http://box:8085/v1", api_key: "k", provider: .None, context_window: .Some(4096u64), label: .Some("llama.cpp"), created: 0i64, rotated_at: .None },
+        core.SavedModel { model: "old", base_url: "http://box:8085/v1", api_key: "k", provider: .None, context_window: .None, label: .None, created: 0i64, rotated_at: .None },
+    ]
+    let served: Vec<ServedGroup> = [
+        ServedGroup { base_url: "http://local:8081/v1", items: [Served { id: "qwen", context_window: .None }] },
+        ServedGroup { base_url: "http://box:8085/v1", items: [Served { id: "/models/vision-Q4_K_M.gguf", context_window: .Some(65536u64) }, Served { id: "small", context_window: .None }] },
+    ]
+    let view: ModelsView = ModelsView { model: "qwen", endpoint: "http://local:8081/v1", served, loading: false, saved, can_add: true, fixed_base: "", fixed_model: "", can_default: false }
+    let page: MenuPage = models_page(view.clone(), false)
+    assert page.title == "Models"
+    assert page.items.len() == 7u64
+    assert page.items[0].name == "llama.cpp" && page.items[0].header
+    assert page.items[1].name == "  vision-Q4_K_M" && !page.items[1].header
+    assert page.items[2].name == "  small"
+    assert page.items[3].name == "  old"
+    assert page.items[4].name == "strata" && page.items[4].header
+    assert page.items[5].name == "  qwen" && page.items[5].current
+    assert page.items[6].name == "+ add provider"
+    let i1: MenuItem = page.items[1].clone()
+    let i2: MenuItem = page.items[2].clone()
+    let k1: str = i1.key.unwrap_or("")
+    let k2: str = i2.key.unwrap_or("")
+    let picked: Option<core.SavedModel> = model_choice_of_key(view.clone(), k1)
+    let pe: core.SavedModel = match picked { .Some(e) => e, .None => core.SavedModel { model: "", base_url: "", api_key: "", provider: .None, context_window: .None, label: .None, created: 0i64, rotated_at: .None } }
+    assert pe.context_window == .Some(4096u64)
+    let small: Option<core.SavedModel> = model_choice_of_key(view, k2)
+    let se: core.SavedModel = match small { .Some(e) => e, .None => core.SavedModel { model: "", base_url: "", api_key: "", provider: .None, context_window: .None, label: .None, created: 0i64, rotated_at: .None } }
+    assert se.api_key == "k" && se.context_window is .None
+    let loading: MenuPage = models_page(ModelsView { model: "m", endpoint: "http://a:1/v1", served: [], loading: true, saved: [core.SavedModel { model: "m", base_url: "http://a:1/v1", api_key: "", provider: .None, context_window: .None, label: .None, created: 0i64, rotated_at: .None }], can_add: false, fixed_base: "", fixed_model: "", can_default: false }, false)
+    assert loading.title == "Models (asking the providers…)"
+    assert loading.items[0].name == "a:1"
+}

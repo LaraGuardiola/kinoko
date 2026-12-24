@@ -1,0 +1,132 @@
+/// Loop guards: cheap incremental checks that tell when the model is stuck (guard.ts).
+namespace agent
+
+pub const REPEAT_LINES: u64 = 8
+pub const MIN_LINE: u64 = 24
+pub const REPEAT_RUN: u64 = 12
+pub const WARN_CALLS: u64 = 3
+pub const STOP_CALLS: u64 = 10
+pub const MAX_NUDGES: u64 = 3
+
+pub const NUDGE_LENGTH: str = "[kinoko] Your last reply hit the output token limit before you acted, so it was cut off. Do not restart your reasoning: continue from where it stopped and make the next tool call now. Do not draft whole files in your thinking; write large files in several smaller steps."
+pub const NUDGE_EMPTY: str = "[kinoko] Your last reply had no answer and no tool call (a tool call written inside your thinking does not run). Close your thinking, then either make the tool call or say that the task is done."
+pub const NUDGE_REPEAT: str = "[kinoko] Your last reply was cut because you kept repeating the same lines. Stop deliberating: pick one approach and make the next tool call now."
+
+pub const STOPPED_FOR_STEER: str = "ERROR: stopped: the user sent a message, read it next"
+pub const NOT_RUN_FOR_STEER: str = "ERROR: not run: the user sent a message first, read it next"
+
+pub struct RepeatGuard {
+    partial: str = "",
+    counts: Map<str, u64> = Map.new<str, u64>(),
+    last: str = "",
+    run: u64 = 0,
+}
+
+pub fn RepeatGuard.new() -> RepeatGuard {
+    RepeatGuard {}
+}
+
+/// Feeds a delta; returns true when the reply is looping.
+pub fn RepeatGuard.push(mut g: RepeatGuard, delta: str) -> bool {
+    let combined: str = "${g.partial}${delta}"
+    let parts: Vec<str> = combined.split("\n")
+    let n: u64 = parts.len()
+    let new_partial: str = if n > 0u64 {
+        parts[n - 1u64].clone()
+    } else {
+        ""
+    }
+    g.partial = new_partial
+    let complete: u64 = if n > 0u64 { n - 1u64 } else { 0u64 }
+    for i in 0..complete {
+        let line: str = parts[i].trim()
+        if line.len() == 0u64 { continue }
+        let next_run: u64 = if line == g.last { g.run + 1u64 } else { 1u64 }
+        g.run = next_run
+        g.last = line.clone()
+        if g.run >= REPEAT_RUN { return true }
+        if line.len() < MIN_LINE { continue }
+        let prev: u64 = g.counts.lookup(line.clone()) ?? 0u64
+        let count: u64 = prev + 1u64
+        let _ = g.counts.insert(line.clone(), count)
+        if count >= REPEAT_LINES { return true }
+    }
+    false
+}
+
+pub struct FailureState {
+    pub name: str = "",
+    pub output: str = "",
+    pub count: u64 = 0,
+}
+
+pub struct CallGuard {
+    last: Map<str, (str, u64)> = Map.new<str, (str, u64)>(),
+    failure: FailureState = FailureState {},
+}
+
+pub fn CallGuard.new() -> CallGuard {
+    CallGuard {}
+}
+
+pub fn is_failure_output(output: str) -> bool {
+    let lower: str = std.text.lower(output)
+    output.starts_with("ERROR:") || lower.contains("error") || has_exit_code(output)
+}
+
+priv fn has_exit_code(text: str) -> bool {
+    let lower: str = std.text.lower(text)
+    let key: str = "[exit code "
+    let at: Option<u64> = try {
+        .Some(std.text.find(lower, key)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let .Some(start) = at else { return false }
+    let i: u64 = start + key.len()
+    if i >= lower.len() { return false }
+    let b: u8 = lower.byte(i)
+    b >= 48u8 && b <= 57u8
+}
+
+/// Records a finished call; returns how many calls of this tool in a row failed with this exact
+/// output, whatever their arguments.
+pub fn CallGuard.failures(mut g: CallGuard, call: core.ToolCall, output: str) -> u64 {
+    if !is_failure_output(output) {
+        g.failure = FailureState {}
+        return 0u64
+    }
+    let count: u64 = if g.failure.name == call.name && g.failure.output == output {
+        g.failure.count + 1u64
+    } else {
+        1u64
+    }
+    g.failure = FailureState { name: call.name.clone(), output: output.clone(), count }
+    count
+}
+
+/// Records a finished call; returns how many times in a row it produced this same output.
+pub fn CallGuard.record(mut g: CallGuard, call: core.ToolCall, output: str) -> u64 {
+    let key: str = "${call.name}\u{0}${core.jsonx.stringify(call.args)}"
+    let count: u64 = match g.last.lookup(key.clone()) {
+        .Some(prev) => {
+            let (prev_out, prev_count): (str, u64) = prev
+            if prev_out == output { prev_count + 1u64 } else { 1u64 }
+        },
+        .None => 1u64,
+    }
+    let _ = g.last.insert(key, (output.clone(), count))
+    count
+}
+
+pub fn same_error_note(count: u64) -> str {
+    "\n\n[kinoko] The last ${count} calls failed with this exact same output, although you changed the arguments. What you are changing is not the cause: re-read the error message itself (paths, names)."
+}
+
+pub fn repeat_note(count: u64, changes_files: bool) -> str {
+    if changes_files {
+        "\n\n[kinoko] You sent this exact call ${count} times, with byte-identical arguments. Its effect is already in place: the file holds exactly this content. If it still has bugs, the arguments must change."
+    } else {
+        "\n\n[kinoko] You have made this exact call ${count} times and got this exact result every time. Repeating it will not change anything: try a different approach."
+    }
+}

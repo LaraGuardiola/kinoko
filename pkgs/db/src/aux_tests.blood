@@ -1,0 +1,49 @@
+namespace kinoko_db
+
+test "stats, kv, audit, vacuum, checkpoint and encrypted backup on TempDir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("kinoko-blood-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.r#test.TempDir.path(dir)
+        let db_path: str = std.path.join(home, "kinoko.kdb")
+        let backup_path: str = std.path.join(home, "nested/backup.kdb")
+
+        provide { Open(db_path, DbOpenOptions { mode: .PrivatePq, home: home.clone() }) } {
+            apply_schema(1_700_000_000_000)?
+            let _ = create_session(CreateSessionInput { id: "s1", cwd: "/work/demo", model: "local/llama", created_at: 100i64 })?
+            let _ = append_message("s1", MessageInput { id: "m1", role: "user", content: "hello backup" }, .None, 110i64)?
+            let _ = memory_save(MemoryInput { id: "mem1", kind: "fact", title: "Note", content: "remember the milk" }, 120i64)?
+            let _ = kv_set("theme", "\"dark\"", "config", 130i64)?
+            assert kv_get("theme", "config")? == .Some("\"dark\"")
+            let _ = log_tool_audit(ToolAuditInput { tool_name: "bash", args_json: "{\"cmd\":\"ls\"}", duration_ms: 12i64, created_at: .Some(140i64) })?
+            assert kv_delete("theme", "config")?
+            assert kv_get("theme", "config")?.is_none()
+        }
+
+        provide { Open(db_path, DbOpenOptions { mode: .PrivatePq, home: home.clone() }) } {
+            vacuum()?
+            checkpoint()?
+            close_checkpoint()?
+            let s = stats(db_path)?
+            assert s.schema_version == SCHEMA_VERSION
+            assert s.encrypted
+            assert s.cipher == "AES-256-GCM"
+            assert s.key_mode == "X25519-ML-KEM-768"
+            assert s.pq_algorithm == "X25519-ML-KEM-768"
+            assert s.counts.sessions == 1i64
+            assert s.counts.messages == 1i64
+            assert s.counts.memories == 1i64
+            assert s.counts.tool_audit == 1i64
+            assert s.counts.kv_store == 0i64
+            let copied = backup(db_path, backup_path)?
+            assert copied > 0u64
+            let raw: Vec<u8> = std.sys.Fs.read(backup_path)?
+            assert raw[0..4] == b"KBDB"
+        }
+
+        provide { Open(backup_path, DbOpenOptions { mode: .PrivatePq, home: home.clone() }) } {
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM messages WHERE content = 'hello backup'", [])? == 1i64
+            assert sql.scalar<str>("SELECT content FROM memories WHERE id = 'mem1'", [])? == "remember the milk"
+        }
+    }
+}

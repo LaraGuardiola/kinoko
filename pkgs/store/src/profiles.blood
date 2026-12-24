@@ -1,0 +1,381 @@
+/// Profiles: named sets of extensions/skills/thinking/approvals in ~/.kinoko/profiles.json,
+/// with the active profile remembered in ~/.kinoko/profile.json.
+namespace store.profiles;
+
+priv fn list_to_json(list: store.ProfileList) -> std.json.Value {
+    match list {
+        store.ProfileList.All => core.jsonx.str_value("*"),
+        store.ProfileList.Names(names) => core.string_array(names),
+    }
+}
+
+priv fn names_from_json(v: std.json.Value) -> Option<Vec<str>> {
+    match core.jsonx.array_elems(v) {
+        .Some(elems) => {
+            let out: Vec<str> = Vec.with_capacity(elems.len())
+            for el in elems {
+                if el.as_str() is .Some(s) { out.push(s) }
+            }
+            .Some(out)
+        },
+        .None => .None,
+    }
+}
+
+priv fn list_from_json(v: std.json.Value) -> Option<store.ProfileList> {
+    if v.as_str() is .Some(s) && s == "*" { return .Some(store.ProfileList.All) }
+    match names_from_json(v) {
+        .Some(names) => .Some(store.ProfileList.Names(names)),
+        .None => .None,
+    }
+}
+
+pub fn profile_to_json(p: store.Profile) -> std.json.Value {
+    let b: std.json.ObjectBuilder = core.jsonx.builder()
+    b.push("name", core.jsonx.str_value(p.name))
+    b.push("title", core.jsonx.str_value(p.title))
+    b.push("description", core.jsonx.str_value(p.description))
+    b.push("extensions", list_to_json(p.extensions))
+    b.push("skills", list_to_json(p.skills))
+    if p.except is .Some(xs) { b.push("except", core.string_array(xs)) }
+    if p.thinking is .Some(t) { b.push("thinking", core.jsonx.str_value(t)) }
+    if p.approvals is .Some(a) { b.push("approvals", core.jsonx.str_value(a)) }
+    b.finish()
+}
+
+priv fn overlay_profile(base: store.Profile, raw: std.json.Value) -> store.Profile {
+    let out: store.Profile = base.clone()
+    if core.jsonx.object_get_str(raw, "title") is .Some(v) { out.title = v }
+    if core.jsonx.object_get_str(raw, "description") is .Some(v) { out.description = v }
+    if core.jsonx.object_get(raw, "extensions") is .Some(v) {
+        if list_from_json(v) is .Some(l) { out.extensions = l }
+    }
+    if core.jsonx.object_get(raw, "skills") is .Some(v) {
+        if list_from_json(v) is .Some(l) { out.skills = l }
+    }
+    if core.jsonx.object_get(raw, "except") is .Some(v) {
+        if names_from_json(v) is .Some(xs) { out.except = .Some(xs) }
+    }
+    if core.jsonx.object_get_str(raw, "thinking") is .Some(v) { out.thinking = .Some(v) }
+    if core.jsonx.object_get_str(raw, "approvals") is .Some(v) { out.approvals = .Some(v) }
+    out
+}
+
+/// The built-in profiles, mirroring profiles.ts.
+pub fn builtin_profiles() -> Vec<store.Profile> {
+    let out: Vec<store.Profile> = Vec.new<store.Profile>()
+    out.push(store.Profile {
+        name: "amanita",
+        title: "Amanita Muscaria",
+        description: "Everything on, nothing asked: goes all in (the hardline still blocks)",
+        extensions: store.ProfileList.All,
+        skills: store.ProfileList.All,
+        except: .Some(["plan-mode"]),
+        thinking: .Some("high"),
+        approvals: .Some("auto"),
+    })
+    out.push(store.Profile {
+        name: "shiitake",
+        title: "Shiitake",
+        description: "The coder: checks, GitHub, other agents, diagrams, the web",
+        extensions: store.ProfileList.Names(["check-early", "github", "delegate", "mermaid", "web", "notify", "permission-gate", "herdr"]),
+        skills: store.ProfileList.Names(["write-kinoko-extension"]),
+        except: .None,
+        thinking: .Some("medium"),
+        approvals: .None,
+    })
+    out.push(store.Profile {
+        name: "psilocybe",
+        title: "Psilocybe",
+        description: "Media and the desktop: pictures, music on the speaker, video tools, files to the phone",
+        extensions: store.ProfileList.Names(["vision", "cliamp", "telegram", "web", "notify", "permission-gate", "herdr"]),
+        skills: store.ProfileList.Names(["bluetooth"]),
+        except: .None,
+        thinking: .Some("low"),
+        approvals: .None,
+    })
+    out.push(store.Profile {
+        name: "morchella",
+        title: "Morchella",
+        description: "The reviewer: reads, plans and explains; writes nothing",
+        extensions: store.ProfileList.Names(["plan-mode", "github", "web", "mermaid", "vision", "herdr"]),
+        skills: store.ProfileList.Names([]),
+        except: .None,
+        thinking: .Some("high"),
+        approvals: .None,
+    })
+    out.push(store.Profile {
+        name: "cordyceps",
+        title: "Cordyceps",
+        description: "The orchestrator: hands work to other agents, reports on Telegram",
+        extensions: store.ProfileList.Names(["delegate", "telegram", "notify", "github", "web", "permission-gate", "herdr"]),
+        skills: store.ProfileList.Names(["write-kinoko-extension"]),
+        except: .None,
+        thinking: .Some("medium"),
+        approvals: .None,
+    })
+    out.push(store.Profile {
+        name: "mycena",
+        title: "Mycena",
+        description: "Light and fast for a local model: few tools, a short prompt",
+        extensions: store.ProfileList.Names(["permission-gate", "check-early"]),
+        skills: store.ProfileList.Names([]),
+        except: .None,
+        thinking: .Some("low"),
+        approvals: .None,
+    })
+    out
+}
+
+priv fn find_index(list: Vec<store.Profile>, name: str) -> Option<u64> {
+    for i in 0..list.len() {
+        if list.get_view(i) is .Some(p) {
+            if p.name == name { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Built-ins with the user's own ~/.kinoko/profiles.json entries over them.
+pub fn read_profiles(home: str) -> Vec<store.Profile> needs { std.sys.Fs } {
+    let all: Vec<store.Profile> = builtin_profiles()
+    match store.config.read_json_file(store.home.profiles_path(home)) {
+        .Some(data) => if core.jsonx.object_get(data, "profiles") is .Some(plist) {
+            if core.jsonx.array_elems(plist) is .Some(items) {
+                for item in items {
+                    if !item.is_object() { continue }
+                    let .Some(name) = core.jsonx.object_get_str(item, "name") else { continue }
+                    if name.len == 0u64 { continue }
+                    if find_index(all, name) is .Some(idx) {
+                        let replaced: Vec<store.Profile> = Vec.with_capacity(all.len())
+                        for i in 0..all.len() {
+                            if all.get_cloned(i) is .Some(base) {
+                                if i == idx {
+                                    replaced.push(overlay_profile(base, item))
+                                } else {
+                                    replaced.push(base)
+                                }
+                            }
+                        }
+                        all = replaced
+                    } else {
+                        let fresh: store.Profile = store.Profile {
+                            name: name.clone(),
+                            title: name.clone(),
+                            description: "",
+                            extensions: store.ProfileList.Names([]),
+                            skills: store.ProfileList.Names([]),
+                            except: .None,
+                            thinking: .None,
+                            approvals: .None,
+                        }
+                        all.push(overlay_profile(fresh, item))
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    all
+}
+
+pub fn current_profile(home: str) -> Option<str> needs { std.sys.Fs } {
+    match store.config.read_json_file(store.home.profile_path(home)) {
+        .Some(v) => core.jsonx.object_get_str(v, "name"),
+        .None => .None,
+    }
+}
+
+pub fn save_current_profile(home: str, name: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b: std.json.ObjectBuilder = core.jsonx.builder()
+    b.push("name", core.jsonx.str_value(name))
+    store.config.write_private_text(store.home.profile_path(home), "${core.jsonx.stringify(b.finish())}\n")?
+}
+
+/// The profile in use, if one was chosen and still exists.
+pub fn active_profile(home: str) -> Option<store.Profile> needs { std.sys.Fs } {
+    let name: str = match current_profile(home) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    for p in read_profiles(home) {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Persists one user profile override/entry in ~/.kinoko/profiles.json.
+pub fn save_profile(home: str, profile: store.Profile) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if profile.name.len == 0u64 { return }
+    let existing: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    match store.config.read_json_file(store.home.profiles_path(home)) {
+        .Some(data) => if core.jsonx.object_get(data, "profiles") is .Some(plist) {
+            if core.jsonx.array_elems(plist) is .Some(items) {
+                for item in items {
+                    if core.jsonx.object_get_str(item, "name") is .Some(n) && n == profile.name { continue }
+                    existing.push(item.clone())
+                }
+            }
+        },
+        .None => {},
+    }
+    existing.push(profile_to_json(profile))
+    let root: std.json.ObjectBuilder = core.jsonx.builder()
+    root.push("profiles", {
+        let arr: std.json.Value = core.jsonx.array()
+        for p in existing {
+            let _ = core.jsonx.push_item(mut arr, p)
+        }
+        arr
+    })
+    store.config.write_private_text(store.home.profiles_path(home), "${core.jsonx.stringify_pretty(root.finish())}\n")?
+}
+
+priv fn kind_list(p: store.Profile, kind: store.Toggleable) -> store.ProfileList {
+    match kind {
+        store.Toggleable.Extensions => p.extensions.clone(),
+        store.Toggleable.Skills => p.skills.clone(),
+    }
+}
+
+/// Whether a profile switches `name` on for `kind` ("extensions" or "skills").
+pub fn profile_wants(p: store.Profile, kind: store.Toggleable, name: str) -> bool {
+    match kind_list(p, kind) {
+        store.ProfileList.All => match p.except {
+            .Some(xs) => !xs.contains(name),
+            .None => true,
+        },
+        store.ProfileList.Names(names) => names.contains(name),
+    }
+}
+
+pub struct ProfileEntry {
+    pub name: str
+    pub here: bool = true
+    pub installed: bool = false
+    pub enabled: bool = true
+    pub shared: bool = false
+}
+
+pub struct ProfileStep {
+    pub kind: store.Toggleable
+    pub name: str
+    pub change: str
+}
+
+pub struct ProfilePlan {
+    pub steps: Vec<ProfileStep> = []
+    pub missing: Vec<str> = []
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ProfileApplySummary {
+    pub installed: u64 = 0
+    pub on: u64 = 0
+    pub off: u64 = 0
+}
+
+fn plan_one(
+    p: store.Profile,
+    kind: store.Toggleable,
+    entries: Vec<ProfileEntry>,
+) -> (Vec<ProfileStep>, Vec<str>) {
+    let steps: Vec<ProfileStep> = Vec.new<ProfileStep>()
+    let names: Vec<str> = Vec.new<str>()
+    for e in entries {
+        if !names.contains(e.name) { names.push(e.name.clone()) }
+    }
+    for e in entries {
+        if !e.here { continue }
+        let want: bool = profile_wants(p, kind, e.name)
+        let on: bool = e.installed && e.enabled
+        if want == on { continue }
+        if !e.installed {
+            if e.shared { continue }
+            steps.push(ProfileStep { kind, name: e.name.clone(), change: "install" })
+        } else if want {
+            steps.push(ProfileStep { kind, name: e.name.clone(), change: "enable" })
+        } else {
+            steps.push(ProfileStep { kind, name: e.name.clone(), change: "disable" })
+        }
+    }
+    let missing: Vec<str> = Vec.new<str>()
+    match kind_list(p, kind) {
+        store.ProfileList.All => {},
+        store.ProfileList.Names(wanted) => {
+            for name in wanted {
+                if !names.contains(name) { missing.push(name.clone()) }
+            }
+        },
+    }
+    (steps, missing)
+}
+
+/// Pure plan mirroring applyProfile: installs/switches entries in order and lists missing names.
+pub fn plan_profile(
+    p: store.Profile,
+    extensions: Vec<ProfileEntry>,
+    skills: Vec<ProfileEntry>,
+) -> ProfilePlan {
+    let ext = plan_one(p, store.Toggleable.Extensions, extensions)
+    let sk = plan_one(p, store.Toggleable.Skills, skills)
+    let steps: Vec<ProfileStep> = Vec.new<ProfileStep>()
+    for s in ext.0 { steps.push(s.clone()) }
+    for s in sk.0 { steps.push(s.clone()) }
+    let missing: Vec<str> = Vec.new<str>()
+    for m in ext.1 { missing.push(m.clone()) }
+    for m in sk.1 { missing.push(m.clone()) }
+    ProfilePlan { steps, missing }
+}
+
+/// Counts steps by change: how many installs/enables/disables the plan performs.
+pub fn plan_summary(plan: ProfilePlan) -> ProfileApplySummary {
+    let s: ProfileApplySummary = ProfileApplySummary { installed: 0u64, on: 0u64, off: 0u64 }
+    for step in plan.steps {
+        if step.change == "install" { s.installed += 1u64 }
+        else if step.change == "enable" { s.on += 1u64 }
+        else if step.change == "disable" { s.off += 1u64 }
+    }
+    s
+}
+
+/// Formats the line applyProfile reports, from a pure plan.
+pub fn apply_profile_note(p: store.Profile, plan: ProfilePlan) -> str {
+    let counts: ProfileApplySummary = plan_summary(plan)
+    let changed_parts: Vec<str> = Vec.new<str>()
+    if counts.installed > 0u64 { changed_parts.push("${counts.installed} installed") }
+    if counts.on > 0u64 { changed_parts.push("${counts.on} on") }
+    if counts.off > 0u64 { changed_parts.push("${counts.off} off") }
+    let changed: str = if changed_parts.len() > 0u64 {
+        std.text.join(changed_parts, ", ")
+    } else {
+        "nothing to switch"
+    }
+    let extra: Vec<str> = Vec.new<str>()
+    match p.thinking {
+        .Some(t) => extra.push("thinking ${t}"),
+        .None => {},
+    }
+    match p.approvals {
+        .Some(a) => if a == "auto" { extra.push("nothing asked") },
+        .None => {},
+    }
+    if plan.missing.len() > 0u64 {
+        let miss: str = std.text.join(plan.missing, ", ")
+        extra.push("not found: ${miss}")
+    }
+    let suffix: str = if extra.len() > 0u64 {
+        let joined: str = std.text.join(extra, "; ")
+        "; ${joined}"
+    } else { "" }
+    "${p.title}: ${changed}${suffix}"
+}
+
+/// The data effects of applyProfile that belong to the store: remember the profile, and its
+/// thinking level when it names one.
+pub fn apply_profile_data(home: str, p: store.Profile) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_current_profile(home, p.name)?
+    if p.thinking is .Some(t) {
+        store.config.save_thinking(home, t)?
+    }
+}

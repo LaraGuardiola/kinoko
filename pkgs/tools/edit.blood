@@ -1,0 +1,351 @@
+namespace ktools;
+
+struct Range {
+    index: u64,
+    start: u64,
+    end: u64,
+    repl: str,
+}
+
+struct Norm {
+    s: str,
+    starts: Vec<u64>,
+    ends: Vec<u64>,
+}
+
+fn normalize(text: str) -> Norm {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new();
+    let starts: Vec<u64> = Vec.new();
+    let ends: Vec<u64> = Vec.new();
+    let n: u64 = text.len;
+    let line_start: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i <= n {
+        let at_nl: bool = i == n || text.byte(i) == 10u8;
+        if at_nl {
+            let end: u64 = i;
+            while end > line_start {
+                let b: u8 = text.byte(end - 1u64);
+                if b == 32u8 || b == 9u8 || b == 13u8 { end -= 1u64 } else { break }
+            };
+            let j: u64 = line_start;
+            while j < end {
+                let b: u8 = text.byte(j);
+                if b == 0xE2u8 && j + 2u64 < end && text.byte(j + 1u64) == 0x80u8 {
+                    let c: u8 = text.byte(j + 2u64);
+                    if c == 0x98u8 || c == 0x99u8 {
+                        out.push_byte(39u8);
+                        starts.push(j);
+                        ends.push(j + 3u64);
+                        j += 3u64;
+                        continue
+                    } else if c == 0x9Cu8 || c == 0x9Du8 {
+                        out.push_byte(34u8);
+                        starts.push(j);
+                        ends.push(j + 3u64);
+                        j += 3u64;
+                        continue
+                    }
+                };
+                out.push_byte(b);
+                starts.push(j);
+                ends.push(j + 1u64);
+                j += 1u64
+            };
+            if i < n {
+                out.push_byte(10u8);
+                starts.push(i);
+                ends.push(i + 1u64)
+            };
+            line_start = i + 1u64;
+            if i == n { break };
+            i += 1u64;
+            continue
+        };
+        i += 1u64
+    };
+    Norm { s: std.text.from_utf8_lossy(out.view_of()), starts, ends }
+}
+
+fn trim_line_cr(line: str) -> str {
+    if line.len > 0u64 && line.byte(line.len - 1u64) == 13u8 { line[0..line.len - 1u64].clone() } else { line.clone() }
+}
+
+fn preview(line: str) -> str {
+    if line.len > 160u64 { "${line[0..160u64].clone()}…" } else { line.clone() }
+}
+
+fn target_has(target: Vec<str>, bg: str) -> bool {
+    for i in 0..target.len() {
+        if target[i] == bg { return true }
+    };
+    false
+}
+
+fn overlap_score(target: Vec<str>, line: str) -> u64 {
+    let count: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i + 1u64 < line.len {
+        if target_has(target, line[i..i + 2u64]) { count += 1u64 };
+        i += 1u64
+    };
+    count
+}
+
+fn first_difference(old: str, window: Vec<str>, from: u64) -> str {
+    let want_all: Vec<str> = split_lines(old);
+    let want_n: u64 = std.num.min(want_all.len(), 20u64);
+    for i in 0..want_n {
+        let yours: str = trim_line_cr(want_all[i]);
+        if i >= window.len() {
+            return "First difference at old line ${i + 1u64}: the file's window ends at line ${from + i}."
+        };
+        let real: str = window[i];
+        if yours == real { continue };
+        return "First difference at old line ${i + 1u64} (file line ${from + i + 1u64}):\n  yours: ${std.json.encode(preview(yours))}\n  file:  ${std.json.encode(preview(real))}"
+    };
+    ""
+}
+
+fn closest(content: str, old: str) -> str {
+    let lines: Vec<str> = split_lines_keep_trailing(content);
+    for i in 0..lines.len() {
+        let _ = try { lines.set(i, trim_line_cr(lines[i]))?; true } catch { NotFound { .. } => false };
+    };
+    let want_all: Vec<str> = split_lines_keep_trailing(old);
+    for i in 0..want_all.len() {
+        let _ = try { want_all.set(i, trim_line_cr(want_all[i]))?; true } catch { NotFound { .. } => false };
+    };
+    let want_n: u64 = std.num.min(want_all.len(), 20u64);
+    let best_score: u64 = 0u64;
+    let best_at: i64 = 0i64;
+    for i in 0..want_n {
+        let t: str = std.text.trim(want_all[i]);
+        let target: Vec<str> = Vec.new();
+        let k: u64 = 0u64;
+        while k + 1u64 < t.len {
+            let bg: str = t[k..k + 2u64].clone();
+            if !target_has(target, bg) { target.push(bg) };
+            k += 1u64
+        };
+        if target.len() < 3u64 { continue };
+        for n in 0..lines.len() {
+            let score: u64 = overlap_score(target, lines[n]);
+            if score > best_score {
+                best_score = score;
+                best_at = n.to_i64() - i.to_i64()
+            }
+        }
+    };
+    if best_score == 0u64 { return "Nothing similar in the file: read it again." };
+    let from: u64 = if best_at < 0i64 { 0u64 } else { best_at.to_u64() };
+    let to: u64 = std.num.min(lines.len(), from + want_n);
+    let window: Vec<str> = Vec.with_capacity(to - from);
+    let rows: str = "";
+    for n in from..to {
+        window.push(lines[n].clone());
+        if rows.len > 0u64 { rows.push("\n") };
+        rows.push("${n + 1u64}: ${lines[n]}")
+    };
+    let diff: str = first_difference(old, window, from);
+    if diff.len == 0u64 {
+        "Closest text (lines ${from + 1u64}-${to}):\n${rows}"
+    } else {
+        "Closest text (lines ${from + 1u64}-${to}):\n${rows}\n${diff}"
+    }
+}
+
+fn value_of(edit: std.json.Value, keys: Vec<str>) -> Option<str> {
+    for i in 0..keys.len() {
+        if core.jsonx.object_get_str(edit, keys[i]) is .Some(v) { return Option.Some(v) }
+    };
+    Option.None
+}
+
+fn keys_text(edit: std.json.Value) -> str {
+    match core.jsonx.object_keys(edit) {
+        .Some(keys) => {
+            if keys.len() == 0u64 { return "none" };
+            let out: str = "";
+            for i in 0..keys.len() {
+                if i > 0u64 { out.push(", ") };
+                out.push(keys[i])
+            };
+            out
+        },
+        .None => "none",
+    }
+}
+
+fn changed_preview(out: str, ranges: Vec<Range>, order: Vec<u64>) -> str {
+    let lines: Vec<str> = split_lines_keep_trailing(out);
+    let rows: str = "";
+    let shift: i64 = 0i64;
+    let shown: u64 = 0u64;
+    for oi in 0..order.len() {
+        let r_idx: u64 = order[oi];
+        let r: Range = Range {
+            index: ranges[r_idx].index,
+            start: ranges[r_idx].start,
+            end: ranges[r_idx].end,
+            repl: ranges[r_idx].repl.clone(),
+        };
+        let start_i: i64 = r.start.to_i64() + shift;
+        let start: u64 = if start_i < 0i64 { 0u64 } else { start_i.to_u64() };
+        shift = shift + r.repl.len.to_i64() - (r.end - r.start).to_i64();
+        let line_a: u64 = line_of_index(out, start);
+        let from_l: u64 = if line_a > 2u64 { line_a - 2u64 } else { 1u64 };
+        let from: u64 = if shown + 1u64 > from_l { shown + 1u64 } else { from_l };
+        let line_b: u64 = line_of_index(out, start + r.repl.len);
+        let cap: u64 = from + 29u64;
+        let to1: u64 = std.num.min(lines.len(), line_b + 2u64);
+        let to: u64 = std.num.min(to1, cap);
+        if from > shown + 1u64 && shown > 0u64 { rows.push("…") };
+        if from <= to {
+            for n in from..=to {
+                if rows.len > 0u64 { rows.push("\n") };
+                rows.push("${n}: ${lines[n - 1u64]}")
+            };
+            if to > shown { shown = to }
+        }
+    };
+    rows
+}
+
+pub fn edit_tool(args: std.json.Value, ctx: core.ToolContext) -> core.ToolResult needs { std.sys.Fs, TrackerStore } {
+    let path: str = match core.jsonx.object_get_str(args, "path") {
+        .Some(value) => value,
+        .None => return core.ToolResult { text: "ERROR: edit: missing path (string)", ok: false },
+    };
+    let abs: str = resolve_path(ctx.cwd, path);
+    let exists: bool = try { std.sys.Fs.exists(abs)? } catch { std.sys.IoError { .. } => false };
+    if !exists { return core.ToolResult { text: "ERROR: edit: file not found: ${path}", ok: false } };
+    let content: str = match try { Option.Some { value: std.sys.Fs.read_text(abs)? } } catch {
+        std.sys.IoError { kind, .. } => return core.ToolResult { text: "ERROR: edit: ${path}: ${kind.message()}", ok: false },
+        std.Malformed { .. } => return core.ToolResult { text: "ERROR: edit refused: ${path} looks binary", ok: false },
+    } {
+        .Some(value) => value,
+        .None => "",
+    };
+    if is_binary(content) { return core.ToolResult { text: "ERROR: edit refused: ${path} looks binary", ok: false } };
+    if check_read(abs, Option.Some(content.clone())) is .Some(err) {
+        return core.ToolResult { text: err, ok: false }
+    };
+    let raw_opt: Option<Vec<std.json.Value>> = match core.jsonx.object_get(args, "edits") {
+        .Some(v) => core.jsonx.array_elems(v),
+        .None => Option.None,
+    };
+    let raw_edits: Vec<std.json.Value> = match raw_opt {
+        .Some(v) => v,
+        .None => return core.ToolResult { text: "ERROR: edit: edits must be an array of { old, new }", ok: false },
+    };
+    let ranges: Vec<Range> = Vec.with_capacity(raw_edits.len());
+    let crlf: bool = is_crlf(content);
+    let norm_cache: Option<Norm> = Option.None;
+    let old_keys: Vec<str> = ["old", "old_text", "old_string", "oldText"];
+    let new_keys: Vec<str> = ["new", "new_text", "new_string", "newText"];
+    for index in 0..raw_edits.len() {
+        let where: str = "edit #${index + 1u64}/${raw_edits.len()}";
+        let raw: std.json.Value = raw_edits[index];
+        if !(raw is .Object { .. }) {
+            return core.ToolResult { text: "ERROR: edit: ${where} must be an object; no changes applied", ok: false }
+        };
+        let old_opt: Option<str> = value_of(raw, old_keys);
+        let repl_opt: Option<str> = value_of(raw, new_keys);
+        if old_opt is .None || repl_opt is .None {
+            let missing: str = if old_opt is .None && repl_opt is .None {
+                "\"old\" and \"new\""
+            } else if old_opt is .None { "\"old\"" } else { "\"new\"" };
+            let got: str = keys_text(raw);
+            return core.ToolResult {
+                text: "ERROR: edit: ${where} in ${path} is missing ${missing} (got keys: ${got}). Each edit needs string \"old\" and \"new\"; no changes applied.",
+                ok: false,
+            }
+        };
+        let old: str = match old_opt { .Some(v) => v, .None => "" };
+        let repl: str = match repl_opt { .Some(v) => v, .None => "" };
+        if old.len == 0u64 {
+            return core.ToolResult { text: "ERROR: edit: ${where} in ${path} has empty \"old\"; no changes applied.", ok: false }
+        };
+        let want: str = with_endings(old, crlf);
+        let put: str = with_endings(repl, crlf);
+        let hits: Vec<u64> = find_all(content, want);
+        if hits.len() == 0u64 {
+            let n: Norm = match norm_cache {
+                .Some(value) => value,
+                .None => {
+                    let made: Norm = normalize(content);
+                    norm_cache = Option.Some { value: made.clone() };
+                    made
+                },
+            };
+            let nold: Norm = normalize(old);
+            let nhits: Vec<u64> = if nold.s.len == 0u64 { Vec.new() } else { find_all(n.s, nold.s) };
+            if nhits.len() == 0u64 {
+                return core.ToolResult { text: "ERROR: edit: ${where} in ${path}: old text not found; no changes applied. ${closest(content, old)}", ok: false }
+            };
+            if nhits.len() > 1u64 {
+                let at: str = "";
+                let lim: u64 = std.num.min(nhits.len(), 3u64);
+                for hi in 0..lim {
+                    if hi > 0u64 { at.push(", ") };
+                    let h: u64 = nhits[hi];
+                    at.push_u64(line_of_index(content, n.starts[h]))
+                };
+                return core.ToolResult { text: "ERROR: edit: ${where} in ${path}: ambiguous — old text matches ${nhits.len()} times (lines ${at}…); add more context; no changes applied", ok: false }
+            };
+            let h: u64 = nhits[0];
+            let st: u64 = n.starts[h];
+            let en: u64 = n.ends[h + nold.s.len - 1u64];
+            ranges.push(Range { index, start: st, end: en, repl: put });
+            continue
+        };
+        if hits.len() > 1u64 {
+            let at: str = "";
+            let lim: u64 = std.num.min(hits.len(), 3u64);
+            for hi in 0..lim {
+                if hi > 0u64 { at.push(", ") };
+                at.push_u64(line_of_index(content, hits[hi]))
+            };
+            return core.ToolResult { text: "ERROR: edit: ${where} in ${path}: ambiguous — old text matches ${hits.len()} times (lines ${at}…); add more context; no changes applied", ok: false }
+        };
+        let h: u64 = hits[0];
+        ranges.push(Range { index, start: h, end: h + want.len, repl: put })
+    };
+    let order: Vec<u64> = Vec.with_capacity(ranges.len());
+    for i in 0..ranges.len() { order.push(i) };
+    for i in 1..order.len() {
+        let key: u64 = order[i];
+        let mut_j: u64 = i;
+        while mut_j > 0u64 && ranges[order[mut_j - 1u64]].start > ranges[key].start {
+            let _ = try { order.set(mut_j, order[mut_j - 1u64])?; true } catch { NotFound { .. } => false };
+            mut_j -= 1u64
+        };
+        let _ = try { order.set(mut_j, key)?; true } catch { NotFound { .. } => false }
+    };
+    for k in 1..order.len() {
+        let before: u64 = order[k - 1u64];
+        let after: u64 = order[k];
+        if ranges[after].start < ranges[before].end {
+            return core.ToolResult {
+                text: "ERROR: edit: edit #${ranges[before].index + 1u64}/${raw_edits.len()} and edit #${ranges[after].index + 1u64}/${raw_edits.len()} overlap at line ${line_of_index(content, ranges[after].start)} in ${path}; merge them into one edit; no changes applied",
+                ok: false,
+            }
+        }
+    };
+    let out: str = content.clone();
+    for k in 0..order.len() {
+        let idx: u64 = order[order.len() - 1u64 - k];
+        out = replace_range(out, ranges[idx].start, ranges[idx].end, ranges[idx].repl.clone())
+    };
+    try {
+        std.sys.Fs.write_atomic(abs, std.bytes.of_str(out))?
+    } catch {
+        std.sys.IoError { kind, .. } => return core.ToolResult { text: "ERROR: edit: ${path}: ${kind.message()}", ok: false },
+    };
+    remember(abs, out);
+    let diff_text: str = unified_diff(content, out, path);
+    let preview_text: str = changed_preview(out, ranges, order);
+    let text: str = "edited ${path}: ${raw_edits.len()} edit(s) applied. The file now reads:\n${preview_text}";
+    core.ToolResult { text, diff: Option.Some { value: diff_text }, ok: true }
+}

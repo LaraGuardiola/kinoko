@@ -1,0 +1,422 @@
+/// Sessions, branches, messages, compactions and FTS5 search over SQLite.
+namespace kinoko_db
+
+@derive(sql.Row)
+priv struct ProjectRow {
+    id: str,
+    cwd: str,
+    name: str,
+    last_opened_at: i64,
+    created_at: i64,
+    archived: bool,
+}
+
+@derive(sql.Row)
+priv struct SessionRow {
+    id: str,
+    project_id: str,
+    cwd: str,
+    title: Option<str>,
+    initial_model: str,
+    active_model: Option<str>,
+    active_base_url: Option<str>,
+    active_context_window: Option<i64>,
+    active_branch_id: Option<str>,
+    head_message_id: Option<str>,
+    message_count: i64,
+    compaction_count: i64,
+    created_at: i64,
+    updated_at: i64,
+    deleted_at: Option<i64>,
+}
+
+@derive(sql.Row)
+priv struct BranchRow {
+    id: str,
+    session_id: str,
+    name: str,
+    head_message_id: Option<str>,
+    parent_branch_id: Option<str>,
+    fork_from_message_id: Option<str>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+@derive(sql.Row)
+priv struct MessageRow {
+    seq: i64,
+    id: str,
+    session_id: str,
+    branch_id: str,
+    parent_id: Option<str>,
+    role: str,
+    content: str,
+    thinking: Option<str>,
+    tool_calls_json: Option<str>,
+    tool_call_id: Option<str>,
+    images_json: Option<str>,
+    diff: Option<str>,
+    code: Option<str>,
+    stop_reason: Option<str>,
+    usage_json: Option<str>,
+    replay_json: Option<str>,
+    tokens_est: i64,
+    created_at: i64,
+}
+
+@derive(sql.Row)
+priv struct CompactionRow {
+    id: str,
+    session_id: str,
+    branch_id: str,
+    summary_message_id: str,
+    keep_from_message_id: str,
+    tokens_before: Option<i64>,
+    tokens_after: Option<i64>,
+    created_at: i64,
+}
+
+@derive(sql.Row)
+priv struct SessionSearchRow {
+    session_id: str,
+    message_id: str,
+    branch_id: str,
+    role: str,
+    content: str,
+    title: Option<str>,
+    cwd: str,
+    created_at: i64,
+    rank: f64,
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+pub fn new_uuid() -> str needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    std.Uuid.v7()?.text()
+}
+
+pub fn project_id_for_cwd(cwd: str) -> str {
+    let digest: [u8; 32] = std.hash.blake3(cwd)
+    std.enc.hex_str(digest[0..32])
+}
+
+fn map_project(row: ProjectRow) -> ProjectRecord {
+    ProjectRecord { id: row.id.clone(), cwd: row.cwd.clone(), name: row.name.clone(), last_opened_at: row.last_opened_at, created_at: row.created_at, archived: row.archived }
+}
+
+fn map_session(row: SessionRow) -> SessionRecord {
+    SessionRecord {
+        id: row.id.clone(),
+        project_id: row.project_id.clone(),
+        cwd: row.cwd.clone(),
+        title: row.title.clone(),
+        initial_model: row.initial_model.clone(),
+        active_model: row.active_model.clone(),
+        active_base_url: row.active_base_url.clone(),
+        active_context_window: row.active_context_window,
+        active_branch_id: row.active_branch_id.clone(),
+        head_message_id: row.head_message_id.clone(),
+        message_count: row.message_count,
+        compaction_count: row.compaction_count,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        deleted_at: row.deleted_at,
+    }
+}
+
+priv fn map_branch(row: BranchRow) -> BranchRecord {
+    BranchRecord {
+        id: row.id.clone(),
+        session_id: row.session_id.clone(),
+        name: row.name.clone(),
+        head_message_id: row.head_message_id.clone(),
+        parent_branch_id: row.parent_branch_id.clone(),
+        fork_from_message_id: row.fork_from_message_id.clone(),
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn map_message(row: MessageRow) -> MessageRecord {
+    MessageRecord {
+        seq: row.seq,
+        id: row.id.clone(),
+        session_id: row.session_id.clone(),
+        branch_id: row.branch_id.clone(),
+        parent_id: row.parent_id.clone(),
+        role: row.role.clone(),
+        content: row.content.clone(),
+        thinking: row.thinking.clone(),
+        tool_calls_json: row.tool_calls_json.clone(),
+        tool_call_id: row.tool_call_id.clone(),
+        images_json: row.images_json.clone(),
+        diff: row.diff.clone(),
+        code: row.code.clone(),
+        stop_reason: row.stop_reason.clone(),
+        usage_json: row.usage_json.clone(),
+        replay_json: row.replay_json.clone(),
+        tokens_est: row.tokens_est,
+        created_at: row.created_at,
+    }
+}
+
+fn map_compaction(row: CompactionRow) -> CompactionRecord {
+    CompactionRecord {
+        id: row.id.clone(),
+        session_id: row.session_id.clone(),
+        branch_id: row.branch_id.clone(),
+        summary_message_id: row.summary_message_id.clone(),
+        keep_from_message_id: row.keep_from_message_id.clone(),
+        tokens_before: row.tokens_before,
+        tokens_after: row.tokens_after,
+        created_at: row.created_at,
+    }
+}
+
+fn opt_text(v: Option<str>) -> sql.Val {
+    match v {
+        .Some(s) => sql.text(s),
+        .None => sql.null(),
+    }
+}
+
+fn opt_int(v: Option<i64>) -> sql.Val {
+    match v {
+        .Some(n) => sql.int(n),
+        .None => sql.null(),
+    }
+}
+
+fn session_columns() -> str {
+    "id, project_id, cwd, title, initial_model, active_model, active_base_url, active_context_window, active_branch_id, head_message_id, message_count, compaction_count, created_at, updated_at, deleted_at"
+}
+
+fn message_columns() -> str {
+    "seq, id, session_id, branch_id, parent_id, role, content, thinking, tool_calls_json, tool_call_id, images_json, diff, code, stop_reason, usage_json, replay_json, tokens_est, created_at"
+}
+
+pub fn ensure_project(cwd: str, name: str, now_ms_value: i64) -> ProjectRecord needs { sql.Db } fails { sql.Error } {
+    let id: str = project_id_for_cwd(cwd)
+    let label: str = if name.is_empty() { cwd.clone() } else { name.clone() }
+    let _ = sql.exec(
+        "INSERT INTO projects (id, cwd, name, last_opened_at, created_at, archived) VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT(cwd) DO UPDATE SET name = excluded.name, last_opened_at = MAX(projects.last_opened_at, excluded.last_opened_at)",
+        [sql.text(id), sql.text(cwd), sql.text(label), sql.int(now_ms_value), sql.int(now_ms_value)],
+    )?
+    map_project(sql.query_one<ProjectRow>("SELECT id, cwd, name, last_opened_at, created_at, archived FROM projects WHERE cwd = ?", [sql.text(cwd)])?)
+}
+
+pub fn create_session(input: CreateSessionInput) -> SessionRecord needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
+    let created: i64 = if input.created_at == 0i64 { now_ms() } else { input.created_at }
+    let id: str = if input.id.is_empty() { new_uuid()? } else { input.id.clone() }
+    let branch_name: str = if input.branch_name.is_empty() { "main" } else { input.branch_name.clone() }
+    let branch_id: str = "${id}:${branch_name}"
+    sql.tx_write(|mut tx: sql.Tx| -> SessionRecord {
+        provide { sql.InTx(tx.id()) } {
+            let project = ensure_project(input.cwd, "", created)?
+            let _ = sql.exec(
+                "INSERT INTO sessions (id, project_id, cwd, title, initial_model, active_model, active_base_url, active_context_window, active_branch_id, head_message_id, message_count, compaction_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?, ?)",
+                [sql.text(id), sql.text(project.id), sql.text(input.cwd), opt_text(input.title.clone()), sql.text(input.model), opt_text(input.active_model.clone()), opt_text(input.active_base_url.clone()), opt_int(input.active_context_window), sql.text(branch_id), sql.int(created), sql.int(created)],
+            )?
+            let _ = sql.exec(
+                "INSERT INTO session_branches (id, session_id, name, head_message_id, parent_branch_id, fork_from_message_id, created_at, updated_at) VALUES (?, ?, ?, NULL, NULL, NULL, ?, ?)",
+                [sql.text(branch_id), sql.text(id), sql.text(branch_name), sql.int(created), sql.int(created)],
+            )?
+            map_session(sql.query_one<SessionRow>("SELECT id, project_id, cwd, title, initial_model, active_model, active_base_url, active_context_window, active_branch_id, head_message_id, message_count, compaction_count, created_at, updated_at, deleted_at FROM sessions WHERE id = ?", [sql.text(id)])?)
+        }
+    })?
+}
+
+pub fn append_message(session_id: str, message: MessageInput, branch: Option<str>, at: i64) -> MessageRecord needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
+    let when: i64 = if at == 0i64 { now_ms() } else { at }
+    let msg_id: str = if message.id.is_empty() { new_uuid()? } else { message.id.clone() }
+    sql.tx_write(|mut tx: sql.Tx| -> MessageRecord {
+        provide { sql.InTx(tx.id()) } {
+            let session = sql.query_opt<SessionRow>("SELECT id, project_id, cwd, title, initial_model, active_model, active_base_url, active_context_window, active_branch_id, head_message_id, message_count, compaction_count, created_at, updated_at, deleted_at FROM sessions WHERE id = ? AND deleted_at IS NULL", [sql.text(session_id)])?
+            let .Some(session) = session else { fail sql.Error.NotFound }
+            let target: Option<BranchRow> = match branch {
+                .Some(b) => sql.query_opt<BranchRow>("SELECT id, session_id, name, head_message_id, parent_branch_id, fork_from_message_id, created_at, updated_at FROM session_branches WHERE session_id = ? AND (id = ? OR name = ?)", [sql.text(session_id), sql.text(b.clone()), sql.text(b)])?,
+                .None => match session.active_branch_id {
+                    .Some(ab) => sql.query_opt<BranchRow>("SELECT id, session_id, name, head_message_id, parent_branch_id, fork_from_message_id, created_at, updated_at FROM session_branches WHERE id = ?", [sql.text(ab)])?,
+                    .None => Option<BranchRow>.None,
+                },
+            }
+            let target_row: BranchRow = match target {
+                .Some(row) => row,
+                .None => {
+                    let fallback_id: str = "${session_id}:main"
+                    let _ = sql.exec(
+                        "INSERT OR IGNORE INTO session_branches (id, session_id, name, head_message_id, parent_branch_id, fork_from_message_id, created_at, updated_at) VALUES (?, ?, 'main', ?, NULL, NULL, ?, ?)",
+                        [sql.text(fallback_id), sql.text(session_id), opt_text(session.head_message_id), sql.int(when), sql.int(when)],
+                    )?
+                    sql.query_one<BranchRow>("SELECT id, session_id, name, head_message_id, parent_branch_id, fork_from_message_id, created_at, updated_at FROM session_branches WHERE id = ?", [sql.text(fallback_id)])?
+                },
+            }
+            let parent: Option<str> = match message.parent_id {
+                .Some(p) => .Some(p.clone()),
+                .None => target_row.head_message_id.clone(),
+            }
+            let thinking_len: u64 = match message.thinking {
+                .Some(t) => t.len,
+                .None => 0,
+            }
+            let tokens: i64 = ((message.content.len + thinking_len + 3u64) / 4u64).to_i64()
+            let _ = sql.exec(
+                "INSERT INTO messages (id, session_id, branch_id, parent_id, role, content, thinking, tool_calls_json, tool_call_id, images_json, diff, code, stop_reason, usage_json, replay_json, tokens_est, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [sql.text(msg_id), sql.text(session_id), sql.text(target_row.id), opt_text(parent), sql.text(message.role), sql.text(message.content), opt_text(message.thinking.clone()), opt_text(message.tool_calls_json.clone()), opt_text(message.tool_call_id.clone()), opt_text(message.images_json.clone()), opt_text(message.diff.clone()), opt_text(message.code.clone()), opt_text(message.stop_reason.clone()), opt_text(message.usage_json.clone()), opt_text(message.replay_json.clone()), sql.int(tokens), sql.int(when)],
+            )?
+            let _ = sql.exec(
+                "UPDATE session_branches SET head_message_id = ?, updated_at = ? WHERE id = ?",
+                [sql.text(msg_id), sql.int(when), sql.text(target_row.id)],
+            )?
+            let derived_title: Option<str> = if session.title is Option.None && message.role == "user" { derive_title(message.content) } else { Option<str>.None }
+            let is_active: i64 = if session.active_branch_id is Option.None || session.active_branch_id == .Some(target_row.id.clone()) { 1 } else { 0 }
+            let _ = sql.exec(
+                "UPDATE sessions SET title = COALESCE(title, ?), active_branch_id = COALESCE(active_branch_id, ?), head_message_id = CASE WHEN ? = 1 THEN ? ELSE head_message_id END, message_count = message_count + 1, updated_at = MAX(updated_at, ?) WHERE id = ?",
+                [opt_text(derived_title), sql.text(target_row.id), sql.int(is_active), sql.text(msg_id), sql.int(when), sql.text(session_id)],
+            )?
+            map_message(sql.query_one<MessageRow>("SELECT seq, id, session_id, branch_id, parent_id, role, content, thinking, tool_calls_json, tool_call_id, images_json, diff, code, stop_reason, usage_json, replay_json, tokens_est, created_at FROM messages WHERE id = ?", [sql.text(msg_id)])?)
+        }
+    })?
+}
+
+fn derive_title(content: str) -> Option<str> {
+    if content.starts_with("[kinoko]") { return Option<str>.None }
+    let lines: Vec<str> = content.lines()
+    if lines.len() == 0u64 { return Option<str>.None }
+    let first: str = lines[0u64].trim()
+    if first.is_empty() { return Option<str>.None }
+    let cut: u64 = if first.len > 100u64 { first.floor_char_boundary(100u64) } else { first.len }
+    Option<str>.Some { value: first[0..cut].clone() }
+}
+
+pub fn set_session_model(session_id: str, model: str, base_url: str, context_window: Option<i64>, at: i64) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let when: i64 = if at == 0i64 { now_ms() } else { at }
+    let changed = sql.exec(
+        "UPDATE sessions SET active_model = ?, active_base_url = ?, active_context_window = ?, updated_at = MAX(updated_at, ?) WHERE id = ? AND deleted_at IS NULL",
+        [sql.text(model), sql.text(base_url), opt_int(context_window), sql.int(when), sql.text(session_id)],
+    )?
+    if changed == 0i64 { fail sql.Error.NotFound }
+}
+
+pub fn set_session_head(session_id: str, message_id: str, branch: Option<str>, at: i64) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let when: i64 = if at == 0i64 { now_ms() } else { at }
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            let session = sql.query_opt<SessionRow>("SELECT id, project_id, cwd, title, initial_model, active_model, active_base_url, active_context_window, active_branch_id, head_message_id, message_count, compaction_count, created_at, updated_at, deleted_at FROM sessions WHERE id = ? AND deleted_at IS NULL", [sql.text(session_id)])?
+            let .Some(session) = session else { fail sql.Error.NotFound }
+            let target_branch: Option<str> = match branch { .Some(b) => .Some(b.clone()), .None => session.active_branch_id.clone() }
+            if target_branch is .Some(bid) {
+                let _ = sql.exec("UPDATE session_branches SET head_message_id = ?, updated_at = ? WHERE id = ? AND session_id = ?", [sql.text(message_id), sql.int(when), sql.text(bid), sql.text(session_id)])?
+            }
+            sql.exec("UPDATE sessions SET head_message_id = ?, active_branch_id = COALESCE(?, active_branch_id), updated_at = MAX(updated_at, ?) WHERE id = ?", [sql.text(message_id), opt_text(target_branch), sql.int(when), sql.text(session_id)])?
+        }
+    })?
+}
+
+pub fn get_session(session_id: str) -> Option<SessionDetail> needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_opt<SessionRow>("SELECT id, project_id, cwd, title, initial_model, active_model, active_base_url, active_context_window, active_branch_id, head_message_id, message_count, compaction_count, created_at, updated_at, deleted_at FROM sessions WHERE id = ? AND deleted_at IS NULL", [sql.text(session_id)])?
+    let .Some(srow) = row else { return Option<SessionDetail>.None }
+    let branches = sql.query_as<BranchRow>("SELECT id, session_id, name, head_message_id, parent_branch_id, fork_from_message_id, created_at, updated_at FROM session_branches WHERE session_id = ? ORDER BY created_at ASC", [sql.text(session_id)])?
+    let messages = sql.query_as<MessageRow>("SELECT seq, id, session_id, branch_id, parent_id, role, content, thinking, tool_calls_json, tool_call_id, images_json, diff, code, stop_reason, usage_json, replay_json, tokens_est, created_at FROM messages WHERE session_id = ? ORDER BY seq ASC", [sql.text(session_id)])?
+    let compactions = sql.query_as<CompactionRow>("SELECT id, session_id, branch_id, summary_message_id, keep_from_message_id, tokens_before, tokens_after, created_at FROM compactions WHERE session_id = ? ORDER BY created_at ASC", [sql.text(session_id)])?
+    let out_branches: Vec<BranchRecord> = Vec.with_capacity<BranchRecord>(branches.len())
+    for b in branches { out_branches.push(map_branch(b)) }
+    let out_messages: Vec<MessageRecord> = Vec.with_capacity<MessageRecord>(messages.len())
+    for m in messages { out_messages.push(map_message(m)) }
+    let out_compactions: Vec<CompactionRecord> = Vec.with_capacity<CompactionRecord>(compactions.len())
+    for c in compactions { out_compactions.push(map_compaction(c)) }
+    Option<SessionDetail>.Some { value: SessionDetail { session: map_session(srow), branches: move out_branches, messages: move out_messages, compactions: move out_compactions } }
+}
+
+pub fn list_sessions(opts: ListSessionsOptions) -> Vec<SessionRecord> needs { sql.Db } fails { sql.Error } {
+    let include_empty: sql.Query = if opts.include_empty { sql.frag("") } else { sql.frag("message_count > 0") }
+    let filter = sql.where_all([
+        sql.frag("deleted_at IS NULL"),
+        sql.opt(opts.cwd.clone(), |c| sql.eq(sql.ident("cwd"), c)),
+        sql.opt(opts.project_id.clone(), |p| sql.eq(sql.ident("project_id"), p)),
+        include_empty,
+    ])
+    let limit: i64 = if opts.limit < 1i64 { 50i64 } else { opts.limit }
+    let offset: i64 = if opts.offset < 0i64 { 0i64 } else { opts.offset }
+    let rows = sql"SELECT id, project_id, cwd, title, initial_model, active_model, active_base_url, active_context_window, active_branch_id, head_message_id, message_count, compaction_count, created_at, updated_at, deleted_at FROM sessions $filter ORDER BY updated_at DESC LIMIT ${limit} OFFSET ${offset}".query_as<SessionRow>()?
+    let out: Vec<SessionRecord> = Vec.with_capacity<SessionRecord>(rows.len())
+    for row in rows { out.push(map_session(row)) }
+    out
+}
+
+pub fn fts_query(raw: str) -> str {
+    let words: Vec<str> = raw.trim().split_whitespace()
+    let terms: Vec<str> = Vec.new<str>()
+    for w in words {
+        let cleaned: str = w.replace("\"", "").replace("'", "").replace("(", "").replace(")", "").replace("*", "").replace("^", "").replace(":", "").trim()
+        if !cleaned.is_empty() {
+            let quoted: str = "\"${cleaned}\""
+            terms.push(quoted)
+        }
+    }
+    std.text.join(terms, " AND ")
+}
+
+pub fn search_sessions(query: str, limit: i64) -> Vec<SessionSearchHit> needs { sql.Db } fails { sql.Error } {
+    let fts: str = fts_query(query)
+    if fts.is_empty() { return Vec.new<SessionSearchHit>() }
+    let n: i64 = if limit < 1i64 { 20i64 } else { limit }
+    let rows = sql.query_as<SessionSearchRow>(
+        "SELECT m.session_id, m.id AS message_id, m.branch_id, m.role, m.content, s.title, s.cwd, m.created_at, 0.0 AS rank FROM messages_fts JOIN messages m ON m.seq = messages_fts.rowid JOIN sessions s ON s.id = m.session_id WHERE s.deleted_at IS NULL AND messages_fts MATCH ? ORDER BY m.created_at DESC, m.seq DESC LIMIT ?",
+        [sql.text(fts), sql.int(n)],
+    )?
+    let out: Vec<SessionSearchHit> = Vec.with_capacity<SessionSearchHit>(rows.len())
+    for r in rows {
+        out.push(SessionSearchHit { session_id: r.session_id.clone(), message_id: r.message_id.clone(), branch_id: r.branch_id.clone(), role: r.role.clone(), content: r.content.clone(), title: r.title.clone(), cwd: r.cwd.clone(), created_at: r.created_at, rank: r.rank })
+    }
+    out
+}
+
+pub fn fork_branch(session_id: str, name: str, from_message_id: Option<str>, at: i64) -> BranchRecord needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
+    let when: i64 = if at == 0i64 { now_ms() } else { at }
+    let branch_id: str = new_uuid()?
+    sql.tx_write(|mut tx: sql.Tx| -> BranchRecord {
+        provide { sql.InTx(tx.id()) } {
+            let session = sql.query_opt<SessionRow>("SELECT id, project_id, cwd, title, initial_model, active_model, active_base_url, active_context_window, active_branch_id, head_message_id, message_count, compaction_count, created_at, updated_at, deleted_at FROM sessions WHERE id = ? AND deleted_at IS NULL", [sql.text(session_id)])?
+            let .Some(session) = session else { fail sql.Error.NotFound }
+            let fork_point: Option<str> = match from_message_id { .Some(id) => .Some(id.clone()), .None => session.head_message_id.clone() }
+            if fork_point is .Some(fp) {
+                let found = sql.query_opt<SessionSearchRow>("SELECT s.id AS session_id, m.id AS message_id, m.branch_id, m.role, m.content, s.title, s.cwd, m.created_at, 0.0 AS rank FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.id = ? AND m.session_id = ?", [sql.text(fp), sql.text(session_id)])?
+                if found is Option.None { fail sql.Error.NotFound }
+            }
+            let _ = sql.exec(
+                "INSERT INTO session_branches (id, session_id, name, head_message_id, parent_branch_id, fork_from_message_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [sql.text(branch_id), sql.text(session_id), sql.text(name), opt_text(fork_point), opt_text(session.active_branch_id), opt_text(fork_point), sql.int(when), sql.int(when)],
+            )?
+            let _ = sql.exec("UPDATE sessions SET active_branch_id = ?, head_message_id = ?, updated_at = ? WHERE id = ?", [sql.text(branch_id), opt_text(fork_point), sql.int(when), sql.text(session_id)])?
+            map_branch(sql.query_one<BranchRow>("SELECT id, session_id, name, head_message_id, parent_branch_id, fork_from_message_id, created_at, updated_at FROM session_branches WHERE id = ?", [sql.text(branch_id)])?)
+        }
+    })?
+}
+
+pub fn add_compaction(session_id: str, summary_message_id: str, keep_from_message_id: str, tokens_before: Option<i64>, tokens_after: Option<i64>, at: i64) -> CompactionRecord needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
+    let when: i64 = if at == 0i64 { now_ms() } else { at }
+    let id: str = new_uuid()?
+    sql.tx_write(|mut tx: sql.Tx| -> CompactionRecord {
+        provide { sql.InTx(tx.id()) } {
+            let session = sql.query_opt<SessionRow>("SELECT id, project_id, cwd, title, initial_model, active_model, active_base_url, active_context_window, active_branch_id, head_message_id, message_count, compaction_count, created_at, updated_at, deleted_at FROM sessions WHERE id = ? AND deleted_at IS NULL", [sql.text(session_id)])?
+            let .Some(session) = session else { fail sql.Error.NotFound }
+            let msg = sql.query_opt<MessageRow>("SELECT seq, id, session_id, branch_id, parent_id, role, content, thinking, tool_calls_json, tool_call_id, images_json, diff, code, stop_reason, usage_json, replay_json, tokens_est, created_at FROM messages WHERE id = ? AND session_id = ?", [sql.text(summary_message_id), sql.text(session_id)])?
+            let .Some(summary_msg) = msg else { fail sql.Error.NotFound }
+            let branch_id: str = summary_msg.branch_id
+            let _ = session.active_branch_id
+            let _ = sql.exec(
+                "INSERT INTO compactions (id, session_id, branch_id, summary_message_id, keep_from_message_id, tokens_before, tokens_after, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [sql.text(id), sql.text(session_id), sql.text(branch_id), sql.text(summary_message_id), sql.text(keep_from_message_id), opt_int(tokens_before), opt_int(tokens_after), sql.int(when)],
+            )?
+            let _ = sql.exec("UPDATE sessions SET compaction_count = compaction_count + 1, updated_at = MAX(updated_at, ?) WHERE id = ?", [sql.int(when), sql.text(session_id)])?
+            map_compaction(sql.query_one<CompactionRow>("SELECT id, session_id, branch_id, summary_message_id, keep_from_message_id, tokens_before, tokens_after, created_at FROM compactions WHERE id = ?", [sql.text(id)])?)
+        }
+    })?
+}
+
+pub fn delete_session(session_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM sessions WHERE id = ?", [sql.text(session_id)])? > 0i64
+}

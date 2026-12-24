@@ -1,0 +1,39 @@
+namespace ktools;
+
+/// The file uses CRLF: more CRLF pairs than lone LF (TS eol.ts exact rule).
+pub fn is_crlf(text: str) -> bool {
+    let crlf: u64 = 0u64;
+    let lf: u64 = 0u64;
+    for i in 0..text.len {
+        if text.byte(i) == 10u8 {
+            lf += 1u64;
+            if i > 0u64 && text.byte(i - 1u64) == 13u8 { crlf += 1u64 }
+        }
+    };
+    crlf > 0u64 && crlf >= lf - crlf
+}
+
+/// `text` with the file's endings: CRLF files get CRLF, others stay as given.
+pub fn with_endings(text: str, crlf: bool) -> str {
+    if !crlf { return text.clone() };
+    let out: std.bytes.Bytes = std.bytes.Bytes.new();
+    let i: u64 = 0u64;
+    while i < text.len {
+        let b: u8 = text.byte(i);
+        if b == 13u8 && i + 1u64 < text.len && text.byte(i + 1u64) == 10u8 {
+            out.push_byte(13u8);
+            out.push_byte(10u8);
+            i += 2u64;
+            continue
+        };
+        if b == 10u8 {
+            out.push_byte(13u8);
+            out.push_byte(10u8);
+            i += 1u64;
+            continue
+        };
+        out.push_byte(b);
+        i += 1u64
+    };
+    std.text.from_utf8_lossy(out.view_of())
+}

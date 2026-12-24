@@ -1,0 +1,328 @@
+namespace kterm;
+
+const SYNC_ON: str = "\u{1b}[?2026h";
+const SYNC_OFF: str = "\u{1b}[?2026l";
+
+priv fn u(opt: Option<str>) -> str {
+    match opt {
+        .Some(v) => v.clone(),
+        .None => { assert false; "".clone() },
+    }
+}
+
+priv fn st(lines: Vec<str>, row: u64, col: u64) -> RenderState {
+    RenderState { lines: lines.clone(), row, col, side: Option.None }
+}
+
+priv fn side_state(lines: Vec<str>, row: u64, col: u64, side: SideSpec) -> RenderState {
+    RenderState { lines: lines.clone(), row, col, side: Option.Some(SideSpec { col: side.col, upper: side.upper, rows: side.rows.clone(), key: side.key.clone(), text: side.text }) }
+}
+
+test "draws live region with relative moves and parks cursor on editor row" {
+    let r: Renderer = Renderer.with_size(80u64, 24u64)
+    r.update(st(["thinking...", "> draft"], 1u64, 6u64))
+    let s: str = u(r.frame(50u64))
+    assert s == "${SYNC_ON}\r\u{1b}[J thinking...\r\n > draft\u{1b}[8G${SYNC_OFF}"
+    assert r.drawn.len() == 2u64 && r.drawn[0] == "thinking..." && r.drawn[1] == "> draft"
+}
+
+test "unchanged frame is not repainted and throttle holds it back" {
+    let r: Renderer = Renderer.with_size(80u64, 24u64)
+    r.update(st(["same"], 0u64, 0u64))
+    assert r.frame(50u64) is .Some(_)
+    assert r.frame(60u64) is .None
+    assert r.frame(90u64) is .None
+    r.update(st(["same"], 0u64, 0u64))
+    assert r.frame(91u64) is .None && r.frame(130u64) is .None
+    r.update(st(["changed"], 0u64, 0u64))
+    assert r.frame(170u64) is .Some(_)
+}
+
+test "repaint walks back up to top of previous region" {
+    let r: Renderer = Renderer.with_size(80u64, 24u64)
+    r.update(st(["one", "two", "three"], 2u64, 0u64))
+    let _ = r.frame(50u64)
+    r.update(st(["one"], 0u64, 0u64))
+    let got: Option<str> = r.frame(100u64)
+    assert got is .Some(s) && s.starts_with("${SYNC_ON}\u{1b}[2A\r\u{1b}[J")
+}
+
+test "taller frame rewrites from top of same region" {
+    let r: Renderer = Renderer.with_size(80u64, 24u64)
+    r.update(st(["one"], 0u64, 3u64))
+    let _ = r.frame(50u64)
+    r.update(st(["one", "two"], 1u64, 0u64))
+    let got: Option<str> = r.frame(100u64)
+    assert got is .Some(s) && s.starts_with("${SYNC_ON}\r\u{1b}[J one\r\n two") && s.ends_with("\u{1b}[2G${SYNC_OFF}")
+}
+
+test "printAbove writes where region started and repaints below it" {
+    let r: Renderer = Renderer.with_size(80u64, 24u64)
+    r.update(st(["live one", "live two"], 1u64, 2u64))
+    let _ = r.frame(50u64)
+    let printed: str = r.print_above("final answer", Option.None, .None)
+    assert printed.starts_with("${SYNC_ON}\u{1b}[1A\r\u{1b}[J final answer\r\n live one\r\n live two")
+    assert r.drawn.len() == 2u64 && r.drawn[0] == "live one"
+}
+
+test "key_at maps printed block rows and ignores the live region" {
+    let r: Renderer = Renderer.with_size(80u64, 24u64)
+    r.update(st(["> "], 0u64, 1u64))
+    let _ = r.frame(50u64)
+    let _ = r.print_above("head", Option.Some("tool:a"), .None)
+    let _ = r.print_above("body", Option.None, .None)
+    let q: str = r.request_position()
+    assert q == "\u{1b}[6n"
+    r.position(3u64)
+    assert r.key_at(1u64) is .Some(k) && k == "tool:a"
+    assert r.key_at(2u64) is .None
+    assert r.key_at(3u64) is .None
+}
+
+test "printAbove before anything drawn just prints" {
+    let r: Renderer = Renderer.with_size(80u64, 24u64)
+    let out: str = r.print_above("hello", Option.None, .None)
+    assert out == "${SYNC_ON}\r\u{1b}[J hello\r\n${SYNC_OFF}"
+}
+
+test "flush ignores throttle" {
+    let r: Renderer = Renderer.with_size(80u64, 24u64)
+    r.update(st(["a"], 0u64, 0u64))
+    let a: str = r.flush()
+    r.update(st(["b"], 0u64, 0u64))
+    r.now_ms = 1u64
+    let b: str = r.flush()
+    assert a.len() > 0u64 && b.len() > 0u64
+}
+
+test "printAbove wraps text and keeps style on every row" {
+    let r: Renderer = Renderer.with_size(8u64, 24u64)
+    let out: str = r.print_above("abcdefghijk", Option.None, .None)
+    assert out.contains(" abcdef\r\n ghijk\r\n")
+    let r2: Renderer = Renderer.with_size(8u64, 24u64)
+    let styled: str = "\u{1b}[2mabcdefghijk\u{1b}[0m"
+    let out2: str = r2.print_above(styled, Option.None, .None)
+    assert out2.contains(" \u{1b}[2mabcdef\u{1b}[0m\r\n \u{1b}[2mghijk\u{1b}[0m\r\n")
+}
+
+test "two printAbove in a row never walk into text printed before" {
+    let r: Renderer = Renderer.with_size(80u64, 24u64)
+    r.update(st(["a", "b"], 1u64, 0u64))
+    let _ = r.flush()
+    let _ = r.print_above("one", Option.None, .None)
+    let two: str = r.print_above("two", Option.None, .None)
+    assert two.starts_with("${SYNC_ON}\u{1b}[1A\r\u{1b}[J two")
+}
+
+test "release leaves cursor under region" {
+    let r: Renderer = Renderer.with_size(80u64, 24u64)
+    r.update(st(["a", "b", "c"], 0u64, 0u64))
+    let _ = r.flush()
+    assert r.release() == "\u{1b}[2B\r\n\u{1b}[?25h"
+}
+
+test "reflowed_up counts rows for a re-wrapped row and redraws on width change" {
+    let wide: str = std.text.with_capacity(40u64)
+    for _i in 0..40u64 { wide.push("x") }
+    assert reflowed_up([wide.clone(), wide.clone(), "short"], 2u64, 0u64, 20u64) == 6u64
+    assert reflowed_up([wide.clone(), "short"], 1u64, 30u64, 20u64) == 4u64
+    let r: Renderer = Renderer.with_size(80u64, 24u64)
+    r.update(st([wide.clone(), wide.clone(), "> "], 2u64, 2u64))
+    let _ = r.flush()
+    r.columns = 20u64
+    r.update(st(["> "], 0u64, 2u64))
+    let narrow: str = r.flush()
+    assert narrow.starts_with("${SYNC_ON}\u{1b}[0m\u{1b}[H\u{1b}[2J")
+    r.columns = 80u64
+    r.update(st(["a", "> "], 1u64, 2u64))
+    let wide2: str = r.flush()
+    assert wide2.starts_with("${SYNC_ON}\u{1b}[0m\u{1b}[H\u{1b}[2J")
+    r.update(st(["b", "> "], 1u64, 2u64))
+    let same: str = r.flush()
+    assert same.starts_with("${SYNC_ON}\u{1b}[1A\r\u{1b}[J")
+}
+
+test "side column draws absolute rows from the top beside upper rows and erases before print" {
+    let r: Renderer = Renderer.with_size(60u64, 20u64)
+    let rows: Vec<str> = ["S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10", "S11", "S12", "S13", "S14", "S15", "S16", "S17", "S18", "S19"]
+    let side: SideSpec = SideSpec { col: 41u64, upper: 2u64, rows, key: "k", text: 36u64 }
+    let state: RenderState = side_state(["stream", "", "rule", "> ", "status"], 3u64, 2u64, side)
+    r.update(state)
+    let first: str = r.flush()
+    assert !first.contains("S0")
+    r.position(14u64)
+    let rows2: Vec<str> = ["S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10", "S11", "S12", "S13", "S14", "S15", "S16", "S17", "S18", "S19"]
+    let side_b: SideSpec = SideSpec { col: 41u64, upper: 2u64, rows: rows2, key: "k2", text: 36u64 }
+    r.update(side_state(["stream", "", "rule", "> ", "status"], 3u64, 2u64, side_b))
+    let frame: str = r.flush()
+    assert frame.contains("\u{1b}[1;41HS0")
+    assert frame.contains("\u{1b}[12;41HS11")
+    assert !frame.contains("S12")
+    assert frame.ends_with("\u{1b}[14;4H${SYNC_OFF}")
+    let printed: str = r.print_above("a long line of transcript text that wraps at the column", Option.None, .None)
+    assert printed.contains("\u{1b}[1;41H\u{1b}[K")
+    assert printed.contains(" a long line of transcript text that \r\n wraps at the column")
+    assert printed.contains("\u{1b}[16;4H")
+    r.columns = 50u64
+    r.rows = 18u64
+    let redraw: str = r.flush()
+    assert redraw.contains("\u{1b}[H\u{1b}[2J")
+    assert redraw.contains("a long line of transcript text")
+}
+
+test "clear wipes screen/scrollback and repaints region only" {
+    let r: Renderer = Renderer.with_size(40u64, 10u64)
+    r.update(st(["> input"], 0u64, 2u64))
+    let _ = r.print_above("an old line", Option.None, .None)
+    let written: str = r.clear()
+    assert written.contains("\u{1b}[H\u{1b}[2J\u{1b}[3J")
+    assert written.contains("> input")
+    assert !written.contains("an old line")
+}
+
+test "suspend wipes region and shows cursor; resume waits for foreign output to scroll" {
+    let r: Renderer = Renderer.with_size(60u64, 6u64)
+    let rows: Vec<str> = ["S0", "S1", "S2", "S3", "S4", "S5"]
+    let side: SideSpec = SideSpec { col: 41u64, upper: 1u64, rows: rows.clone(), key: "k", text: 36u64 }
+    r.update(side_state(["rule", "> ", "status"], 1u64, 2u64, side))
+    let _ = r.flush()
+    r.position(4u64)
+    let side2: SideSpec = SideSpec { col: 41u64, upper: 1u64, rows: rows.clone(), key: "k2", text: 36u64 }
+    r.update(side_state(["rule", "> ", "status"], 1u64, 2u64, side2))
+    let _ = r.flush()
+    let sus: str = r.suspend()
+    assert sus.contains("\u{1b}[J") && sus.contains("\u{1b}[?25h")
+    let res: str = r.resume()
+    assert res.contains("\u{1b}[6n")
+    r.position(5u64)
+    let side3: SideSpec = SideSpec { col: 41u64, upper: 1u64, rows: rows.clone(), key: "k3", text: 36u64 }
+    r.update(side_state(["rule", "> ", "status"], 1u64, 2u64, side3))
+    let f: str = r.flush()
+    assert !f.contains("S0")
+    for i in 0..6u64 { let _ = r.print_above("line", Option.None, .None) }
+    let after: str = r.print_above("last", Option.None, .None)
+    assert after.contains("S0")
+}
+
+test "row_at includes margin and handles printed/region/unknown rows" {
+    let r: Renderer = Renderer.with_size(80u64, 24u64)
+    r.update(st(["editor", "status"], 0u64, 0u64))
+    let _ = r.flush()
+    let _ = r.print_above("one\ntwo", Option.None, .None)
+    assert r.row_at(1u64) is .None
+    r.position(10u64)
+    assert r.row_at(8u64) is .Some(v) && v == " one"
+    assert r.row_at(9u64) is .Some(v) && v == " two"
+    assert r.row_at(10u64) is .Some(v) && v == " editor"
+    assert r.row_at(11u64) is .Some(v) && v == " status"
+    assert r.row_at(12u64) is .None
+    let _ = r.clear()
+    assert r.row_at(9u64) is .None
+}
+
+test "rewrite on screen updates rows in place and keeps row count by cutting" {
+    let r: Renderer = Renderer.with_size(22u64, 24u64)
+    r.update(st(["editor"], 0u64, 0u64))
+    let _ = r.flush()
+    let _ = r.print_above("panel\nExtensions: a", Option.Some("capabilities"), .None)
+    let _ = r.print_above("later", Option.None, .None)
+    r.position(10u64)
+    let s: str = u(r.rewrite("capabilities", "panel\nExtensions: a, b", .None))
+    assert s.contains("\u{1b}7") && s.contains("\u{1b}[8;1H\u{1b}[0m Extensions: a, b") && s.contains("\u{1b}8")
+    assert r.row_at(8u64) is .Some(v) && v == " Extensions: a, b"
+    assert r.row_at(9u64) is .Some(v) && v == " later"
+    // Separate one-row block: a line that would wrap further is cut to keep the row count.
+    let r2: Renderer = Renderer.with_size(22u64, 24u64)
+    r2.update(st(["editor"], 0u64, 0u64))
+    let _ = r2.print_above("Extensions: a", Option.Some("capabilities"), .None)
+    r2.position(5u64)
+    assert r2.rewrite("capabilities", "Extensions: alpha, beta, gamma", .None) is .Some(_)
+    assert r2.row_at(4u64) is .Some(v) && v == " Extensions: alpha, …"
+    assert r2.rewrite("capabilities", "Extensions: a\nmore", .None) is .Some(_)
+    assert r2.row_at(4u64) is .Some(v) && v == " Extensions: a"
+    assert r2.row_at(5u64) is .Some(v) && v == " editor"
+}
+
+test "rewrite unknown/off-screen/wiped returns None" {
+    let r: Renderer = Renderer.with_size(80u64, 24u64)
+    r.update(st(["editor"], 0u64, 0u64))
+    let _ = r.flush()
+    let _ = r.print_above("panel\nExtensions: a", Option.Some("capabilities"), .None)
+    assert r.rewrite("capabilities", "panel\nExtensions: b", .None) is .None
+    r.position(2u64)
+    assert r.rewrite("capabilities", "panel\nExtensions: c", .None) is .None
+    assert r.rewrite("nothing", "x", .None) is .None
+    let _ = r.clear()
+    assert r.rewrite("capabilities", "panel\nExtensions: d", .None) is .None
+}
+
+test "new width redraws source band and rewrapped text; key still rewrites" {
+    let r: Renderer = Renderer.with_size(42u64, 20u64)
+    r.update(st(["> "], 0u64, 2u64))
+    let _ = r.flush()
+    let _ = r.print_above("████████████████████████████████████████", Option.None, .Fill { glyph: "█" })
+    let _ = r.print_above("plain words that wrap", Option.None, .None)
+    let _ = r.print_above("Extensions: a", Option.Some("capabilities"), .None)
+    r.columns = 22u64
+    r.update(st(["> "], 0u64, 2u64))
+    let narrow: str = r.flush()
+    let band20: str = "████████████████████"
+    assert narrow.contains(" ${band20}\r\n plain words that wra\r\n p\r\n Extensions: a\r\n")
+    let band21: str = "█████████████████████"
+    assert !narrow.contains(band21)
+    r.columns = 62u64
+    r.update(st(["> "], 0u64, 2u64))
+    let wide: str = r.flush()
+    let band60: str = std.text.with_capacity(60u64 * 3u64)
+    for _i in 0..60u64 { band60.push("█") }
+    assert wide.contains(" ${band60}\r\n plain words that wrap\r\n")
+    assert r.rewrite("capabilities", "Extensions: a, b", .None) is .Some(_)
+    let topv: u64 = r.top() ?? 1u64
+    assert r.row_at(topv - 1u64) is .Some(v) && v == " Extensions: a, b"
+}
+
+test "print_image prints naturally, resyncs position and redraws at new width" {
+    let r: Renderer = Renderer.with_size(60u64, 15u64)
+    r.update(st([">"], 0u64, 2u64))
+    let _ = r.flush()
+    let _ = r.print_above("read picture", Option.None, .None)
+    let printed: str = r.print_image("\u{1b}P0;1qFAKE\u{1b}\\", 3u64, true)
+    assert printed.contains("\r\n \u{1b}P0;1qFAKE\u{1b}\\\r")
+    assert !printed.contains("\u{1b}7")
+    r.position(9u64)
+    let second: str = r.print_image("\u{1b}P0;1qSECOND\u{1b}\\", 2u64, false)
+    assert second.contains("\u{1b}[6n")
+    r.position(11u64)
+    let _ = r.print_above("after picture", Option.None, .None)
+    assert r.row_at(11u64) is .Some(v) && v == " after picture"
+    r.columns = 40u64
+    r.update(st([">"], 0u64, 2u64))
+    let redraw: str = r.flush()
+    assert redraw.contains(" \u{1b}P0;1qFAKE\u{1b}\\\r")
+    assert redraw.contains("after picture")
+}
+
+test "scrollback redraws whole at a new width unless foreign shell output is in it" {
+    let r: Renderer = Renderer.with_size(42u64, 6u64)
+    r.update(st(["> "], 0u64, 2u64))
+    let _ = r.flush()
+    for _i in 0..10u64 {
+        let _ = r.print_above("████████████████████████████████████████", Option.None, .Fill { glyph: "█" })
+    }
+    r.columns = 22u64
+    let whole: str = r.flush()
+    assert whole.contains("\u{1b}[2J\u{1b}[3J")
+    let band20: str = "████████████████████"
+    let sep: str = " ${band20}\r\n"
+    assert whole.split(sep).len() - 1u64 == 10u64
+    let band21: str = "█████████████████████"
+    assert !whole.contains(band21)
+    let _ = r.suspend()
+    let _ = r.resume()
+    r.columns = 32u64
+    let screen: str = r.flush()
+    assert !screen.contains("\u{1b}[3J")
+    let band30: str = "██████████████████████████████"
+    let sep30: str = " ${band30}\r\n"
+    assert screen.split(sep30).len() - 1u64 < 10u64
+}

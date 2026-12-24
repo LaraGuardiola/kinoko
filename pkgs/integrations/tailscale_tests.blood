@@ -1,0 +1,77 @@
+namespace integrations.tailscale
+
+
+test "tailnet parses running status, self DNS and peers" {
+    let status = "{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"omarchy.tail1.ts.net.\"},\"Peer\":{\"a\":{\"HostName\":\"OnePlus 12R\",\"OS\":\"android\",\"Online\":true}}}"
+    let got: Result<Tailnet, str> = parse_status(status)
+    let t: Result<Tailnet, str> = .Ok(Tailnet { dns: "omarchy.tail1.ts.net", peers: [Peer { name: "OnePlus 12R", os: "android", online: true }] })
+    // Compare piecewise (Tailnet has no Eq derive).
+    let v = match got { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let want = match t { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert v.dns == want.dns
+    assert v.peers.len() == 1u64
+    assert v.peers[0] == want.peers[0]
+}
+
+test "not installed, stopped, malformed and no DNS name explain themselves" {
+    let not_installed: RunResult = RunResult { code: 127, out: "" }
+    let r: Result<Tailnet, str> = tailnet_with({ cmd => { let _ = cmd; RunResult { code: not_installed.code, out: not_installed.out.clone() } } })
+    match r {
+        .Err(msg) => assert msg.starts_with("Tailscale is not installed"),
+        .Ok(_) => assert false,
+    }
+    match parse_status("{\"BackendState\":\"Stopped\"}") {
+        .Err(msg) => assert msg == "Tailscale is stopped: run `tailscale up`",
+        .Ok(_) => assert false,
+    }
+    match parse_status("{\"BackendState\":\"NeedsLogin\"}") {
+        .Err(msg) => assert msg == "Tailscale is needslogin: run `tailscale up`",
+        .Ok(_) => assert false,
+    }
+    match parse_status("boom") {
+        .Err(msg) => assert msg.starts_with("tailscale status failed"),
+        .Ok(_) => assert false,
+    }
+    match parse_status("{\"BackendState\":\"Running\",\"Self\":{}}") {
+        .Err(msg) => assert msg.starts_with("Tailscale has no DNS name"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "expose/funnel build exact commands and URLs; unexpose turns them off" {
+    let calls: Vec<Vec<str>> = []
+    let r: Result<str, str> = expose_with(ExposeOptions { port: 7878u16, public_port: 8443u16, funnel: false, dns: "m.ts.net" }, { cmd => { calls.push(cmd.clone()); RunResult { code: 0, out: "" } } })
+    assert r is .Ok("https://m.ts.net:8443")
+    assert calls[0].len() == 6u64
+    assert calls[0][0] == "tailscale" && calls[0][1] == "serve" && calls[0][2] == "--bg" && calls[0][3] == "--yes" && calls[0][4] == "--https=8443" && calls[0][5] == "http://127.0.0.1:7878"
+
+    let calls2: Vec<Vec<str>> = []
+    let f: Result<str, str> = expose_with(ExposeOptions { port: 7878u16, public_port: 443u16, funnel: true, dns: "m.ts.net" }, { cmd => { calls2.push(cmd.clone()); RunResult { code: 0, out: "" } } })
+    assert f is .Ok("https://m.ts.net")
+    assert calls2[0][1] == "funnel"
+
+    unexpose_with(8443u16, false, { cmd => { calls.push(cmd.clone()); RunResult { code: 0, out: "" } } })
+    assert calls[1].len() == 5u64
+    assert calls[1][0] == "tailscale" && calls[1][1] == "serve" && calls[1][2] == "--yes" && calls[1][3] == "--https=8443" && calls[1][4] == "off"
+}
+
+test "a refusal comes back with the actionable hint" {
+    let denied: Result<str, str> = expose_with(ExposeOptions { port: 1u16, public_port: 8443u16, funnel: false, dns: "m" }, { cmd => { let _ = cmd; RunResult { code: 1, out: "Access denied: serve config denied" } } })
+    match denied {
+        .Err(msg) => assert std.text.contains(msg, "sudo tailscale set --operator=$$USER"),
+        .Ok(_) => assert false,
+    }
+    assert std.text.contains(hint("certificate not enabled", false), "enable HTTPS certificates")
+    assert std.text.contains(hint("funnel not allowed by policy", true), "nodeAttrs \"funnel\"")
+}
+
+test "run_command captures a real child and reports a missing program" {
+    provide { std.sys.SystemProcess } {
+        let ok: RunResult = run_command(["sh", "-c", "echo hi"])
+        assert ok.code == 0
+        assert std.text.trim(ok.out) == "hi"
+        let bad: RunResult = run_command(["definitely-not-a-kinoko-command-xyz"])
+        assert bad.code == 127
+        assert std.text.contains(bad.out, "is not installed")
+    }
+}

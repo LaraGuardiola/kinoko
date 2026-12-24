@@ -1,0 +1,190 @@
+// Pure pieces of the Telegram bridge's message/command/callback behavior used by the hub:
+// slash command parsing, stale-message check, inline button actions and button builders.
+namespace integrations.bridge
+
+pub const STALE_S: u64 = 300
+pub const ABOUT_MAX: u64 = 500
+
+pub struct SlashCommand {
+    pub name: str,
+    pub arg: str,
+}
+
+/// Parses `/name[@bot] rest of args` the way Kinoko's bridge does: name lowercased with an
+/// optional @bot suffix dropped, arguments joined by single spaces.
+pub fn parse_command(text: str) -> Option<SlashCommand> {
+    let trimmed: str = std.text.trim(text)
+    if !trimmed.starts_with("/") || trimmed.len() < 2u64 { return .None }
+    let body: str = trimmed[1..trimmed.len()].clone()
+    let tokens: Vec<str> = body.split_whitespace()
+    if tokens.len() == 0 { return .None }
+    let raw_name: str = tokens[0].clone()
+    let at: u64 = std.bytes.find_byte(raw_name, 0u64, raw_name.len(), '@')
+    let base: str = if at > 0u64 { raw_name[0..at].clone() } else { raw_name }
+    let name: str = std.text.lower(base)
+    let args: Vec<str> = Vec.new()
+    for i in 1..tokens.len() { args.push(tokens[i].clone()) }
+    .Some(SlashCommand { name, arg: std.text.join(args, " ") })
+}
+
+/// Messages older than five minutes when the hub reads them are not obeyed.
+pub fn is_stale(date_epoch_s: Option<u64>, now_ms: u64) -> bool {
+    match date_epoch_s {
+        .Some(d) => now_ms / 1000u64 > d && now_ms / 1000u64 - d > STALE_S,
+        .None => false,
+    }
+}
+
+pub enum CallbackAction {
+    Approval { answer: str, agent: str, request: str },
+    Select { agent: str },
+    New { index: u64 },
+    Model { index: u64 },
+    None,
+}
+
+fn parse_index(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Decodes the inline button callback_data shapes the bridge creates.
+pub fn callback_action(data: Option<str>) -> CallbackAction {
+    let raw: str = data ?? ""
+    let parts: Vec<str> = raw.split(":")
+    if parts.len() == 0 { return CallbackAction.None }
+    let kind: str = parts[0].clone()
+    if kind == "ap" && parts.len() >= 4 {
+        return CallbackAction.Approval { answer: parts[1].clone(), agent: parts[2].clone(), request: parts[3].clone() }
+    }
+    if kind == "sel" && parts.len() >= 2 {
+        return CallbackAction.Select { agent: parts[1].clone() }
+    }
+    if kind == "new" && parts.len() >= 2 {
+        match parse_index(parts[1].clone()) {
+            .Some(idx) => return CallbackAction.New { index: idx },
+            .None => (),
+        }
+    }
+    if kind == "mod" && parts.len() >= 2 {
+        match parse_index(parts[1].clone()) {
+            .Some(idx) => return CallbackAction.Model { index: idx },
+            .None => (),
+        }
+    }
+    CallbackAction.None
+}
+
+pub fn approval_callback(answer: str, agent: str, id: str) -> str {
+    "ap:${answer}:${agent}:${id}"
+}
+
+pub fn select_callback(agent: str) -> str {
+    "sel:${agent}"
+}
+
+pub fn new_callback(index: u64) -> str {
+    "new:${index}"
+}
+
+pub fn model_callback(index: u64) -> str {
+    "mod:${index}"
+}
+
+/// Approval buttons: Allow / Deny, then Allow for this session.
+pub fn approval_buttons(agent: str, id: str) -> Vec<Vec<integrations.telegram.TgButton>> {
+    let allow: integrations.telegram.TgButton = integrations.telegram.TgButton {
+        text: "✅ Allow",
+        callback_data: approval_callback("y", agent, id),
+    }
+    let deny: integrations.telegram.TgButton = integrations.telegram.TgButton {
+        text: "❌ Deny",
+        callback_data: approval_callback("n", agent, id),
+    }
+    let session: integrations.telegram.TgButton = integrations.telegram.TgButton {
+        text: "✅ This session",
+        callback_data: approval_callback("s", agent, id),
+    }
+    [[allow, deny], [session]]
+}
+
+/// Inline buttons for the live agents (not exited), up to ten.
+pub fn agent_buttons(list: Vec<integrations.bridge_text.AgentInfo>) -> Vec<Vec<integrations.telegram.TgButton>> {
+    let out: Vec<Vec<integrations.telegram.TgButton>> = Vec.new()
+    for a in list {
+        if a.state == "exited" { continue }
+        if out.len() >= 10u64 { break }
+        let label: str = "${a.project} · ${integrations.bridge_text.state_word(a.clone())}"
+        out.push([integrations.telegram.TgButton { text: label, callback_data: select_callback(a.id.clone()) }])
+    }
+    out
+}
+
+/// The short text a successful command replied with; a refused reply's detail otherwise.
+pub fn reply_note(refused: Option<str>, result_text: Option<str>, fallback: str) -> str {
+    match refused {
+        .Some(d) => d.clone(),
+        .None => match result_text {
+            .Some(t) => t.clone(),
+            .None => fallback.clone(),
+        },
+    }
+}
+
+/// The bridge polls only when switched on and paired to a chat.
+pub fn should_poll(settings: integrations.settings.TelegramSettings) -> bool {
+    settings.on && settings.chat is .Some(_)
+}
+
+/// Only the one paired private chat is obeyed.
+pub fn obeys_chat(settings: integrations.settings.TelegramSettings, chat_id: i64) -> bool {
+    match settings.chat {
+        .Some(paired) => paired == chat_id,
+        .None => false,
+    }
+}
+
+/// The message for a run that ended, or None when it stays quiet (aborted, notify off and not
+/// started from the chat).
+pub fn run_end_text(
+    settings: integrations.settings.TelegramSettings,
+    info: integrations.bridge_text.AgentInfo,
+    reason: str,
+    ms: u64,
+    reply: str,
+    detail: Option<str>,
+    from_chat: bool,
+) -> Option<str> {
+    if reason == "aborted" || !(settings.notify || from_chat) { return .None }
+    .Some(integrations.bridge_text.ended_text(info, reason, ms, reply, detail))
+}
+
+pub struct ApprovalPrompt {
+    pub text: str,
+    pub buttons: Vec<Vec<integrations.telegram.TgButton>>,
+}
+
+/// The approval question and buttons when approvals are on; None otherwise.
+pub fn approval_prompt(
+    settings: integrations.settings.TelegramSettings,
+    project: str,
+    agent: str,
+    request: str,
+    call: core.ToolCall,
+    reason: str,
+) -> Option<ApprovalPrompt> {
+    if !settings.approvals { return .None }
+    .Some(ApprovalPrompt {
+        text: integrations.bridge_text.approval_text(project, call, reason),
+        buttons: approval_buttons(agent, request),
+    })
+}
+
+/// Prompt text with files from the phone already saved (`with_uploads`) is what the hub sends.
+pub fn prompt_with_files(text: str, saved: Vec<integrations.uploads.SavedFile>) -> str {
+    integrations.uploads.with_uploads(text, saved)
+}

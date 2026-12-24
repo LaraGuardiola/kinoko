@@ -1,0 +1,61 @@
+/// User home resolution and ~/.kinoko path helpers.
+namespace store.home;
+
+pub fn user_home() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => if h.len() > 0u64 { .Some(h) } else { .None },
+        .None => match std.sys.Env.var("USERPROFILE") {
+            .Some(h) => if h.len() > 0u64 { .Some(h) } else { .None },
+            .None => .None,
+        },
+    }
+}
+
+pub fn kinoko_dir(home: str) -> str {
+    std.path.join(home, ".kinoko")
+}
+
+/// A path under ~/.kinoko (e.g. `kinoko_path(home, "config.json")`).
+pub fn kinoko_path(home: str, name: str) -> str {
+    std.path.join(kinoko_dir(home), name)
+}
+
+pub fn project_kinoko_dir(cwd: str) -> str {
+    std.path.join(cwd, ".kinoko")
+}
+
+pub fn project_kinoko_path(cwd: str, name: str) -> str {
+    std.path.join(project_kinoko_dir(cwd), name)
+}
+
+pub fn sessions_dir(home: str) -> str {
+    std.path.join(kinoko_dir(home), "sessions")
+}
+
+pub fn config_path(home: str) -> str {
+    kinoko_path(home, "config.json")
+}
+
+pub fn models_path(home: str) -> str {
+    kinoko_path(home, "models.json")
+}
+
+pub fn thinking_path(home: str) -> str {
+    kinoko_path(home, "thinking.json")
+}
+
+pub fn profiles_path(home: str) -> str {
+    kinoko_path(home, "profiles.json")
+}
+
+pub fn profile_path(home: str) -> str {
+    kinoko_path(home, "profile.json")
+}
+
+pub fn disabled_path(home: str) -> str {
+    kinoko_path(home, "disabled.json")
+}
+
+pub fn history_path(home: str) -> str {
+    kinoko_path(home, "history.jsonl")
+}

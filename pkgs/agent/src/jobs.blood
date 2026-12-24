@@ -1,0 +1,469 @@
+/// Background jobs: a command started detached, its output logged to a file, and end notes
+/// (jobs.ts / src/shell.ts). Poll-based so the agent loop stays non-blocking.
+namespace agent
+
+@derive(Copy, std.Eq, std.Show)
+pub enum JobState {
+    Running,
+    Done,
+    Failed,
+    Killed,
+}
+
+pub struct Job {
+    pub id: u64,
+    pub command: str,
+    pub cwd: str,
+    pub pid: u32,
+    pub started: i64,
+    pub ended: Option<i64> = .None,
+    pub state: JobState = JobState.Running,
+    pub code: Option<i32> = .None,
+    pub log: str = "",
+    pub leftover: bool = false,
+}
+
+pub struct JobEntry {
+    pub job: Job,
+    pub status_path: str,
+}
+
+pub struct JobsState {
+    pub dir: str,
+    pub next_id: u64 = 1u64,
+    pub stamp: str = "",
+    pub entries: Vec<JobEntry> = [],
+    pub ended_events: Vec<Job> = [],
+}
+
+pub fn jobs_new(dir: str) -> std.sync.Shared<std.sync.Mutex<JobsState>> needs { std.sys.Clock } {
+    // date +%Y%m%d-%H%M%S style stamp (stability matters only for file naming)
+    let ms: i64 = now_ms()
+    let stamp: str = "j${ms}"
+    std.sync.Shared.new_mutex<JobsState>(JobsState { dir: dir.clone(), stamp, ended_events: [] })
+}
+
+pub fn jobs_close(move jobs: std.sync.Shared<std.sync.Mutex<JobsState>>) {
+    std.sync.Shared.release_mutex(move jobs)
+}
+
+/// The last `n` lines of output, carriage returns resolved, ANSI colours and trailing blanks out.
+pub fn last_lines(text: str, n: u64) -> Vec<str> {
+    // Remove terminal escape sequences ESC [ ... final-letter.
+    let plain: str = ""
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 27u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == '[' {
+            i += 2u64
+            while i < text.len() {
+                let c: u8 = text.byte(i)
+                i += 1u64
+                if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) { break }
+            }
+            continue
+        }
+        plain.push(text[i..i + 1u64])
+        i += 1u64
+    }
+    let rows: Vec<str> = plain.split("\n")
+    let cleaned: Vec<str> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let last_cr: Option<u64> = .None
+        for k in 0..row.len() {
+            if row.byte(k) == 13u8 { last_cr = .Some(k) }
+        }
+        let seg: str = match last_cr {
+            .Some(at) => row[at + 1u64..row.len()].clone(),
+            .None => row.clone(),
+        }
+        cleaned.push(std.text.trim_end(seg))
+    }
+    let end_raw: u64 = cleaned.len()
+    let end: u64 = loop (k: u64 = end_raw) {
+        if k == 0u64 { break 0u64 }
+        match cleaned.get_view(k - 1u64) {
+            .Some(row) => if row.len() == 0u64 { continue(k - 1u64) } else { break k },
+            .None => break k,
+        }
+    }
+    let start: u64 = if end > n { end - n } else { 0u64 }
+    let out: Vec<str> = Vec.with_capacity(end - start)
+    for k in start..end {
+        if cleaned.get_cloned(k) is .Some(row) { out.push(row) }
+    }
+    out
+}
+
+/// "45s", "3m 12s", "1h 5m".
+pub fn elapsed(ms: i64) -> str {
+    let total: i64 = if ms < 0i64 { 0i64 } else { (ms + 500i64) / 1000i64 }
+    if total < 60i64 { return "${total}s" }
+    if total < 3600i64 {
+        return "${total / 60i64}m ${total % 60i64}s"
+    }
+    "${total / 3600i64}h ${(total % 3600i64) / 60i64}m"
+}
+
+pub fn left_note(pid: u32, after: str) -> str {
+    "It left processes running on their own (& or nohup): kinoko does not watch them and nobody is told when they end; ${after}. To stop them: ${ktools.stop_hint(pid)}. To be told when something ends, run it with background: true, without & or nohup."
+}
+
+/// What the agent is told when a job ends: how, how long, its last lines, the full log.
+pub fn end_note(job: Job, tail: Vec<str>) -> str needs { std.sys.Clock } {
+    let how: str = if job.state is JobState.Killed {
+        "was stopped"
+    } else if job.state is JobState.Done {
+        "finished (exit 0)"
+    } else {
+        let code_text: str = match job.code {
+            .Some(c) => "${c}",
+            .None => "?",
+        }
+        "failed (exit ${code_text})"
+    }
+    let ended: i64 = match job.ended { .Some(e) => e, .None => now_ms() }
+    let took: str = elapsed(ended - job.started)
+    let last: str = if tail.len() > 0u64 {
+        let joined: str = std.text.join(tail, "\n")
+        "\nLast lines:\n```\n${joined}\n```"
+    } else {
+        "\nIt printed nothing."
+    }
+    let left: str = if job.leftover {
+        "\n${left_note(job.pid, "they end when kinoko quits")}"
+    } else {
+        ""
+    }
+    "[kinoko] Background job #${job.id} ${how} after ${took}: `${job.command}`${last}\nFull output: ${job.log}${left}"
+}
+
+priv fn shell_command(script: str) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    cmd
+}
+
+priv fn group_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 || std.os.target() is .Windows { return false }
+    let cmd: std.sys.Command = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "kill -0 -${pid}")
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match out_opt {
+        .Some(out) => out.status is std.sys.Exit.Code { code: 0u8 },
+        .None => false,
+    }
+}
+
+priv fn status_code(path: str) -> Option<i32> needs { std.sys.Fs } {
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let trimmed: str = text.trim()
+    if trimmed.len == 0u64 { return .None }
+    try {
+        .Some(std.num.parse_i64(trimmed)?.to_i32())
+    } catch {
+        std.Overflow { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn jobs_start(
+    jobs: std.sync.Shared<std.sync.Mutex<JobsState>>,
+    command: str,
+    cwd: str,
+) -> Job needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (dir, stamp, id): (str, str, u64) = std.sync.Shared.with_mutex<JobsState, (str, str, u64)>(
+        jobs,
+        |mut st: JobsState| -> (str, str, u64) {
+            let id: u64 = st.next_id
+            st.next_id += 1u64
+            (st.dir.clone(), st.stamp.clone(), id)
+        },
+    )
+    let _ = try { Result<(), std.sys.IoError>.Ok(std.sys.Fs.make_dir_all(dir.clone())?) } catch { std.sys.IoError { .. } => Result<(), std.sys.IoError>.Err(std.sys.IoError { path: dir.clone(), kind: std.sys.IoKind.Other { code: 0i32 } }) }
+    let log: str = std.path.join(dir.clone(), "${stamp}-${id}.log")
+    let status: str = std.path.join(dir.clone(), ".status-${stamp}-${id}")
+    let started: i64 = now_ms()
+    // Pre-create the log 0600 (append keeps the private mode).
+    let os_log: std.path.OsPath = std.path.OsPath.from_str(log)
+    let created: bool = try {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(os_log, std.sys.OpenHow.Truncate, 384u32)?
+        std.sys.Fs.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = created
+    let script: str = "(\n${command}\n)\n__kinoko_code=$$?\nprintf '%s' \"$$__kinoko_code\" > '${status}'"
+    let cmd: std.sys.Command = shell_command(script)
+    if cwd.len > 0u64 { std.sys.in_dir(mut cmd, cwd) }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: log.clone(), append: true },
+        stderr: std.sys.Stream.File { path: log.clone(), append: true },
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let spawn_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+        Result< std.sys.IoChild, std.sys.IoError >.Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        err => Result< std.sys.IoChild, std.sys.IoError >.Err(err),
+    }
+    let mut_pid: u32 = 0u32
+    let mut_state: JobState = JobState.Running
+    match spawn_res {
+        .Ok(child) => {
+            match std.sys.IoChild.detach(move child) {
+                .Ok(pid) => { mut_pid = pid },
+                .Err(e) => {
+                    let std.sys.IoDetachError { child: leftover, error: _ } = e
+                    std.sys.IoChild.abort(move leftover)
+                    mut_state = JobState.Failed
+                },
+            }
+        },
+        .Err(err) => {
+            let _ = err
+            mut_state = JobState.Failed
+        },
+    }
+    let stored: Job = Job {
+        id,
+        command: command.clone(),
+        cwd: cwd.clone(),
+        pid: mut_pid,
+        started,
+        ended: if mut_state is JobState.Running { .None } else { .Some(now_ms()) },
+        state: mut_state,
+        code: if mut_state is JobState.Running { .None } else { .Some(1i32) },
+        log,
+        leftover: false,
+    }
+    std.sync.Shared.with_mutex<JobsState, ()>(jobs, |mut st: JobsState| {
+        st.entries.push(JobEntry { job: stored.clone(), status_path: status.clone() })
+    })
+    stored
+}
+
+pub fn jobs_list(jobs: std.sync.Shared<std.sync.Mutex<JobsState>>) -> Vec<Job> {
+    std.sync.Shared.with_mutex<JobsState, Vec<Job>>(jobs, |mut st: JobsState| -> Vec<Job> {
+        let out: Vec<Job> = Vec.with_capacity(st.entries.len())
+        for e in st.entries { out.push(e.job.clone()) }
+        out
+    })
+}
+
+pub fn jobs_running(jobs: std.sync.Shared<std.sync.Mutex<JobsState>>) -> u64 {
+    std.sync.Shared.with_mutex<JobsState, u64>(jobs, |mut st: JobsState| -> u64 {
+        let n: u64 = 0u64
+        for e in st.entries { if e.job.state is JobState.Running { n += 1u64 } }
+        n
+    })
+}
+
+pub fn jobs_tail(
+    jobs: std.sync.Shared<std.sync.Mutex<JobsState>>,
+    id: u64,
+    n: u64,
+) -> Vec<str> needs { std.sys.Fs } {
+    let log: Option<str> = std.sync.Shared.with_mutex<JobsState, Option<str>>(jobs, |mut st: JobsState| -> Option<str> {
+        for e in st.entries {
+            if e.job.id == id { return .Some(e.job.log.clone()) }
+        }
+        .None
+    })
+    let .Some(path) = log else { return Vec.new<str>() }
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return Vec.new<str>() }
+    let text: str = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => return Vec.new<str>(),
+        std.Malformed { .. } => return Vec.new<str>(),
+    }
+    last_lines(text, n)
+}
+
+pub fn jobs_ended(jobs: std.sync.Shared<std.sync.Mutex<JobsState>>, id: u64) -> bool {
+    std.sync.Shared.with_mutex<JobsState, bool>(jobs, |mut st: JobsState| -> bool {
+        for e in st.entries {
+            if e.job.id == id { return !(e.job.state is JobState.Running) }
+        }
+        true
+    })
+}
+
+priv fn jobs_refresh(jobs: std.sync.Shared<std.sync.Mutex<JobsState>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    std.sync.Shared.with_mutex<JobsState, ()>(jobs, |mut st: JobsState| {
+        let now: i64 = now_ms()
+        for i in 0..st.entries.len() {
+            if st.entries.get_view(i) is .Some(entry) {
+                if !(entry.job.state is JobState.Running) { continue }
+                let code: Option<i32> = status_code(entry.status_path.clone())
+                let alive: bool = group_alive(entry.job.pid)
+                let finished: bool = code is .Some(_) || !alive
+                if finished {
+                    let state: JobState = if entry.job.state is JobState.Killed {
+                        JobState.Killed
+                    } else if code is .Some(0i32) {
+                        JobState.Done
+                    } else {
+                        JobState.Failed
+                    }
+                    let finished_job: Job = Job {
+                        id: entry.job.id,
+                        command: entry.job.command.clone(),
+                        cwd: entry.job.cwd.clone(),
+                        pid: entry.job.pid,
+                        started: entry.job.started,
+                        ended: .Some(now),
+                        state,
+                        code,
+                        log: entry.job.log.clone(),
+                        leftover: !(state is JobState.Killed) && alive,
+                    }
+                    st.ended_events.push(finished_job.clone())
+                    let next_entry: JobEntry = JobEntry { job: finished_job, status_path: entry.status_path.clone() }
+                    let replaced: Vec<JobEntry> = Vec.with_capacity(st.entries.len())
+                    for k in 0..st.entries.len() {
+                        if k == i {
+                            replaced.push(next_entry.clone())
+                        } else if st.entries.get_view(k) is .Some(other) {
+                            replaced.push(JobEntry { job: other.job.clone(), status_path: other.status_path.clone() })
+                        }
+                    }
+                    st.entries = replaced
+                }
+            }
+        }
+    })
+}
+
+/// Polls running jobs once; returns the jobs that ended and have not been reported yet.
+pub fn jobs_poll(jobs: std.sync.Shared<std.sync.Mutex<JobsState>>) -> Vec<Job>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    jobs_refresh(jobs)
+    std.sync.Shared.with_mutex<JobsState, Vec<Job>>(jobs, |mut st: JobsState| -> Vec<Job> {
+        std.mem.take(mut st.ended_events)
+    })
+}
+
+/// Waits (polling) until job `id` is no longer running, up to `timeout_ms`.
+pub fn jobs_wait_ended(
+    jobs: std.sync.Shared<std.sync.Mutex<JobsState>>,
+    id: u64,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let waited: u64 = 0u64
+    while true {
+        jobs_refresh(jobs)
+        if jobs_ended(jobs, id) { return true }
+        if waited >= timeout_ms { return false }
+        let _ = pause_ms(5u64)
+        waited += 5u64
+    }
+    false
+}
+
+pub fn jobs_kill(jobs: std.sync.Shared<std.sync.Mutex<JobsState>>, id: u64) -> bool needs { std.sys.Process } {
+    let pid_opt: Option<u32> = std.sync.Shared.with_mutex<JobsState, Option<u32>>(jobs, |mut st: JobsState| -> Option<u32> {
+        let target: Option<u64> = loop (i: u64 = 0u64) {
+            if i >= st.entries.len() { break .None }
+            match st.entries.get_view(i) {
+                .Some(e) => if e.job.id == id && e.job.state is JobState.Running { break .Some(i) } else { continue(i + 1u64) },
+                .None => continue(i + 1u64),
+            }
+        }
+        let .Some(idx) = target else { return .None }
+        let .Some(entry) = st.entries.get_cloned(idx) else { return .None }
+        let pid: u32 = entry.job.pid
+        let mut_job: Job = entry.job.clone()
+        mut_job.state = JobState.Killed
+        let replaced: Vec<JobEntry> = Vec.with_capacity(st.entries.len())
+        for k in 0..st.entries.len() {
+            if k == idx {
+                replaced.push(JobEntry { job: mut_job.clone(), status_path: entry.status_path.clone() })
+            } else if st.entries.get_cloned(k) is .Some(other) {
+                replaced.push(JobEntry { job: other.job, status_path: other.status_path })
+            }
+        }
+        st.entries = replaced
+        .Some(pid)
+    })
+    let .Some(pid) = pid_opt else { return false }
+    if std.os.target() is .Windows || pid == 0u32 { return true }
+    let cmd: std.sys.Command = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "kill -TERM -- -${pid}")
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let _ = try { std.sys.Process.run_status(cmd)?; 0u64 } catch { std.sys.IoError { .. } => 0u64 }
+    true
+}
+
+pub fn jobs_kill_all(jobs: std.sync.Shared<std.sync.Mutex<JobsState>>) needs { std.sys.Process } {
+    let ids: Vec<u64> = std.sync.Shared.with_mutex<JobsState, Vec<u64>>(jobs, |mut st: JobsState| -> Vec<u64> {
+        let out: Vec<u64> = Vec.new<u64>()
+        for e in st.entries {
+            if e.job.state is JobState.Running || e.job.leftover { out.push(e.job.id) }
+        }
+        out
+    })
+    for id in ids { let _ = jobs_kill(jobs, id) }
+}
+
+/// Updates an agent with the jobs count (a `jobs` event on change) and delivers end notes.
+pub fn jobs_apply(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    jobs: std.sync.Shared<std.sync.Mutex<JobsState>>,
+) needs {
+    Provider,
+    ToolHost,
+    Extensions,
+    Events,
+    UsageHook,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    let ended: Vec<Job> = jobs_poll(jobs)
+    let running: u64 = jobs_running(jobs)
+    let last: u64 = std.sync.Shared.with_mutex<AgentState, u64>(a, |mut st: AgentState| -> u64 { st.jobs_running })
+    if running != last {
+        std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| { st.jobs_running = running })
+        announce(a, core.AgentEvent.Jobs { running })
+    }
+    for job in ended {
+        let body: str = end_note(job, jobs_tail(jobs, job.id, 15u64))
+        let state: AgentRunState = agent_state(a)
+        if state is AgentRunState.Running {
+            steer(a, body, [])
+        } else if job.state is JobState.Killed {
+            note(a, body.replace("[kinoko] ", ""))
+        } else {
+            let ok: bool = try {
+                let _ = prompt(a, body, [])?
+                true
+            } catch {
+                AgentError.AlreadyRunning => false,
+                AgentError.Session { .. } => false,
+                AgentError.MissingClient => false,
+            }
+            if !ok { steer(a, body, []) }
+        }
+    }
+}

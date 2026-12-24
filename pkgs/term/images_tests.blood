@@ -1,0 +1,78 @@
+namespace kterm;
+
+const PNG_IMG_B64: str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFUlEQVR4nAXBAQEAAACAEP9PF0JQGR7vBPykAXTzAAAAAElFTkSuQmCC";
+
+priv fn test_png() -> Vec<u8> {
+    let out: Vec<u8> = try { std.enc.base64_decode_vec(PNG_IMG_B64, std.enc.Base64.Standard)? } catch {
+        std.Malformed { .. } => [],
+    }
+    out
+}
+
+test "registry numbers only grow; placeholders pick images once each in order" {
+    let reg: ImageRegistry = ImageRegistry.new()
+    let a: core.Image = core.Image { mime: "image/png", data: "A" }
+    let b: core.Image = core.Image { mime: "image/png", data: "B" }
+    assert reg.add(move a) == "[Image #1]"
+    assert reg.add(move b) == "[Image #2]"
+    let got: Vec<core.Image> = reg.attached("see [Image #2] and [Image #1], again [Image #2]")
+    assert got.len() == 2u64 && got[0].data == "B" && got[1].data == "A"
+    assert reg.attached("deleted one: [Image #9], none: [Image #").len() == 0u64
+    let resumed: ImageRegistry = ImageRegistry.new()
+    resumed.start_after(3u64)
+    assert resumed.add(core.Image { mime: "image/png", data: "A" }) == "[Image #4]"
+}
+
+test "mime sniffing and to_image reasons" {
+    let png: Vec<u8> = test_png()
+    assert sniff_mime(png.view_of()) is .Some(.Png)
+    assert sniff_mime([0xffu8, 0xd8, 0xff, 0xe0]) is .Some(.Jpeg)
+    assert sniff_mime(b"GIF89a") is .Some(.Gif)
+    assert sniff_mime(b"RIFF\x00\x00\x00\x00WEBPVP8 ") is .Some(.Webp)
+    assert to_image(png.view_of()) is .Ok { image: img } && img.mime == "image/png" && img.data == PNG_IMG_B64
+    assert to_image([]) is .Err { message: m1 } && m1 == "no image in the clipboard"
+    assert to_image(b"hello") is .Err { message: m2 } && m2.contains("not a PNG")
+    let huge: Vec<u8> = Vec.filled<u8>(MAX_IMAGE_BYTES + 1u64, 0u8)
+    huge[0] = 0x89u8; huge[1] = 0x50u8; huge[2] = 0x4eu8; huge[3] = 0x47u8
+    assert to_image(huge.view_of()) is .Err { message: m3 } && m3.contains("too large")
+}
+
+test "image path parsing: quoted, backslashed, file://, ~, windows; else none" {
+    assert image_path_of("/tmp/shot.png", "/home/u") is .Some(p) && p == "/tmp/shot.png"
+    assert image_path_of("'/tmp/my shot.PNG' ", "/home/u") is .Some(p) && p == "/tmp/my shot.PNG"
+    assert image_path_of("/tmp/my\\ shot.jpg", "/home/u") is .Some(p) && p == "/tmp/my shot.jpg"
+    assert image_path_of("file:///tmp/a%20b.webp", "/home/u") is .Some(p) && p == "/tmp/a b.webp"
+    assert image_path_of("~/a.gif", "/home/u") is .Some(p) && p == "/home/u/a.gif"
+    assert image_path_of("look at /tmp/a.png\nplease", "/home/u") is .None
+    assert image_path_of("notes.md", "/home/u") is .None
+    assert image_path_of("C:\\Users\\me\\Pictures\\shot.png", "/home/u") is .Some(p) && p == "C:\\Users\\me\\Pictures\\shot.png"
+    assert image_path_of("\"C:\\Users\\me\\my shot.png\"", "/home/u") is .Some(p) && p == "C:\\Users\\me\\my shot.png"
+    assert image_path_of("\\\\nas\\photos\\a.jpg", "/home/u") is .Some(p) && p == "\\\\nas\\photos\\a.jpg"
+    assert image_path_of("file:///C:/Users/me/a%20b.png", "/home/u") is .Some(p) && p == "C:/Users/me/a b.png"
+}
+
+test "image_from_file reads existing images relative to cwd and reports missing/invalid" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kterm-img")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = std.r#test.TempDir.path(tmp)
+        let png: Vec<u8> = test_png()
+        std.sys.Fs.write(std.path.join(base.clone(), "shot.png"), png)?
+        let fake: Vec<u8> = []
+        fake.push_bytes("text")
+        std.sys.Fs.write(std.path.join(base.clone(), "fake.png"), fake)?
+        let got: FileImageResult = image_from_file("shot.png", base.clone(), "")
+        assert got is .Loaded { image: img } && img.mime == "image/png" && img.data == PNG_IMG_B64
+        let bad: FileImageResult = image_from_file(std.path.join(base.clone(), "fake.png"), "/", "")
+        assert bad is .Error { message } && message.contains("not a PNG")
+        let miss: FileImageResult = image_from_file("missing.png", base, "")
+        assert miss is .Missing
+    }
+}
+
+test "clipboard image without Wayland/X11 reports why" {
+    provide { std.sys.Host } {
+        let got: ImageResult = clipboard_image(false, false)
+        assert got is .Err { message } && message.contains("needs Wayland or X11")
+    }
+}

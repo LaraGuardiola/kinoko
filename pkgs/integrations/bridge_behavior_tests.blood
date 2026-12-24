@@ -1,0 +1,95 @@
+namespace integrations.bridge
+
+test "slash commands strip @bot, lowercase the name and join arguments" {
+    let c = match parse_command("  /Agents@kinoko_bot  one   two  ") { .Some(v) => v, .None => { assert false; return } }
+    assert c.name == "agents"
+    assert c.arg == "one two"
+    let stop = match parse_command("/stop") { .Some(v) => v, .None => { assert false; return } }
+    assert stop.name == "stop" && stop.arg == ""
+    assert parse_command("hello") is .None
+    assert parse_command("/") is .None
+}
+
+test "stale messages are those older than 300 seconds" {
+    assert !is_stale(.None, 1_000_000u64)
+    assert !is_stale(.Some(1000u64), 1_300_000u64)
+    assert is_stale(.Some(1000u64), 1_301_000u64)
+}
+
+test "callback data decodes graph actions and ignores unknown" {
+    match callback_action(.Some("ap:s:a1:q1")) {
+        CallbackAction.Approval { answer, agent, request } => {
+            assert answer == "s" && agent == "a1" && request == "q1"
+        },
+        _ => assert false,
+    }
+    match callback_action(.Some("sel:a1")) {
+        CallbackAction.Select { agent } => assert agent == "a1",
+        _ => assert false,
+    }
+    match callback_action(.Some("new:2")) {
+        CallbackAction.New { index } => assert index == 2u64,
+        _ => assert false,
+    }
+    match callback_action(.Some("mod:1")) {
+        CallbackAction.Model { index } => assert index == 1u64,
+        _ => assert false,
+    }
+    assert callback_action(.Some("nope:x")) is CallbackAction.None
+    assert callback_action(.None) is CallbackAction.None
+    assert approval_callback("y", "a1", "q1") == "ap:y:a1:q1"
+    assert select_callback("a1") == "sel:a1"
+    assert new_callback(3u64) == "new:3"
+    assert model_callback(4u64) == "mod:4"
+}
+
+test "approval and agent buttons carry the expected callback data" {
+    let buttons = approval_buttons("a1", "q1")
+    assert buttons.len() == 2u64
+    assert buttons[0][0].callback_data == "ap:y:a1:q1"
+    assert buttons[0][1].callback_data == "ap:n:a1:q1"
+    assert buttons[1][0].callback_data == "ap:s:a1:q1"
+
+    let list: Vec<integrations.bridge_text.AgentInfo> = [
+        integrations.bridge_text.AgentInfo { id: "a1", project: "kinoko", state: "running" },
+        integrations.bridge_text.AgentInfo { id: "a2", project: "web", state: "exited" },
+    ]
+    let agent_btns = agent_buttons(list)
+    assert agent_btns.len() == 1u64
+    assert agent_btns[0][0].text == "kinoko · working"
+    assert agent_btns[0][0].callback_data == "sel:a1"
+}
+
+test "bridge switches: only paired on chat polls and obeys that chat; approval and run-end rules" {
+    let s = integrations.settings.TelegramSettings { token: "t", bot: "b", chat: .Some(777i64), name: .Some("Lara"), notify: true, prompts: true, approvals: true, on: true }
+    assert should_poll(s.clone())
+    assert obeys_chat(s.clone(), 777i64)
+    assert !obeys_chat(s.clone(), 999i64)
+    let off = integrations.settings.TelegramSettings { token: "t", bot: "b", chat: .Some(777i64), on: false }
+    assert !should_poll(off)
+    let unpaired = integrations.settings.TelegramSettings { token: "t", bot: "b", notify: true, prompts: true, approvals: true, on: true }
+    assert !should_poll(unpaired)
+    assert !obeys_chat(unpaired, 1i64)
+
+    let info = integrations.bridge_text.AgentInfo { id: "a1", project: "kinoko", state: "idle" }
+    let quiet = run_end_text(s.clone(), info.clone(), "aborted", 1000u64, "x", .None, true)
+    assert quiet is .None
+    let off_notify = integrations.settings.TelegramSettings { token: "t", bot: "b", chat: .Some(777i64), notify: false, prompts: true, approvals: true, on: true }
+    assert run_end_text(off_notify.clone(), info.clone(), "done", 1000u64, "hi", .None, false) is .None
+    let from_chat = run_end_text(off_notify, info.clone(), "done", 1000u64, "hi", .None, true)
+    assert from_chat is .Some("🍄 <b>kinoko</b> · done in 1s\n\nhi")
+
+    let call = core.ToolCall { id: "c", name: "bash", args: core.jsonx.parse_opt("{\"command\":\"sudo ls\"}") ?? .Null }
+    let prompt = match approval_prompt(s.clone(), "kinoko", "a1", "q1", call.clone(), "why") { .Some(v) => v, .None => { assert false; return } }
+    assert prompt.text == "🔐 <b>kinoko</b> wants to run:\n<pre>sudo ls</pre>\nwhy"
+    assert prompt.buttons[0][0].callback_data == "ap:y:a1:q1"
+    let no_approvals = integrations.settings.TelegramSettings { token: "t", bot: "b", chat: .Some(777i64), approvals: false, notify: true, prompts: true, on: true }
+    assert approval_prompt(no_approvals, "kinoko", "a1", "q1", call, "why") is .None
+}
+
+test "integrations.bridge_text.HELP lists the bridge's commands like Kinoko's bridge-text" {
+    assert integrations.bridge_text.HELP.starts_with("Write to talk to the selected agent")
+    assert integrations.bridge_text.HELP.contains("/agents · pick an agent")
+    assert integrations.bridge_text.HELP.contains("/models · switch its model")
+    assert !integrations.bridge_text.HELP.contains("/help")
+}

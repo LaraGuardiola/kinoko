@@ -1,0 +1,142 @@
+/// Command-line parsing (src/args.ts): flags, resume switches, mode and a bare prompt.
+namespace kinoko;
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ArgsMode {
+    Tui,
+    Print,
+    Rpc,
+}
+
+pub fn ArgsMode.name(m: ArgsMode) -> str {
+    match m {
+        ArgsMode.Tui => "tui",
+        ArgsMode.Print => "print",
+        ArgsMode.Rpc => "rpc",
+    }
+}
+
+pub struct ParseResult {
+    pub prompt: Option<str> = .None
+    pub flags: Map<str, str> = Map.new<str, str>()
+    pub resume: bool = false
+    pub session: Option<str> = .None
+    pub mode: ArgsMode = .Tui
+    pub explicit_mode: bool = false
+    pub no_serve: bool = false
+    pub ephemeral: bool = false
+    pub plain_db: bool = false
+    pub db_path: Option<str> = .None
+}
+
+pub fn ParseResult.flag(r: ParseResult, key: str) -> Option<str> {
+    r.flags.lookup(key)
+}
+
+priv fn args_flag_key(key: str) -> Option<str> {
+    if key == "provider" { .Some("provider") }
+    else if key == "base-url" || key == "baseUrl" { .Some("baseUrl") }
+    else if key == "api-key" || key == "apiKey" { .Some("apiKey") }
+    else if key == "model" { .Some("model") }
+    else if key == "max-turns" || key == "maxTurns" { .Some("maxTurns") }
+    else if key == "max-cost" || key == "maxCost" { .Some("maxCost") }
+    else if key == "context-window" || key == "contextWindow" { .Some("contextWindow") }
+    else if key == "max-output-tokens" || key == "maxOutputTokens" { .Some("maxOutputTokens") }
+    else if key == "reasoning-effort" || key == "reasoningEffort" { .Some("reasoningEffort") }
+    else if key == "thinking-budget" || key == "thinkingBudget" { .Some("thinkingBudget") }
+    else if key == "thinking-replay" || key == "thinkingReplay" { .Some("thinkingReplay") }
+    else if key == "retries" { .Some("retries") }
+    else { .None }
+}
+
+pub fn parse_args(argv: Vec<str>) -> ParseResult {
+    let flags: Map<str, str> = Map.new<str, str>()
+    let prompt: Option<str> = .None
+    let resume: bool = false
+    let session: Option<str> = .None
+    let mode: ArgsMode = .Tui
+    let explicit_mode: bool = false
+    let no_serve: bool = false
+    let ephemeral: bool = false
+    let plain_db: bool = false
+    let db_path: Option<str> = .None
+
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let arg: str = argv.get_cloned(i) ?? ""
+        if arg == "--tui" {
+            mode = .Tui
+            explicit_mode = true
+        } else if arg == "--no-serve" || arg == "--standalone" {
+            no_serve = true
+        } else if arg == "--ephemeral" {
+            ephemeral = true
+        } else if arg == "--plain" {
+            plain_db = true
+        } else if arg == "--db" {
+            if i + 1u64 < argv.len() {
+                db_path = .Some(argv.get_cloned(i + 1u64) ?? "")
+                i += 1u64
+            }
+        } else if arg == "--mode" {
+            if i + 1u64 < argv.len() {
+                let next: str = argv.get_cloned(i + 1u64) ?? ""
+                if next == "tui" {
+                    mode = .Tui
+                    explicit_mode = true
+                    i += 1u64
+                } else if next == "print" {
+                    mode = .Print
+                    explicit_mode = true
+                    i += 1u64
+                } else if next == "rpc" {
+                    mode = .Rpc
+                    explicit_mode = true
+                    i += 1u64
+                }
+            }
+        } else if arg == "-c" {
+            resume = true
+        } else if arg == "-p" || arg == "--print" {
+            if i + 1u64 < argv.len() {
+                prompt = .Some(argv.get_cloned(i + 1u64) ?? "")
+            }
+            mode = .Print
+            explicit_mode = true
+            i += 1u64
+        } else if arg.starts_with("--") {
+            let key: str = arg[2u64..arg.len()].clone()
+            if key == "continue" || key == "c" {
+                resume = true
+            } else if key == "session" {
+                if i + 1u64 < argv.len() {
+                    session = .Some(argv.get_cloned(i + 1u64) ?? "")
+                } else {
+                    session = .None
+                }
+                i += 1u64
+            } else if args_flag_key(key) is .Some(mapped) {
+                if i + 1u64 < argv.len() {
+                    flags.insert(mapped, argv.get_cloned(i + 1u64) ?? "")
+                    i += 1u64
+                }
+            }
+        } else if prompt is .None {
+            prompt = .Some(arg.clone())
+        }
+        i += 1u64
+    }
+
+    ParseResult {
+        prompt,
+        flags,
+        resume,
+        session,
+        mode,
+        explicit_mode,
+        no_serve,
+        ephemeral,
+        plain_db,
+        db_path,
+    }
+}

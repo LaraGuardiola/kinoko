@@ -1,0 +1,17 @@
+/// Shared Post-Quantum error and cipher constants for Kinoko's Blood DB.
+namespace kinoko_db
+
+pub const PQ_ALGORITHM: str = "X25519-ML-KEM-768"
+pub const CIPHER_AES_256_GCM: u8 = 1u8
+pub const CIPHER_CHACHA20_POLY1305: u8 = 2u8
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PqError {
+    InvalidLength,
+    InvalidKey,
+    InvalidCiphertext,
+    BadTag,
+    Crypto,
+    Random,
+    Io,
+}

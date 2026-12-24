@@ -1,0 +1,43 @@
+namespace kterm;
+
+test "push_bytes decodes ASCII and UTF-8 split across reads" {
+    let inp: Input = Input.new()
+    let a: Vec<Key> = inp.push_bytes(b"hi")
+    assert a.len() == 2u64 && a[0].describe() == "char:h" && a[1].describe() == "char:i"
+    // U+2192 RIGHTWARDS ARROW = e2 86 92, one byte per read
+    let part1: [u8] = [0xe2u8]
+    let none1: Vec<Key> = inp.push_bytes(part1)
+    assert none1.len() == 0u64
+    let part2: [u8] = [0x86u8]
+    let none2: Vec<Key> = inp.push_bytes(part2)
+    assert none2.len() == 0u64
+    let part3: [u8] = [0x92u8]
+    let done: Vec<Key> = inp.push_bytes(part3)
+    assert done.len() == 1u64 && done[0].describe() == "char:→"
+}
+
+test "push_bytes handles split escape/CSI sequences and lone Esc flush" {
+    let inp: Input = Input.new()
+    let a: Vec<Key> = inp.push_bytes(b"\x1b[")
+    assert a.len() == 0u64
+    let b: Vec<Key> = inp.push_bytes(b"1;5C")
+    assert b.len() == 1u64 && b[0].describe() == "right:ctrl"
+    let c: Vec<Key> = inp.push_bytes(b"\x1b")
+    assert c.len() == 0u64
+    let fl: Vec<Key> = inp.flush()
+    assert fl.len() == 1u64 && is_escape(fl[0])
+}
+
+test "paste and key predicates" {
+    let inp: Input = Input.new()
+    let a: Vec<Key> = inp.push_bytes(b"\x1b[200~hello")
+    assert a.len() == 0u64 && inp.pasting()
+    let b: Vec<Key> = inp.push_bytes(b"\x1b[201~")
+    assert b.len() == 1u64 && b[0].char is .Some(ch) && ch == "hello" && !inp.pasting()
+    let c: Vec<Key> = inp.push_bytes(b"\r\x1b[13;2u\x03x\x1b[A")
+    assert c.len() == 5u64
+    assert is_enter(c[0]) && !is_shift_enter(c[0])
+    assert is_shift_enter(c[1])
+    assert is_ctrl_c(c[2]) && key_char(c[3]) == "x"
+    assert c[4].name is .Up
+}

@@ -1,0 +1,142 @@
+namespace ktools;
+
+/// Native DB-backed memory tools are not wired in this package (pkg/db owns KinokoDB); these
+/// helpers keep the exact argument validation/spec text so the agent package can supply a store.
+// Native DB-backed memory tools are not wired here (pkg/db owns KinokoDB).
+// Native DB-backed memory tools are not wired here (pkg/db owns KinokoDB).
+pub struct MemorySaveArgs {
+    pub kind: str,
+    pub title: str,
+    pub content: str,
+    pub tags: Vec<str>,
+    pub importance: Option<f64>,
+}
+
+pub struct MemorySearchArgs {
+    pub query: str,
+    pub kind: Option<str>,
+    pub limit: u64,
+}
+
+fn non_empty(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => if std.text.trim(s).len > 0u64 { Option.Some { value: std.text.trim(s) } } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+pub fn parse_memory_save(args: std.json.Value) -> Result<MemorySaveArgs, str> {
+    if !(args is .Object { .. }) { return Result.Err { error: "ERROR: memory_save: arguments must be an object" } };
+    let title: str = match non_empty(core.jsonx.object_get_str(args, "title")) {
+        .Some(v) => v,
+        .None => return Result.Err { error: "ERROR: memory_save: title must be a non-empty string" },
+    };
+    let content: str = match non_empty(core.jsonx.object_get_str(args, "content")) {
+        .Some(v) => v,
+        .None => return Result.Err { error: "ERROR: memory_save: content must be a non-empty string" },
+    };
+    let kind: str = match core.jsonx.object_get_str(args, "kind") {
+        .Some(v) => match non_empty(Option.Some(v)) {
+            .Some(k) => k,
+            .None => return Result.Err { error: "ERROR: memory_save: kind must be a non-empty string" },
+        },
+        .None => {
+            if core.jsonx.object_get(args, "kind") is .Some(_) {
+                return Result.Err { error: "ERROR: memory_save: kind must be a non-empty string" }
+            };
+            "fact"
+        },
+    };
+    let tags: Vec<str> = Vec.new();
+    if core.jsonx.object_get(args, "tags") is .Some(tags_val) {
+        let items: Vec<std.json.Value> = match core.jsonx.array_elems(tags_val) {
+            .Some(v) => v,
+            .None => return Result.Err { error: "ERROR: memory_save: tags must be an array of strings" },
+        };
+        for i in 0..items.len() {
+            match items[i].as_str() {
+                .Some(t) => {
+                    let trimmed: str = std.text.trim(t);
+                    if trimmed.len > 0u64 { tags.push(trimmed) }
+                },
+                .None => return Result.Err { error: "ERROR: memory_save: tags must be an array of strings" },
+            }
+        }
+    };
+    let importance: Option<f64> = match core.jsonx.object_get(args, "importance") {
+        .Some(val) => match val.as_f64() {
+            .Some(n) => {
+                if !std.f64.is_finite(n) || n < 0.0 || n > 1.0 {
+                    return Result.Err { error: "ERROR: memory_save: importance must be a number between 0 and 1" }
+                };
+                Option.Some(n)
+            },
+            .None => return Result.Err { error: "ERROR: memory_save: importance must be a number between 0 and 1" },
+        },
+        .None => Option.None,
+    };
+    Result.Ok { value: MemorySaveArgs { kind, title, content, tags, importance } }
+}
+
+pub fn parse_memory_search(args: std.json.Value) -> Result<MemorySearchArgs, str> {
+    if !(args is .Object { .. }) { return Result.Err { error: "ERROR: memory_search: arguments must be an object" } };
+    let query: str = match non_empty(core.jsonx.object_get_str(args, "query")) {
+        .Some(v) => v,
+        .None => return Result.Err { error: "ERROR: memory_search: query must be a non-empty string" },
+    };
+    let kind_opt: Option<str> = match core.jsonx.object_get(args, "kind") {
+        .Some(_) => match non_empty(core.jsonx.object_get_str(args, "kind")) {
+            .Some(v) => Option.Some(v),
+            .None => return Result.Err { error: "ERROR: memory_search: kind must be a non-empty string" },
+        },
+        .None => Option.None,
+    };
+    let limit: u64 = match core.jsonx.object_get(args, "limit") {
+        .Some(val) => match val.as_f64() {
+            .Some(n) => {
+                if !std.f64.is_finite(n) || n < 1.0 {
+                    return Result.Err { error: "ERROR: memory_search: limit must be a positive number" }
+                };
+                let truncated: u64 = std.f64.trunc(n).to_u64();
+                if truncated > 50u64 { 50u64 } else { truncated }
+            },
+            .None => return Result.Err { error: "ERROR: memory_search: limit must be a positive number" },
+        },
+        .None => 5u64,
+    };
+    Result.Ok { value: MemorySearchArgs { query, kind: kind_opt, limit } }
+}
+
+pub fn memory_unavailable(tool: str) -> str {
+    "${tool} unavailable: native Kino.Database requires the Mycelium AOT runtime (mycelium run / mycelium build)."
+}
+
+pub fn memory_specs() -> Vec<core.ToolSpec> {
+    let specs: Vec<core.ToolSpec> = Vec.new();
+    specs.push(core.ToolSpec {
+        name: "memory_save",
+        description: "Save a durable semantic memory (fact, preference, decision, or code pattern) to Kinoko's encrypted store.",
+        schema: schema(r#"{"type":"object","properties":{"kind":{"type":"string","description":"Category: fact, preference, decision, or code (default: fact)"},"title":{"type":"string","description":"Short descriptive title"},"content":{"type":"string","description":"Durable memory content"},"tags":{"type":"array","items":{"type":"string"},"description":"Optional tags"},"importance":{"type":"number","description":"Importance score from 0 to 1 (default: 0.5)"}},"required":["title","content"]}"#),
+    });
+    specs.push(core.ToolSpec {
+        name: "memory_search",
+        description: "Search durable semantic memories using hybrid FTS5 + vector cosine similarity.",
+        schema: schema(r#"{"type":"object","properties":{"query":{"type":"string","description":"Search query"},"kind":{"type":"string","description":"Optional category filter (fact, preference, decision, code)"},"limit":{"type":"number","description":"Maximum number of hits (default: 5)"}},"required":["query"]}"#),
+    });
+    specs
+}
+
+/// Arguments are validated, then the unavailable message is returned (no DB layer in this package).
+pub fn memory_save_unavailable(args: std.json.Value) -> core.ToolResult {
+    match parse_memory_save(args) {
+        Result.Ok { .. } => core.ToolResult { text: memory_unavailable("memory_save"), ok: false },
+        Result.Err { error } => core.ToolResult { text: error, ok: false },
+    }
+}
+
+pub fn memory_search_unavailable(args: std.json.Value) -> core.ToolResult {
+    match parse_memory_search(args) {
+        Result.Ok { .. } => core.ToolResult { text: memory_unavailable("memory_search"), ok: false },
+        Result.Err { error } => core.ToolResult { text: error, ok: false },
+    }
+}

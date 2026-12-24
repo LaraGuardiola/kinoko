@@ -1,0 +1,187 @@
+// Tailscale status/serve/funnel helpers (src/serve/tailscale.ts), with subprocess capture via
+// std.sys.Process and a pure parser. Tests inject a closure runner; production uses run_command.
+namespace integrations.tailscale
+
+@derive(std.Eq, std.Show)
+pub struct RunResult {
+    pub code: i32,
+    pub out: str,
+}
+
+pub struct Tailnet {
+    pub dns: str,
+    pub peers: Vec<Peer>,
+}
+
+@derive(std.Eq)
+pub struct Peer {
+    pub name: str,
+    pub os: str,
+    pub online: bool,
+}
+
+pub struct ExposeOptions {
+    pub port: u16,
+    pub public_port: u16,
+    pub funnel: bool,
+    pub dns: str,
+}
+
+
+/// Runs `cmd` with captured stdout/stderr and a 30 s budget, mapping a non-zero exit to
+/// `stderr+stdout` in `out` (matching Kinoko's runCommand).
+pub fn run_command(cmd: Vec<str>) -> RunResult needs { std.sys.Process } {
+    if cmd.len() == 0 { return RunResult { code: 127, out: "not installed" } }
+    let program: str = cmd[0].clone()
+    let c: std.sys.Command = std.sys.command(program.clone())
+    std.sys.timeout(mut c, 30_000_000_000u64)
+    for i in 1..cmd.len() {
+        std.sys.arg(mut c, cmd[i].clone())
+    }
+    let res: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok(std.sys.Process.run_status(c)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Err(_err) => RunResult { code: 127, out: "${program} is not installed" },
+        .Ok(output) => {
+            let code: i32 = match output.status {
+                std.sys.Exit.Code { code: c } => c.to_i32(),
+                std.sys.Exit.Signal { number: n } => 128 + n.to_i32(),
+                std.sys.Exit.Unknown => 1,
+            }
+            let out: str = if code == 0 {
+                output.stdout.clone()
+            } else {
+                std.text.trim("${output.stderr}${output.stdout}")
+            }
+            RunResult { code, out }
+        },
+    }
+}
+
+priv fn first_line(s: str) -> str {
+    let lines: Vec<str> = std.text.lines(s)
+    if lines.len() == 0 { "" } else { lines[0].clone() }
+}
+
+/// Parses `tailscale status --json` without trusting field presence.
+pub fn parse_status(out: str) -> Result<Tailnet, str> {
+    let bytes: [u8] = out
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    try {
+        let backend: str = root.opt_str("BackendState")? ?? "not running"
+        if backend != "Running" {
+            return .Err("Tailscale is ${std.text.lower(backend)}: run `tailscale up`")
+        }
+        let dns_raw: str = match root.opt_field("Self")? {
+            .None => "",
+            .Some(self_c) => self_c.opt_str("DNSName")? ?? "",
+        }
+        let dns: str = if dns_raw.ends_with(".") {
+            dns_raw[0..dns_raw.len() - 1].clone()
+        } else {
+            dns_raw
+        }
+        if dns.len() == 0 {
+            return .Err("Tailscale has no DNS name for this machine (MagicDNS off?)")
+        }
+        let peers: Vec<Peer> = Vec.new()
+        match root.opt_field("Peer")? {
+            .None => (),
+            .Some(pc0) => {
+                let pc = pc0
+                loop {
+                    match pc.next_field()? {
+                        .None => break,
+                        .Some(field) => {
+                            let p = field.value
+                            // String(p.HostName ?? p.DNSName ?? "?"): nullish, empty stays empty.
+                            let name: str = match p.opt_str("HostName")? {
+                                .Some(h) => h,
+                                .None => match p.opt_str("DNSName")? {
+                                    .Some(d) => d,
+                                    .None => "?",
+                                },
+                            }
+                            peers.push(Peer {
+                                name,
+                                os: p.opt_str("OS")? ?? "",
+                                online: p.opt_bool("Online")? ?? false,
+                            })
+                        },
+                    }
+                }
+            },
+        }
+        .Ok(Tailnet { dns, peers })
+    } catch {
+        std.json.Bad { .. } => .Err("tailscale status failed: ${first_line(out)}"),
+    }
+}
+
+pub fn tailnet_with(run: (Vec<str>) -> RunResult from {}) -> Result<Tailnet, str> {
+    let res: RunResult = run(["tailscale", "status", "--json"])
+    if res.code == 127 {
+        return .Err("Tailscale is not installed (https://tailscale.com/download)")
+    }
+    parse_status(res.out)
+}
+
+pub fn tailnet() -> Result<Tailnet, str> needs { std.sys.Process } {
+    tailnet_with({ cmd => run_command(cmd) })
+}
+
+priv fn contains_ci(haystack: str, needle: str) -> bool {
+    std.text.contains(std.text.lower(haystack), needle)
+}
+
+/// The actionable hint Kinoko appends to a failed serve/funnel output.
+pub fn hint(out: str, funnel: bool) -> str {
+    if contains_ci(out, "access denied") || contains_ci(out, "permission") || contains_ci(out, "operator") {
+        return "${out}\n  → once: sudo tailscale set --operator=$$USER"
+    }
+    if (contains_ci(out, "https") || contains_ci(out, "cert"))
+        && (contains_ci(out, "enable") || contains_ci(out, "disabled") || contains_ci(out, "not enabled")) {
+        return "${out}\n  → enable HTTPS certificates: https://login.tailscale.com/admin/dns"
+    }
+    if funnel && contains_ci(out, "funnel")
+        && (contains_ci(out, "not") || contains_ci(out, "attr") || contains_ci(out, "policy") || contains_ci(out, "enable")) {
+        return "${out}\n  → allow Funnel for this machine: https://login.tailscale.com/admin/acls (nodeAttrs \"funnel\")"
+    }
+    out.clone()
+}
+
+/// Shares localhost `opts.port` as https://<dns>[:publicPort] via `tailscale serve|funnel`.
+pub fn expose_with(opts: ExposeOptions, run: (Vec<str>) -> RunResult from {}) -> Result<str, str> {
+    let args: Vec<str> = ["tailscale"]
+    args.push(if opts.funnel { "funnel" } else { "serve" })
+    args.push("--bg")
+    args.push("--yes")
+    args.push("--https=${opts.public_port}")
+    args.push("http://127.0.0.1:${opts.port}")
+    let res: RunResult = run(args)
+    if res.code != 0 {
+        let why: str = if res.out.len() == 0 { "tailscale refused" } else { res.out.clone() }
+        return .Err(hint(why, opts.funnel))
+    }
+    .Ok(integrations.links.public_url(opts.dns, opts.public_port))
+}
+
+pub fn expose(opts: ExposeOptions) -> Result<str, str> needs { std.sys.Process } {
+    expose_with(opts, { cmd => run_command(cmd) })
+}
+
+pub fn unexpose_with(public_port: u16, funnel: bool, run: (Vec<str>) -> RunResult from {}) {
+    let args: Vec<str> = ["tailscale"]
+    args.push(if funnel { "funnel" } else { "serve" })
+    args.push("--yes")
+    args.push("--https=${public_port}")
+    args.push("off")
+    let _ = run(args)
+}
+
+pub fn unexpose(public_port: u16, funnel: bool) needs { std.sys.Process } {
+    unexpose_with(public_port, funnel, { cmd => run_command(cmd) })
+}

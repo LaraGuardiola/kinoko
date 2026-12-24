@@ -1,0 +1,122 @@
+namespace sse
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    try {
+        Option.Some(std.text.find(s, needle)?)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn skip_spaces(s: str, from: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i >= s.len() { break i }
+        let b: u8 = s.byte(i)
+        if b == 32u8 || b == 9u8 { continue(i + 1u64) }
+        break i
+    }
+}
+
+priv fn decimal_prefix(s: str, from: u64) -> u64 {
+    let i: u64 = skip_spaces(s, from)
+    let acc: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        i = i + 1u64
+    }
+    acc
+}
+
+priv fn content_length(head: str) -> u64 {
+    match find_opt(head, "Content-Length:") {
+        .Some(at) => return decimal_prefix(head, at + 15u64),
+        .None => (),
+    }
+    match find_opt(head, "content-length:") {
+        .Some(at) => return decimal_prefix(head, at + 15u64),
+        .None => (),
+    }
+    0u64
+}
+
+pub fn read_http_request(peer: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let need: Option<u64> = Option.None
+    loop {
+        let got: u64 = std.sys.Net.recv_upto(peer, mut buf, 8192u64)?
+        if got == 0u64 { break }
+        match need {
+            .None => {
+                let text: str = std.text.from_utf8_lossy(buf.view_of())
+                match find_opt(text, "\r\n\r\n") {
+                    .Some(at) => {
+                        let head: str = text[0..at].clone()
+                        need = Option.Some(at + 4u64 + content_length(head))
+                    },
+                    .None => (),
+                }
+            },
+            .Some(total) => if buf.len() >= total { break },
+        }
+        match need {
+            .Some(total) => if buf.len() >= total { break },
+            .None => (),
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+pub fn send_str(peer: std.os.Fd, text: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    std.sys.Net.send(peer, bytes.view_of())?
+}
+
+pub fn serve_events_once(listener: std.os.Fd, events: [str]) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let request: str = read_http_request(peer)?
+    send_str(peer, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")?
+    for ev in events {
+        send_str(peer, "data: $ev\n\n")?
+    }
+    request
+}
+
+priv fn serve_stall_once(
+    listener: std.os.Fd,
+    first_event: str,
+    sent: std.sync.WaitFlag,
+    release: std.sync.WaitFlag,
+) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let request: str = read_http_request(peer)?
+    send_str(peer, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")?
+    send_str(peer, "data: $first_event\n\n")?
+    sent.notify_all()
+    let _ = release.wait_timeout(5_000_000_000u64)
+    request
+}
+
+priv fn serve_one(listener: std.os.Fd, response: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let request: str = read_http_request(peer)?
+    send_str(peer, response)?
+    request
+}
+
+priv fn serve_responses_once(listener: std.os.Fd, responses: Vec<str>) -> Vec<str>
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let seen: Vec<str> = []
+    for response in responses {
+        seen.push(serve_one(listener, response)?)
+    }
+    seen
+}
+
+priv fn json_response(body: str) -> str {
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n$body"
+}

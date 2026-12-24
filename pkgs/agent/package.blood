@@ -1,0 +1,15 @@
+/// Kinoko's agent engine in Blood: the linear loop, guards, compaction, prompt/context,
+/// approvals, jobs, inspection, extensions hooks and event stream (1-1 with src/loop.ts etc.).
+Package {
+    name: "agent"
+    version: "0.7.1"
+    src: "src"
+    caps: [.Env, .Fs, .Net, .Process, .Clock, .Random, .Stdio, .Scheduler]
+    test_caps: [.Env, .Fs, .Net, .Process, .Clock, .Random, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "sse", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "store", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "kinoko_tools", caps: [.Env, .Fs, .Process, .Scheduler] }
+    ]
+}

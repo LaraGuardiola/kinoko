@@ -1,0 +1,429 @@
+/// Agent runtime: one task per spawned `kinoko --mode rpc` child, linked-terminal Unix socket
+/// listener/tasks, and the start supervisor.
+namespace server
+
+pub fn agent_supervisor(move state: std.sync.Shared<std.sync.Mutex<HubState>>)
+    needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            if hub_is_stopped(state) { break }
+            if hub_reserve_start(state) {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let owned = std.sync.Shared.share(state)
+                    run_agent_task_claim(move owned)
+                }
+                tasks.push_linear(move t)
+            } else {
+                let slept: bool = try {
+                    std.tasks.sleep(std.time.millis(5i64))?
+                    true
+                } catch {
+                    std.tasks.Cancelled { .. } => false,
+                }
+                if !slept { break }
+            }
+        }
+        for t in move tasks {
+            std.tasks.Task.join_ok<()>(move t)
+        }
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn run_agent_task_claim(move state: std.sync.Shared<std.sync.Mutex<HubState>>)
+    needs { std.sys.Process, std.sys.Clock } {
+    match hub_take_start_id(state) {
+        .Some(id) => run_agent_task(id, move state),
+        .None => std.sync.Shared.release_mutex(move state),
+    }
+}
+
+priv fn run_agent_task(id: str, move state: std.sync.Shared<std.sync.Mutex<HubState>>)
+    needs { std.sys.Process, std.sys.Clock } {
+    let spec: Option<(str, str, str)> = hub_agent_spec(state, id)
+    let .Some((cwd, session, model)) = spec else {
+        std.sync.Shared.release_mutex(move state)
+        return
+    }
+    let base: Vec<str> = std.sync.Shared.with_mutex<HubState, Vec<str>>(state, |mut st: HubState| -> Vec<str> {
+        st.command.clone()
+    })
+    let argv: Vec<str> = base.clone()
+    argv.push("--mode")
+    argv.push("rpc")
+    if session == "continue" {
+        argv.push("--continue")
+    } else if session.len() > 0u64 {
+        argv.push("--session")
+        argv.push(session.clone())
+    }
+    if model.len() > 0u64 {
+        argv.push("--model")
+        argv.push(model.clone())
+    }
+    let cmd: std.sys.Command = std.sys.argv_command(argv)
+    std.sys.in_dir(mut cmd, cwd)
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+        Result.Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let child: std.sys.IoChild = match spawned {
+        .Ok(c) => c,
+        .Err(err) => {
+            hub_mark_exited(state, id, 1i32, "could not start agent: ${show_err(err)}")
+            std.sync.Shared.release_mutex(move state)
+            return
+        },
+    }
+    // Ask the child for its model/session right away.
+    let init_line: str = "{\"type\":\"get_state\",\"id\":\"__init_state\"}\n"
+    let _ = try {
+        child.write_all(std.bytes.of_str(init_line))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let errbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let linebuf: str = ""
+    let last_err: str = ""
+    let eof: bool = false
+    let code: i32 = 0i32
+    let killed: bool = false
+    loop {
+        if hub_is_stopped(state) { killed = true; break }
+        // Commands from devices/Telegram.
+        let cmds: Vec<AgentCmd> = hub_take_agent_cmds(state, id)
+        for c in cmds {
+            if c.kind == 1u8 {
+                killed = true
+            } else {
+                let text: str = "${c.line}\n"
+                let w: Result<(), std.sys.IoError> = try {
+                    child.write_all(std.bytes.of_str(text))?;
+                    Result.Ok(())
+                } catch {
+                    err => Result.Err(err),
+                }
+                if w is .Err(_) { killed = true }
+            }
+        }
+        if killed { break }
+        // Drain stdout.
+        out.clear()
+        let read_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(child.read_stdout_within(mut out, 5_000_000u64)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match read_res {
+            .Ok(0u64) => { eof = true },
+            .Ok(_) => {
+                let piece: str = std.text.from_utf8_lossy(out.view_of())
+                linebuf.push(piece)
+                loop {
+                    let lines: Vec<str> = std.text.split(linebuf, "\n")
+                    if lines.len() <= 1u64 { break }
+                    let line: str = std.text.trim(lines[0].clone())
+                    let rest: str = std.text.join(lines.slice(1u64, lines.len()), "\n")
+                    linebuf = rest
+                    if line.len() > 0u64 {
+                        handle_child_line(state, id, line)
+                    }
+                }
+            },
+            .Err(err) => {
+                if !(err.kind is std.sys.IoKind.TimedOut) {
+                    if !(err.kind is std.sys.IoKind.WouldBlock) { eof = true }
+                }
+            },
+        }
+        // Drain stderr (keep the last few lines for the exit message).
+        errbuf.clear()
+        let err_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(child.read_stderr_within(mut errbuf, 0u64)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match err_res {
+            .Ok(0u64) => (),
+            .Ok(_) => {
+                let t: str = std.text.trim(std.text.from_utf8_lossy(errbuf.view_of()))
+                if t.len() > 0u64 { last_err = t }
+            },
+            .Err(_) => (),
+        }
+        // Check exit.
+        let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+            Result.Ok(child.try_wait()?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match wait_res {
+            .Ok(.Some(ex)) => {
+                code = exit_code(ex)
+                break
+            },
+            .Ok(.None) => {
+                if eof { break }
+            },
+            .Err(_) => break,
+        }
+    }
+    if killed {
+        child.abort()
+    } else {
+        let closed: Result<std.sys.Exit, std.sys.IoError> = try {
+            Result.Ok(child.close_exit()?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let _ = closed
+    }
+    hub_mark_exited(state, id, code, last_err)
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn exit_code(ex: std.sys.Exit) -> i32 {
+    match ex {
+        std.sys.Exit.Code { code } => code.to_i32(),
+        std.sys.Exit.Signal { number } => 128i32 + number.to_i32(),
+        std.sys.Exit.Unknown => 1i32,
+    }
+}
+
+priv fn handle_child_line(state: std.sync.Shared<std.sync.Mutex<HubState>>, id: str, line: str)
+    needs { std.sys.Clock } {
+    let parsed: Option<std.json.Value> = parse(line)
+    let .Some(msg) = parsed else { return }
+    let tag: str = field_str(msg, "id") ?? ""
+    if tag == "__init_state" {
+        if field(msg, "state") is .Some(sv) {
+            let running: bool = field_bool(sv, "running") ?? false
+            let model: str = field_str(sv, "model") ?? ""
+            let session: str = field_str(sv, "session") ?? ""
+            hub_set_session(state, AgentSession {
+                id: id.clone(),
+                model,
+                session,
+                state_word: if running { "running" } else { "idle" },
+            })
+        }
+        return
+    }
+    hub_handle_agent_line(state, id, line)
+}
+
+// --- linked terminals ---------------------------------------------------------------------
+
+pub fn link_listener(move state: std.sync.Shared<std.sync.Mutex<HubState>>, socket_path: str)
+    needs {
+        std.tasks.Tasks, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Fs,
+    } {
+    let parent: str = std.path.parent(socket_path) ?? ""
+    if parent.len() > 0u64 { let _ = std.sys.Fs.make_dir_all(parent) ?? () }
+    if std.sys.Fs.exists(socket_path) ?? false {
+        let _ = std.sys.Fs.remove(socket_path) ?? ()
+    }
+    let listener_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Unix.listen(socket_path, 32)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let listener: std.os.Fd = match listener_res {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            std.sync.Shared.release_mutex(move state)
+            return
+        },
+    }
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.open()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let poller: std.sys.Poller = match poller_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            let _ = std.sys.Fs.remove(socket_path) ?? ()
+            std.sync.Shared.release_mutex(move state)
+            return
+        },
+    }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) ?? ()
+    let events: Vec<std.sys.PollEvent> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            if hub_is_stopped(state) { break }
+            let _ = std.sys.Poll.wait(mut poller, mut events, Option.Some(20_000_000u64)) ?? 0u64
+            loop {
+                let accepted: Result<std.os.Fd, std.sys.IoError> = try {
+                    Result.Ok(std.sys.Unix.accept(listener)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match accepted {
+                    .Ok(fd) => {
+                        if hub_is_stopped(state) {
+                            std.sys.Net.close_quiet(move fd)
+                        } else {
+                            let link_id: u64 = hub_enqueue_link(state, std.os.into_raw(move fd))
+                            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                                let owned = std.sync.Shared.share(state)
+                                link_conn_task(link_id, move owned)
+                            }
+                            tasks.push_linear(move t)
+                        }
+                    },
+                    .Err(_) => break,
+                }
+            }
+        }
+        for t in move tasks {
+            std.tasks.Task.join_ok<()>(move t)
+        }
+    }
+    let _ = std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move listener)
+    let _ = std.sys.Fs.remove(socket_path) ?? ()
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn link_conn_task(link_id: u64, move state: std.sync.Shared<std.sync.Mutex<HubState>>)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock,
+    } {
+    let raw_fd: i32 = hub_take_link(state, link_id) ?? -1i32
+    if raw_fd < 0i32 {
+        std.sync.Shared.release_mutex(move state)
+        return
+    }
+    let fd: std.os.Fd = std.os.from_raw(raw_fd)
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.open()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let poller: std.sys.Poller = match poller_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            std.sync.Shared.release_mutex(move state)
+            return
+        },
+    }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) ?? ()
+    let events: Vec<std.sys.PollEvent> = []
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sent: u64 = 0u64
+    let linebuf: str = ""
+    let linked: bool = false
+    let agent_id: str = ""
+    let done: bool = false
+    loop {
+        if done || hub_is_stopped(state) { break }
+        let _ = std.sys.Poll.wait(mut poller, mut events, Option.Some(10_000_000u64)) ?? 0u64
+        let recv_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_upto(fd, mut rx, 16_384u64)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match recv_res {
+            .Ok(0u64) => done = true,
+            .Ok(_) => {
+                linebuf.push(std.text.from_utf8_lossy(rx.view_of()))
+                rx.clear()
+                loop {
+                    let lines: Vec<str> = std.text.split(linebuf, "\n")
+                    if lines.len() <= 1u64 { break }
+                    let line: str = std.text.trim(lines[0].clone())
+                    linebuf = std.text.join(lines.slice(1u64, lines.len()), "\n")
+                    if line.len() == 0u64 { continue }
+                    if !linked {
+                        let hello_opt: Option<std.json.Value> = parse(line)
+                        let .Some(hello) = hello_opt else { done = true; continue }
+                        let cwd_opt: Option<str> = field_str(hello, "cwd")
+                        let .Some(cwd) = cwd_opt else { done = true; continue }
+                        if (field_str(hello, "type") ?? "") == "hello" {
+                            let info: std.json.Value = hub_add_terminal_agent(
+                                state,
+                                cwd,
+                                field_str(hello, "model") ?? "",
+                                field_str(hello, "session") ?? "",
+                                field_bool(hello, "running") ?? false,
+                            )
+                            agent_id = field_str(info, "id") ?? ""
+                            linked = agent_id.len() > 0u64
+                            let q: str = "{\"type\":\"get_messages\",\"id\":\"__title\"}\n"
+                            tx.push_str(q)
+                        } else {
+                            done = true
+                        }
+                    } else {
+                        hub_handle_agent_line(state, agent_id, line)
+                    }
+                }
+            },
+            .Err(err) => {
+                if !(err.kind is std.sys.IoKind.WouldBlock) { done = true }
+            },
+        }
+        if linked {
+            for c in hub_take_agent_cmds(state, agent_id) {
+                if c.kind == 0u8 {
+                    tx.push_str(c.line)
+                    tx.push_str("\n")
+                }
+            }
+        }
+        if sent < tx.len() {
+            let flushed: (u64, bool, bool) = flush_socket(fd, tx, sent)
+            sent = flushed.0
+            if flushed.2 || (!flushed.1 && sent >= tx.len()) {
+                tx.clear()
+                sent = 0u64
+            }
+        }
+    }
+    if linked { hub_mark_exited(state, agent_id, 1i32, "") }
+    let _ = std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn flush_socket(fd: std.os.Fd, tx: std.bytes.Bytes, sent: u64) -> (u64, bool, bool) needs { std.sys.Net } {
+    let at: u64 = sent
+    while at < tx.len() {
+        let res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.send_from(fd, tx, at)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match res {
+            .Ok(0u64) => return (at, false, true),
+            .Ok(n) => at += n,
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.WouldBlock || err.is_interrupted() {
+                    return (at, true, false)
+                }
+                return (at, false, true)
+            },
+        }
+    }
+    (at, false, false)
+}

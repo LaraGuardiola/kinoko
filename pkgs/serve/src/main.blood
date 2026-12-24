@@ -1,0 +1,2 @@
+namespace serve
+pub fn main() -> u8 { 0 }

@@ -1,0 +1,68 @@
+/// Process-safe advisory lock for KinokoDB container files (one writer at a time).
+///
+/// The encrypted store keeps the whole SQLite image in memory and rewrites it atomically on
+/// commit; concurrent processes must therefore serialize open/read/modify/write. The lock is a
+/// sibling `<path>.lock` held for the `Open` layer's lifetime (and across rekey).
+namespace kinoko_db
+
+pub fn lock_path(path: str) -> str {
+    "${path}.lock"
+}
+
+pub fn acquire_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { sql.Error } {
+    ensure_parent_for_lock(path)?
+    let p: str = lock_path(path)
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.open(p.clone(), std.sys.OpenHow.ReadWriteCreateNoFollow)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let fd: std.os.Fd = match fd_res {
+        .Ok(v) => v,
+        .Err(_) => fail sql.Error.Connection,
+    }
+    let lock_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err)
+    }
+    match lock_res {
+        .Ok(_) => fd,
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail sql.Error.Connection
+        },
+    }
+}
+
+pub fn release_lock(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub fn release_lock_opt(move fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move fd {
+        .Some(handle) => release_lock(move handle),
+        .None => (),
+    }
+}
+
+pub fn lock_opt(path: str, options: DbOpenOptions) -> Option<std.os.Fd> needs { std.sys.Fs } fails { sql.Error } {
+    if options.mode is .Ephemeral { return Option.None }
+    Option.Some(acquire_lock(path)?)
+}
+
+priv fn ensure_parent_for_lock(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    if path.contains("/") {
+        let parent: str = std.path.parent(path) ?? "."
+        if !parent.is_empty() {
+            try { std.sys.Fs.make_dir_all(parent)? } catch { _ => fail sql.Error.Connection }
+        }
+    }
+}

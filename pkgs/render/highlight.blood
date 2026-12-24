@@ -1,0 +1,671 @@
+/// Syntax colours for code blocks: one compact line tokenizer driven by per-language data
+/// (comments, strings, keywords, types), ported 1-1 from src/tui/highlight.ts.
+/// Foreground-only resets (`39m`/`23m`) keep the code panel's background intact.
+namespace render
+
+const HL_FG_OFF: str = "\x1b[39m"
+const HL_ITALIC_OFF: str = "\x1b[23m"
+
+pub const SYNTAX_KEYWORD: str = "\x1b[38;2;236;104;104m"
+pub const SYNTAX_STRING: str = "\x1b[38;2;166;209;137m"
+pub const SYNTAX_NUMBER: str = "\x1b[38;2;239;159;118m"
+pub const SYNTAX_CONSTANT: str = "\x1b[38;2;239;159;118m"
+pub const SYNTAX_COMMENT: str = "\x1b[3m\x1b[38;2;120;126;154m"
+pub const SYNTAX_FN: str = "\x1b[38;2;130;170;255m"
+pub const SYNTAX_TYPE: str = "\x1b[38;2;238;222;186m"
+pub const SYNTAX_PROPERTY: str = "\x1b[38;2;137;220;235m"
+pub const SYNTAX_VARIABLE: str = "\x1b[38;2;245;194;231m"
+pub const SYNTAX_INTERP: str = "\x1b[38;2;236;104;104m"
+pub const SYNTAX_PUNCT: str = "\x1b[38;2;170;176;198m"
+pub const SYNTAX_PLAIN: str = "\x1b[38;2;214;218;232m"
+pub const SYNTAX_ADDED: str = "\x1b[38;2;166;209;137m"
+pub const SYNTAX_REMOVED: str = "\x1b[38;2;236;104;104m"
+
+const C_KEYWORDS: str = "abstract as async await break case catch class const continue default defer delete do else enum export extends final finally fn for from func function go if impl implements import in instanceof interface let match mod mut namespace new package private protected pub public readonly return satisfies static struct super switch this throw throws trait try type typeof use var void where while with yield"
+const C_CONSTANTS: str = "true false null undefined nil None NaN Infinity self"
+const C_BUILTINS: str = "string number boolean bigint symbol object any unknown never int float double char bool byte short long unsigned signed i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 str rune uint uint8 uint16 uint32 uint64 int8 int16 int32 int64 float32 float64"
+const PY_KEYWORDS: str = "and as assert async await break class continue def del elif else except finally for from global if import in is lambda match case nonlocal not or pass raise return try while with yield print"
+const PY_CONSTANTS: str = "True False None self cls"
+const PY_BUILTINS: str = "int float str bool bytes list dict set tuple object"
+const SH_KEYWORDS: str = "if then else elif fi for in do done while until case esac function return local export source alias echo cd exit set unset readonly shift eval exec sudo"
+const SH_CONSTANTS: str = "true false"
+const SQL_KEYWORDS: str = "select from where and or not insert into values update set delete create table drop alter add index on join left right inner outer group by order having limit offset as distinct union all primary key foreign references default case when then else end is in like between exists returning"
+const SQL_CONSTANTS: str = "null true false"
+const DATA_CONSTANTS: str = "true false null yes no off"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LangKind {
+    Plain,
+    C,
+    Python,
+    Shell,
+    Sql,
+    Markup,
+    Data,
+}
+
+@derive(std.Eq, std.Show)
+pub struct HighlightState {
+    pub in_block: bool = false,
+    pub in_string: str = "",
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push(std.text.from_scalar((b + 32u8).to_u32()))
+        } else {
+            out.push(std.text.from_scalar(b.to_u32()))
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn kind_of_lang(lang_lower: str) -> LangKind {
+    if lang_lower == "c" || lang_lower == "ts" || lang_lower == "tsx" || lang_lower == "typescript"
+        || lang_lower == "js" || lang_lower == "jsx" || lang_lower == "javascript"
+        || lang_lower == "mjs" || lang_lower == "cjs" || lang_lower == "json" || lang_lower == "jsonc"
+        || lang_lower == "java" || lang_lower == "go" || lang_lower == "rust" || lang_lower == "rs"
+        || lang_lower == "h" || lang_lower == "cpp" || lang_lower == "c++" || lang_lower == "cs"
+        || lang_lower == "csharp" || lang_lower == "swift" || lang_lower == "kotlin" || lang_lower == "kt"
+        || lang_lower == "php" || lang_lower == "scala" || lang_lower == "dart" || lang_lower == "css"
+        || lang_lower == "scss" || lang_lower == "zig" || lang_lower == "glsl" || lang_lower == "frag"
+        || lang_lower == "vert" || lang_lower == "vs" || lang_lower == "fs" || lang_lower == "hlsl"
+        || lang_lower == "wgsl" {
+        return .C
+    }
+    if lang_lower == "py" || lang_lower == "python" { return .Python }
+    if lang_lower == "sh" || lang_lower == "bash" || lang_lower == "zsh" || lang_lower == "shell"
+        || lang_lower == "console" || lang_lower == "fish" {
+        return .Shell
+    }
+    if lang_lower == "sql" { return .Sql }
+    if lang_lower == "html" || lang_lower == "htm" || lang_lower == "xml" || lang_lower == "svg"
+        || lang_lower == "vue" || lang_lower == "svelte" || lang_lower == "astro" {
+        return .Markup
+    }
+    if lang_lower == "yaml" || lang_lower == "yml" || lang_lower == "toml" || lang_lower == "ini"
+        || lang_lower == "conf" || lang_lower == "dockerfile" {
+        return .Data
+    }
+    .Plain
+}
+
+priv fn paint(color: str, text: str) -> str {
+    if text.len == 0u64 {
+        return ""
+    }
+    let out: str = color.clone()
+    out.push(text)
+    if color == SYNTAX_COMMENT {
+        out.push(HL_ITALIC_OFF)
+    }
+    out.push(HL_FG_OFF)
+    out
+}
+
+priv fn eq_at(s: str, at: u64, pat: str) -> bool {
+    if at > s.len || pat.len > s.len - at {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pat.len {
+        if s.byte(at + i) != pat.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn find_sub_from(s: str, pat: str, from: u64) -> Option<u64> {
+    if pat.len == 0u64 || from >= s.len || pat.len > s.len - from {
+        return .None
+    }
+    let at: u64 = s[from..s.len].find(pat) ?? s.len
+    if at < s.len { .Some(at) } else { .None }
+}
+
+priv fn in_list(list: str, word: str) -> bool {
+    if word.len == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < list.len {
+        while i < list.len && list.byte(i) == 32u8 {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < list.len && list.byte(i) != 32u8 {
+            i += 1u64
+        }
+        if i - start == word.len {
+            if list[start..i] == word {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+priv fn is_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_word(b: u8) -> bool {
+    is_alnum(b) || b == '_'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    is_alnum(b) || b == '_' || b == '$'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_alnum(b) || b == '_' || b == '$'
+}
+
+priv fn is_quote_byte(b: u8) -> bool {
+    b == '"' || b == '\'' || b == '`'
+}
+
+priv fn scalar_step(s: str, at: u64) -> u64 {
+    let d: std.text.Decoded = std.text.decode_char(s, at)
+    if d.len > 0u64 { d.len } else { 1u64 }
+}
+
+priv fn has_block(kind: LangKind) -> bool {
+    kind == .C || kind == .Sql || kind == .Markup
+}
+
+priv fn block_open(kind: LangKind) -> str {
+    if kind == .Markup { "<!--" } else { "/*" }
+}
+
+priv fn block_close(kind: LangKind) -> str {
+    if kind == .Markup { "-->" } else { "*/" }
+}
+
+priv fn line_comment_len(line: str, i: u64, kind: LangKind) -> u64 {
+    if kind == .C || kind == .Markup {
+        if eq_at(line, i, "//") { return 2u64 }
+        return 0u64
+    }
+    if kind == .Sql {
+        if eq_at(line, i, "--") { return 2u64 }
+        return 0u64
+    }
+    if kind == .Python || kind == .Shell || kind == .Data {
+        if line.byte(i) != '#' { return 0u64 }
+        if kind == .Shell && i > 0u64 && !is_space(line.byte(i - 1u64)) {
+            return 0u64
+        }
+        return 1u64
+    }
+    0u64
+}
+
+priv fn quote_at(line: str, i: u64, kind: LangKind) -> Option<(str, u64)> {
+    if kind == .Python {
+        if eq_at(line, i, "\"\"\"") { return .Some(("\"\"\"", 3u64)) }
+        if eq_at(line, i, "'''") { return .Some(("'''", 3u64)) }
+    }
+    if kind == .C || kind == .Markup {
+        if line.byte(i) == '`' { return .Some(("`", 1u64)) }
+    }
+    if line.byte(i) == '"' { return .Some(("\"", 1u64)) }
+    if line.byte(i) == '\'' { return .Some(("'", 1u64)) }
+    .None
+}
+
+priv fn is_multiline_quote(quote: str, kind: LangKind) -> bool {
+    if kind == .Python {
+        return quote == "\"\"\"" || quote == "'''"
+    }
+    if kind == .C || kind == .Markup {
+        return quote == "`"
+    }
+    false
+}
+
+priv fn keywords_of(kind: LangKind) -> str {
+    if kind == .C || kind == .Markup { return C_KEYWORDS }
+    if kind == .Python { return PY_KEYWORDS }
+    if kind == .Shell { return SH_KEYWORDS }
+    if kind == .Sql { return SQL_KEYWORDS }
+    ""
+}
+
+priv fn constants_of(kind: LangKind) -> str {
+    if kind == .C || kind == .Markup { return C_CONSTANTS }
+    if kind == .Python { return PY_CONSTANTS }
+    if kind == .Shell { return SH_CONSTANTS }
+    if kind == .Sql { return SQL_CONSTANTS }
+    if kind == .Data { return DATA_CONSTANTS }
+    ""
+}
+
+priv fn builtins_of(kind: LangKind) -> str {
+    if kind == .C { return C_BUILTINS }
+    if kind == .Python { return PY_BUILTINS }
+    ""
+}
+
+priv fn has_types(kind: LangKind) -> bool {
+    kind == .C || kind == .Python || kind == .Markup
+}
+
+priv fn is_caseless(kind: LangKind) -> bool {
+    kind == .Sql
+}
+
+/// Shell `$VAR` / `${...}` span ending past its last byte, or `.None`.
+priv fn shell_var_end(line: str, i: u64) -> Option<u64> {
+    if i + 1u64 >= line.len || line.byte(i) != '$' {
+        return .None
+    }
+    if line.byte(i + 1u64) == '{' {
+        let close: u64 = line[i + 2u64..line.len].find("}") ?? line.len
+        if close < line.len {
+            return .Some(close + 1u64)
+        }
+        .None
+    } else {
+        let at: u64 = i + 1u64
+        while at < line.len {
+            let b: u8 = line.byte(at)
+            let ok: bool = is_word(b) || b == '@' || b == '#' || b == '?' || b == '*'
+                || b == '!' || b == '$' || b == '-'
+            if !ok { break }
+            at += 1u64
+        }
+        if at > i + 1u64 { .Some(at) } else { .None }
+    }
+}
+
+priv fn matching_brace(line: str, from: u64) -> Option<u64> {
+    let depth: u64 = 1u64
+    let at: u64 = from
+    while at < line.len {
+        let b: u8 = line.byte(at)
+        if b == '{' {
+            depth += 1u64
+        } else if b == '}' {
+            depth -= 1u64
+            if depth == 0u64 {
+                return .Some(at)
+            }
+        }
+        at += 1u64
+    }
+    .None
+}
+
+priv fn string_run(line: str, from: u64, quote: str, kind: LangKind, open_quote: str) -> (str, u64, bool) {
+    let out: str = ""
+    let chunk: str = open_quote.clone()
+    let i: u64 = from
+    while i < line.len {
+        let b: u8 = line.byte(i)
+        if b == '\\' {
+            if i + 1u64 < line.len {
+                let step: u64 = 1u64 + scalar_step(line, i + 1u64)
+                chunk.push(line[i..i + step].clone())
+                i += step
+            } else {
+                chunk.push("\\")
+                i += 1u64
+            }
+            continue
+        }
+        if eq_at(line, i, quote) {
+            let s: str = chunk
+            s.push(quote)
+            out.push(paint(SYNTAX_STRING, s))
+            return (out, i + quote.len, true)
+        }
+        if quote == "`" && (kind == .C || kind == .Markup) && eq_at(line, i, "$${") {
+            if matching_brace(line, i + 2u64) is .Some(close) {
+                let nested = tokenize(line[i + 2u64..close].clone(), kind, HighlightState {})
+                let expr: str = nested.0
+                out.push(paint(SYNTAX_STRING, chunk))
+                chunk = ""
+                out.push(paint(SYNTAX_INTERP, "$${"))
+                out.push(expr)
+                out.push(paint(SYNTAX_INTERP, "}"))
+                i = close + 1u64
+                continue
+            }
+        }
+        if quote == "\"" && kind == .Shell && b == '$' {
+            if shell_var_end(line, i) is .Some(end) {
+                out.push(paint(SYNTAX_STRING, chunk))
+                chunk = ""
+                out.push(paint(SYNTAX_VARIABLE, line[i..end].clone()))
+                i = end
+                continue
+            }
+        }
+        let step: u64 = scalar_step(line, i)
+        chunk.push(line[i..i + step].clone())
+        i += step
+    }
+    out.push(paint(SYNTAX_STRING, chunk))
+    (out, line.len, false)
+}
+
+priv fn skip_spaces(line: str, from: u64) -> u64 {
+    let at: u64 = from
+    while at < line.len && is_space(line.byte(at)) {
+        at += 1u64
+    }
+    at
+}
+
+priv fn after_quote_is_key(line: str, stop: u64, kind: LangKind) -> bool {
+    if kind == .Shell || kind == .Markup {
+        return false
+    }
+    let at: u64 = skip_spaces(line, stop)
+    at < line.len && line.byte(at) == ':'
+}
+
+priv fn number_end(line: str, i: u64) -> Option<u64> {
+    let n: u64 = line.len
+    let b0: u8 = line.byte(i)
+    if b0 == '0' && i + 2u64 < n {
+        let b1: u8 = line.byte(i + 1u64)
+        if b1 == 'x' || b1 == 'X' || b1 == 'b' || b1 == 'B' || b1 == 'o' || b1 == 'O' {
+            let at: u64 = i + 2u64
+            while at < n {
+                let b: u8 = line.byte(at)
+                let hex: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+                    || (b >= 'A' && b <= 'F') || b == '_'
+                if !hex { break }
+                at += 1u64
+            }
+            if at > i + 2u64 {
+                return .Some(at)
+            }
+        }
+    }
+    if !(b0 >= '0' && b0 <= '9') {
+        return .None
+    }
+    let at: u64 = i
+    while at < n && ((line.byte(at) >= '0' && line.byte(at) <= '9') || line.byte(at) == '_') {
+        at += 1u64
+    }
+    if at < n && line.byte(at) == '.' && at + 1u64 < n
+        && line.byte(at + 1u64) >= '0' && line.byte(at + 1u64) <= '9' {
+        at += 1u64
+        while at < n && ((line.byte(at) >= '0' && line.byte(at) <= '9') || line.byte(at) == '_') {
+            at += 1u64
+        }
+    }
+    if at < n && (line.byte(at) == 'e' || line.byte(at) == 'E') {
+        let save: u64 = at
+        at += 1u64
+        if at < n && (line.byte(at) == '+' || line.byte(at) == '-') {
+            at += 1u64
+        }
+        let digits: u64 = at
+        while at < n && line.byte(at) >= '0' && line.byte(at) <= '9' {
+            at += 1u64
+        }
+        if at == digits {
+            at = save
+        }
+    }
+    if at < n && (line.byte(at) == 'n' || line.byte(at) == 'N') {
+        at += 1u64
+    }
+    .Some(at)
+}
+
+priv fn tag_end(line: str, i: u64) -> Option<(u64, u64, u64)> {
+    if line.byte(i) != '<' {
+        return .None
+    }
+    let name_start: u64 = if i + 1u64 < line.len && line.byte(i + 1u64) == '/' { i + 2u64 } else { i + 1u64 }
+    if name_start >= line.len {
+        return .None
+    }
+    let first: u8 = line.byte(name_start)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
+        return .None
+    }
+    let at: u64 = name_start
+    while at < line.len {
+        let b: u8 = line.byte(at)
+        let ok: bool = is_alnum(b) || b == '_' || b == ':' || b == '.' || b == '-'
+        if !ok { break }
+        at += 1u64
+    }
+    .Some((at, name_start, at))
+}
+
+priv fn attr_end(line: str, i: u64) -> Option<u64> {
+    let n: u64 = line.len
+    let at: u64 = i
+    if at < n && (line.byte(at) == '@' || line.byte(at) == ':' || line.byte(at) == '#') {
+        at += 1u64
+    }
+    if at >= n {
+        return .None
+    }
+    let first: u8 = line.byte(at)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_') {
+        return .None
+    }
+    while at < n {
+        let b: u8 = line.byte(at)
+        let ok: bool = is_alnum(b) || b == '_' || b == ':' || b == '.' || b == '-'
+        if !ok { break }
+        at += 1u64
+    }
+    if at < n && line.byte(at) == '=' { .Some(at + 1u64) } else { .None }
+}
+
+priv fn punctuation_end(line: str, i: u64) -> u64 {
+    let at: u64 = i
+    while at < line.len {
+        let b: u8 = line.byte(at)
+        if b < 128u8 {
+            if is_word(b) || is_space(b) || is_quote_byte(b) || b == '$' {
+                break
+            }
+            at += 1u64
+        } else {
+            // JS `[^\w\s"'`$]` admits non-ASCII ticks too; keep one UTF-8 scalar.
+            at += scalar_step(line, at)
+        }
+    }
+    at
+}
+
+priv fn tokenize(line: str, kind: LangKind, start_state: HighlightState) -> (str, HighlightState) {
+    let out: str = ""
+    let st: HighlightState = HighlightState {
+        in_block: start_state.in_block,
+        in_string: start_state.in_string.clone(),
+    }
+    let i: u64 = 0u64
+    while i < line.len {
+        if st.in_block && has_block(kind) {
+            let close: str = block_close(kind)
+            let found: Option<u64> = find_sub_from(line, close, i)
+            let stop: u64 = match found {
+                .Some(at) => at + close.len,
+                .None => line.len,
+            }
+            out.push(paint(SYNTAX_COMMENT, line[i..stop].clone()))
+            i = stop
+            if found is .Some(_) { st.in_block = false }
+            continue
+        }
+        if st.in_string.len > 0u64 {
+            let run = string_run(line, i, st.in_string, kind, "")
+            out.push(run.0)
+            i = run.1
+            if run.2 { st.in_string = "" }
+            continue
+        }
+        let lc: u64 = line_comment_len(line, i, kind)
+        if lc > 0u64 {
+            out.push(paint(SYNTAX_COMMENT, line[i..line.len].clone()))
+            i = line.len
+            break
+        }
+        if has_block(kind) {
+            let open: str = block_open(kind)
+            if eq_at(line, i, open) {
+                st.in_block = true
+                out.push(paint(SYNTAX_COMMENT, open.clone()))
+                i += open.len
+                continue
+            }
+        }
+        if quote_at(line, i, kind) is .Some(q) {
+            let quote: str = q.0
+            let qlen: u64 = q.1
+            let run = string_run(line, i + qlen, quote, kind, quote.clone())
+            if !run.2 && is_multiline_quote(quote, kind) {
+                st.in_string = quote.clone()
+            }
+            let is_key: bool = quote != "`" && after_quote_is_key(line, run.1, kind)
+            if is_key {
+                out.push(paint(SYNTAX_PROPERTY, line[i..run.1].clone()))
+            } else {
+                out.push(run.0)
+            }
+            i = run.1
+            continue
+        }
+        if kind == .Markup {
+            if tag_end(line, i) is .Some(t) {
+                let name_start: u64 = t.1
+                let end: u64 = t.2
+                out.push(paint(SYNTAX_PUNCT, line[i..name_start].clone()))
+                out.push(paint(SYNTAX_KEYWORD, line[name_start..end].clone()))
+                i = end
+                continue
+            }
+            let prev_ok: bool = i == 0u64 || is_space(line.byte(i - 1u64))
+                || line.byte(i - 1u64) == '"' || line.byte(i - 1u64) == '\''
+                || line.byte(i - 1u64) == '{'
+            if prev_ok {
+                if attr_end(line, i) is .Some(end) {
+                    out.push(paint(SYNTAX_PROPERTY, line[i..end].clone()))
+                    i = end
+                    continue
+                }
+            }
+        }
+        let prev: u8 = if i > 0u64 { line.byte(i - 1u64) } else { 32u8 }
+        if !(is_word(prev) || prev == '$') {
+            if number_end(line, i) is .Some(end) {
+                out.push(paint(SYNTAX_NUMBER, line[i..end].clone()))
+                i = end
+                continue
+            }
+        }
+        if kind == .Shell && line.byte(i) == '$' {
+            if shell_var_end(line, i) is .Some(end) {
+                out.push(paint(SYNTAX_VARIABLE, line[i..end].clone()))
+                i = end
+                continue
+            }
+        }
+        if is_ident_start(line.byte(i)) {
+            let start: u64 = i
+            let at: u64 = i
+            while at < line.len && is_ident_cont(line.byte(at)) {
+                at += 1u64
+            }
+            let word: str = line[start..at].clone()
+            let key: str = if is_caseless(kind) { ascii_lower(word) } else { word.clone() }
+            let after: u64 = skip_spaces(line, at)
+            let color: str = if in_list(keywords_of(kind), key) {
+                SYNTAX_KEYWORD
+            } else if in_list(constants_of(kind), key) {
+                SYNTAX_CONSTANT
+            } else if after < line.len && line.byte(after) == '(' {
+                SYNTAX_FN
+            } else if in_list(builtins_of(kind), word)
+                || (has_types(kind) && word.byte(0u64) >= 'A' && word.byte(0u64) <= 'Z') {
+                SYNTAX_TYPE
+            } else if prev == '.' {
+                SYNTAX_PROPERTY
+            } else {
+                SYNTAX_PLAIN
+            }
+            out.push(paint(color, line[start..at].clone()))
+            i = at
+            continue
+        }
+        let pend: u64 = punctuation_end(line, i)
+        if pend > i {
+            let stop: u64 = pend
+            let candidates: Vec<str> = Vec.new<str>()
+            if kind == .C || kind == .Markup { candidates.push("//") }
+            if kind == .Sql { candidates.push("--") }
+            if kind == .Python || kind == .Shell || kind == .Data { candidates.push("#") }
+            if has_block(kind) { candidates.push(block_open(kind)) }
+            for cand in candidates {
+                let local: Option<u64> = find_sub_from(line[0..pend].clone(), cand, i + 1u64)
+                if local is .Some(at) {
+                    if at < stop {
+                        stop = at
+                    }
+                }
+            }
+            out.push(paint(SYNTAX_PUNCT, line[i..stop].clone()))
+            i = stop
+            continue
+        }
+        let step: u64 = scalar_step(line, i)
+        out.push(line[i..i + step].clone())
+        i += step
+    }
+    (out, st)
+}
+
+priv fn diff_line(line: str) -> str {
+    if line.len > 0u64 && line.byte(0u64) == '+' { return paint(SYNTAX_ADDED, line.clone()) }
+    if line.len > 0u64 && line.byte(0u64) == '-' { return paint(SYNTAX_REMOVED, line.clone()) }
+    if eq_at(line, 0u64, "@@") { return paint(SYNTAX_PROPERTY, line.clone()) }
+    paint(SYNTAX_PLAIN, line.clone())
+}
+
+/// Colours one line of code. Unknown languages come back plain (still in panel colours).
+pub fn highlight_line(line: str, lang: str, state: HighlightState = HighlightState {}) -> (str, HighlightState) {
+    let name: str = ascii_lower(lang)
+    if name == "diff" || name == "patch" {
+        return (diff_line(line), HighlightState {})
+    }
+    let kind: LangKind = kind_of_lang(name)
+    if kind == .Plain {
+        return (paint(SYNTAX_PLAIN, line.clone()), HighlightState {})
+    }
+    tokenize(line, kind, state)
+}
+
+/// Convenience: highlight a whole block, carrying block/string state across lines.
+pub fn highlight_stream(lines: [str], lang: str) -> Vec<str> {
+    let rows: Vec<str> = Vec.new<str>()
+    let state: HighlightState = HighlightState {}
+    for line in lines {
+        let run = highlight_line(line, lang, state)
+        rows.push(run.0)
+        state = run.1
+    }
+    rows
+}

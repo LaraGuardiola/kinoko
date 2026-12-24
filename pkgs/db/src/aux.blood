@@ -1,0 +1,126 @@
+/// Stats, KV helpers, tool audit, backup and maintenance for the Kinoko Blood store.
+namespace kinoko_db
+
+pub fn stats(path: str) -> DbStats needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let encrypted_flag: bool = false
+    let cipher_label: str = "none"
+    let key_mode_label: str = "none"
+    let pq_label: str = "none"
+    if path.len > 0u64 && path != ":memory:" {
+        let exists: bool = match (try { std.sys.Fs.exists(path)? }) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if exists {
+            let raw_opt: Option<Vec<u8>> = match (try { read_existing_file(path)? }) {
+                .Ok(v) => v,
+                .Err(_) => Option<Vec<u8>>.None,
+            }
+            match raw_opt {
+                .Some(raw) => {
+                    if raw.len() >= KDB_HEADER_SIZE {
+                        let info_res: Result<ContainerInfo, PqError> = try { .Ok(container_inspect(raw.view_of())?) } catch { e => .Err(e) }
+                        match info_res {
+                            .Ok(info) => {
+                                encrypted_flag = true
+                                match cipher_from_id(info.cipher) {
+                                    .Some(c) => cipher_label = cipher_name(c),
+                                    .None => cipher_label = "none",
+                                }
+                                if info.key_mode == KDB_KEY_MODE_PQ {
+                                    key_mode_label = "X25519-ML-KEM-768"
+                                    pq_label = "X25519-ML-KEM-768"
+                                } else {
+                                    key_mode_label = "passphrase"
+                                    pq_label = "none"
+                                }
+                            },
+                            .Err(_) => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    DbStats {
+        path: path.clone(),
+        schema_version: schema_version()?,
+        encrypted: encrypted_flag,
+        cipher: cipher_label,
+        key_mode: key_mode_label,
+        pq_algorithm: pq_label,
+        counts: TableCounts {
+            projects: count_rows("SELECT COUNT(*) FROM projects"),
+            sessions: count_rows("SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL"),
+            messages: count_rows("SELECT COUNT(*) FROM messages"),
+            compactions: count_rows("SELECT COUNT(*) FROM compactions"),
+            memories: count_rows("SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL"),
+            tool_audit: count_rows("SELECT COUNT(*) FROM tool_audit"),
+            kv_store: count_rows("SELECT COUNT(*) FROM kv_store"),
+        },
+    }
+}
+
+priv fn count_rows(query: str) -> i64 needs { sql.Db } {
+    sql.scalar<i64>(query, []) ?? 0i64
+}
+
+pub fn kv_get(key: str, ns: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT value_json FROM kv_store WHERE namespace = ? AND key = ?", [sql.text(ns), sql.text(key)])?
+}
+
+pub fn kv_set(key: str, value_json: str, ns: str, at: i64) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let when: i64 = if at == 0i64 { now_ms() } else { at }
+    let _ = sql.exec(
+        "INSERT INTO kv_store (namespace, key, value_json, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(namespace, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        [sql.text(ns), sql.text(key), sql.text(value_json), sql.int(when)],
+    )?
+}
+
+pub fn kv_delete(key: str, ns: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM kv_store WHERE namespace = ? AND key = ?", [sql.text(ns), sql.text(key)])? > 0i64
+}
+
+/// Insert a tool audit row; generates a UUID when `input.id` is empty.
+pub fn log_tool_audit(input: ToolAuditInput) -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
+    let id: str = if input.id.is_empty() { new_uuid()? } else { input.id.clone() }
+    let when: i64 = match input.created_at {
+        .Some(v) => v,
+        .None => now_ms(),
+    }
+    let status: str = if input.ok { "ok" } else { "error" }
+    let ok_int: i64 = if input.ok { 1i64 } else { 0i64 }
+    let _ = sql.exec(
+        "INSERT INTO tool_audit (id, session_id, message_id, agent_id, tool_name, args_json, decision, approved_by, ok, status, duration_ms, exit_code, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [sql.text(id), opt_text(input.session_id), opt_text(input.message_id), opt_text(input.agent_id), sql.text(input.tool_name), sql.text(input.args_json), sql.text(input.decision), opt_text(input.approved_by), sql.int(ok_int), sql.text(status), sql.int(input.duration_ms), opt_int(input.exit_code), sql.int(when)],
+    )?
+    id
+}
+
+/// Whole-file backup copy. Encrypted databases stay encrypted; callers with an open layer have
+/// already atomically persisted every committed write. For a quiescent encrypted DB this copies
+/// the complete authenticated container bytes.
+pub fn backup(db_path: str, dest_path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dest_path.contains("/") {
+        let parent: str = std.path.parent(dest_path) ?? "."
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.copy_file(db_path, dest_path)?
+}
+
+/// Compact free SQLite pages; the layer re-encrypts the resulting image after the write.
+pub fn vacuum() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("VACUUM")?
+}
+
+/// Checkpoint parity helper. Encrypted mode uses an in-memory image persisted atomically after
+/// each commit, so this only runs SQLite's checkpoint (a no-op for the in-memory image).
+pub fn checkpoint() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("PRAGMA wal_checkpoint(TRUNCATE)")?
+}
+
+/// Durable checkpoint alias for callers mirroring KinokoDB.close().
+pub fn close_checkpoint() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("PRAGMA wal_checkpoint(PASSIVE)")?
+}

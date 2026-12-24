@@ -1,0 +1,73 @@
+/// GET/POST /v1/speech using integrations.speech.
+namespace server
+
+priv fn read_voice_config(config_path: str) -> Result<integrations.speech.TtsConfig, str> needs { std.sys.Fs } {
+    let raw: Result<str, str> = try {
+        Result.Ok(std.sys.Fs.read_text(config_path)?)
+    } catch {
+        std.sys.IoError { .. } => Result.Err("no ${config_path}"),
+        std.Malformed { .. } => Result.Err("${config_path} is not UTF-8"),
+    }
+    match raw {
+        .Ok(text) => integrations.speech.parse_tts_config(text, config_path),
+        .Err(msg) => Result.Err(msg),
+    }
+}
+
+pub fn speech_response(
+    method: http.Method,
+    body: [u8],
+    config_path: str,
+    voices_dir: str,
+) -> http.Response needs { std.sys.Fs, http.Client, std.sys.Process, std.sys.Env } {
+    let cfg: Result<integrations.speech.TtsConfig, str> = read_voice_config(config_path)
+    let is_get: bool = method is http.Method.Get
+    if is_get {
+        let avail: integrations.speech.SpeechAvailability = integrations.speech.availability(cfg)
+        let o: std.json.ObjectBuilder = jobj()
+        o.push("available", jbool(avail.available))
+        if avail.available {
+            match avail.voice {
+                .Some(v) => o.push("voice", jstr(v)),
+                .None => o.push("voice", .Null),
+            }
+            match avail.language {
+                .Some(v) => o.push("language", jstr(v)),
+                .None => o.push("language", .Null),
+            }
+        } else {
+            o.push("why", jstr(avail.why))
+        }
+        return http.Response.json(200u16, o.finish())
+    }
+    if !(method is http.Method.Post) {
+        return http.Response.json(405u16, speech_err_obj("GET or POST"))
+    }
+    let cfg_ok: integrations.speech.TtsConfig = match cfg {
+        .Ok(c) => c,
+        .Err(why) => return http.Response.json(503u16, speech_err_obj(why)),
+    }
+    let body_str: str = std.text.from_utf8_lossy(body)
+    let parsed: Option<std.json.Value> = parse(body_str)
+    let .Some(msg) = parsed else { return http.Response.json(400u16, speech_err_obj("text: the sentence to speak")) }
+    let text: str = field_str(msg, "text") ?? ""
+    if std.text.trim(text).len() == 0u64 {
+        return http.Response.json(400u16, speech_err_obj("text: the sentence to speak"))
+    }
+    let result: Result<Vec<u8>, integrations.speech.SpeechError> =
+        integrations.speech.speak(cfg_ok, text, Option.Some(voices_dir.clone()), 60_000u64)
+    match result {
+        .Ok(pcm) => {
+            let rate: u64 = cfg_ok.rate ?? 24_000u64
+            let res: http.Response = http.Response.bytes(200u16, pcm)
+            http.Response.with_content_type(res, "audio/pcm; rate=${rate}")
+        },
+        .Err(err) => http.Response.json(err.status, speech_err_obj(err.message)),
+    }
+}
+
+priv fn speech_err_obj(msg: str) -> std.json.Value {
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("error", jstr(msg))
+    o.finish()
+}

@@ -1,0 +1,472 @@
+/// Styling primitives shared by the TUI views: the ANSI palette, East Asian/emoji cell widths
+/// and style-preserving wrapping that keeps colours across split rows.
+namespace render
+
+pub const ESC: str = "\x1b["
+
+// Palette matching src/tui/style.ts (ANSI_* keeps each object field's name).
+pub const ANSI_BOLD: str = "\x1b[1m"
+pub const ANSI_DIM: str = "\x1b[2m"
+pub const ANSI_ITALIC: str = "\x1b[3m"
+pub const ANSI_RESET: str = "\x1b[0m"
+pub const ANSI_INVERSE: str = "\x1b[7m"
+pub const ANSI_USER: str = "\x1b[38;5;159m"
+pub const ANSI_AMANITA: str = "\x1b[38;2;232;36;36m"
+pub const ANSI_CREAM: str = "\x1b[38;2;238;222;186m"
+pub const ANSI_TOOL: str = "\x1b[1;38;5;221m"
+pub const ANSI_TOOL_DOT: str = "\x1b[38;5;221m"
+pub const ANSI_WHITE: str = "\x1b[1;97m"
+pub const ANSI_BG_OK: str = "\x1b[48;2;30;44;38m"
+pub const ANSI_BG_ERR: str = "\x1b[48;2;50;30;36m"
+
+// Short aliases used by the rendering modules.
+pub const RESET: str = ANSI_RESET
+pub const BOLD: str = ANSI_BOLD
+pub const DIM: str = ANSI_DIM
+pub const ITALIC: str = ANSI_ITALIC
+pub const UNDERLINE: str = "\x1b[4m"
+pub const STRIKE: str = "\x1b[9m"
+pub const FG_OFF: str = "\x1b[39m"
+pub const BOLD_OFF: str = "\x1b[22m"
+pub const ITALIC_OFF: str = "\x1b[23m"
+pub const UNDERLINE_OFF: str = "\x1b[24m"
+pub const STRIKE_OFF: str = "\x1b[29m"
+
+pub fn rgb(r: u64, g: u64, b: u64) -> str {
+    "\x1b[38;2;$r;$g;${b}m"
+}
+
+pub fn bg_rgb(r: u64, g: u64, b: u64) -> str {
+    "\x1b[48;2;$r;$g;${b}m"
+}
+
+/// End of an ANSI CSI escape (`ESC [` ... final byte `@`..`~`) or OSC (`ESC ]` ... BEL/ST),
+/// or `at` when no sequence starts there.
+priv fn esc_end(s: str, at: u64) -> u64 {
+    if at + 1u64 >= s.len() {
+        return at
+    }
+    let b0: u8 = s.byte(at)
+    if b0 != 27u8 {
+        return at
+    }
+    let b1: u8 = s.byte(at + 1u64)
+    if b1 == '[' {
+        let j: u64 = at + 2u64
+        while j < s.len {
+            let c: u8 = s.byte(j)
+            if c >= 64u8 && c <= 126u8 {
+                return j + 1u64
+            }
+            j += 1u64
+        }
+        return s.len
+    }
+    if b1 == ']' {
+        let j: u64 = at + 2u64
+        while j < s.len {
+            if s.byte(j) == 7u8 {
+                return j + 1u64
+            }
+            if s.byte(j) == 27u8 && j + 1u64 < s.len && s.byte(j + 1u64) == '\\' {
+                return j + 2u64
+            }
+            j += 1u64
+        }
+        return s.len
+    }
+    at
+}
+
+/// End of an SGR sequence (`ESC [ [0-9;]* m`) at `at`, or `at` when none starts there.
+priv fn sgr_end(s: str, at: u64) -> u64 {
+    if at + 2u64 >= s.len || s.byte(at) != 27u8 || s.byte(at + 1u64) != '[' {
+        return at
+    }
+    let j: u64 = at + 2u64
+    while j < s.len {
+        let c: u8 = s.byte(j)
+        if c == 'm' {
+            return j + 1u64
+        }
+        if !((c >= '0' && c <= '9') || c == ';') {
+            return at
+        }
+        j += 1u64
+    }
+    at
+}
+
+@derive(Copy)
+struct WidthRange {
+    lo: u32,
+    hi: u32,
+}
+
+pub const ZERO_RANGES: [WidthRange; 8] = [
+    WidthRange { lo: 0x0300u32, hi: 0x036fu32 },
+    WidthRange { lo: 0x1ab0u32, hi: 0x1affu32 },
+    WidthRange { lo: 0x1dc0u32, hi: 0x1dffu32 },
+    WidthRange { lo: 0x200bu32, hi: 0x200fu32 },
+    WidthRange { lo: 0x20d0u32, hi: 0x20ffu32 },
+    WidthRange { lo: 0xfe00u32, hi: 0xfe0fu32 },
+    WidthRange { lo: 0xfe20u32, hi: 0xfe2fu32 },
+    WidthRange { lo: 0xe0100u32, hi: 0xe01efu32 },
+]
+
+pub const WIDE_RANGES: [WidthRange; 51] = [
+    WidthRange { lo: 0x1100u32, hi: 0x115fu32 },
+    WidthRange { lo: 0x231au32, hi: 0x231bu32 },
+    WidthRange { lo: 0x2329u32, hi: 0x232au32 },
+    WidthRange { lo: 0x23e9u32, hi: 0x23ecu32 },
+    WidthRange { lo: 0x23f0u32, hi: 0x23f0u32 },
+    WidthRange { lo: 0x23f3u32, hi: 0x23f3u32 },
+    WidthRange { lo: 0x25fdu32, hi: 0x25feu32 },
+    WidthRange { lo: 0x2614u32, hi: 0x2615u32 },
+    WidthRange { lo: 0x2648u32, hi: 0x2653u32 },
+    WidthRange { lo: 0x267fu32, hi: 0x267fu32 },
+    WidthRange { lo: 0x2693u32, hi: 0x2693u32 },
+    WidthRange { lo: 0x26a1u32, hi: 0x26a1u32 },
+    WidthRange { lo: 0x26aau32, hi: 0x26abu32 },
+    WidthRange { lo: 0x26bdu32, hi: 0x26beu32 },
+    WidthRange { lo: 0x26c4u32, hi: 0x26c5u32 },
+    WidthRange { lo: 0x26ceu32, hi: 0x26ceu32 },
+    WidthRange { lo: 0x26d4u32, hi: 0x26d4u32 },
+    WidthRange { lo: 0x26eau32, hi: 0x26eau32 },
+    WidthRange { lo: 0x26f2u32, hi: 0x26f3u32 },
+    WidthRange { lo: 0x26f5u32, hi: 0x26f5u32 },
+    WidthRange { lo: 0x26fau32, hi: 0x26fau32 },
+    WidthRange { lo: 0x26fdu32, hi: 0x26fdu32 },
+    WidthRange { lo: 0x2705u32, hi: 0x2705u32 },
+    WidthRange { lo: 0x270au32, hi: 0x270bu32 },
+    WidthRange { lo: 0x2728u32, hi: 0x2728u32 },
+    WidthRange { lo: 0x274cu32, hi: 0x274cu32 },
+    WidthRange { lo: 0x274eu32, hi: 0x274eu32 },
+    WidthRange { lo: 0x2753u32, hi: 0x2755u32 },
+    WidthRange { lo: 0x2757u32, hi: 0x2757u32 },
+    WidthRange { lo: 0x2795u32, hi: 0x2797u32 },
+    WidthRange { lo: 0x27b0u32, hi: 0x27b0u32 },
+    WidthRange { lo: 0x27bfu32, hi: 0x27bfu32 },
+    WidthRange { lo: 0x2b1bu32, hi: 0x2b1cu32 },
+    WidthRange { lo: 0x2b50u32, hi: 0x2b50u32 },
+    WidthRange { lo: 0x2b55u32, hi: 0x2b55u32 },
+    WidthRange { lo: 0x2e80u32, hi: 0x303eu32 },
+    WidthRange { lo: 0x3041u32, hi: 0x33ffu32 },
+    WidthRange { lo: 0x3400u32, hi: 0x4dbfu32 },
+    WidthRange { lo: 0x4e00u32, hi: 0x9fffu32 },
+    WidthRange { lo: 0xa000u32, hi: 0xa4cfu32 },
+    WidthRange { lo: 0xac00u32, hi: 0xd7a3u32 },
+    WidthRange { lo: 0xf900u32, hi: 0xfaffu32 },
+    WidthRange { lo: 0xfe30u32, hi: 0xfe4fu32 },
+    WidthRange { lo: 0xff00u32, hi: 0xff60u32 },
+    WidthRange { lo: 0xffe0u32, hi: 0xffe6u32 },
+    WidthRange { lo: 0x1f1e6u32, hi: 0x1f1ffu32 },
+    WidthRange { lo: 0x1f300u32, hi: 0x1f64fu32 },
+    WidthRange { lo: 0x1f680u32, hi: 0x1f6ffu32 },
+    WidthRange { lo: 0x1f900u32, hi: 0x1f9ffu32 },
+    WidthRange { lo: 0x1fa70u32, hi: 0x1faffu32 },
+    WidthRange { lo: 0x20000u32, hi: 0x3fffdu32 },
+]
+
+priv fn in_width_ranges(code: u32, ranges: [WidthRange]) -> bool {
+    let i: u64 = 0u64
+    while i < ranges.len {
+        let r: WidthRange = ranges[i]
+        if code < r.lo {
+            return false
+        }
+        if code <= r.hi {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Columns one Unicode scalar takes in a terminal, matching src/tui/style.ts charWidth:
+/// C0/C1 and DEL zero, combining marks/ZWJ/variation selectors zero, East Asian wide and
+/// emoji ranges two, everything else one.
+pub fn char_width(code: u32) -> u64 {
+    if code < 0x20u32 || (code >= 0x7fu32 && code < 0xa0u32) {
+        return 0u64
+    }
+    if code < 0x300u32 {
+        return 1u64
+    }
+    if code == 0x200du32 || in_width_ranges(code, ZERO_RANGES) {
+        return 0u64
+    }
+    if in_width_ranges(code, WIDE_RANGES) {
+        return 2u64
+    }
+    1u64
+}
+
+@derive(std.Eq, std.Show)
+pub struct Cell {
+    pub text: str,
+    pub width: u64,
+    pub seq: bool,
+}
+
+/// Splits a styled row into escape sequences (width 0) and Unicode scalars with their columns.
+pub fn cells(line: str) -> Vec<Cell> {
+    let out: Vec<Cell> = Vec.new<Cell>()
+    let i: u64 = 0u64
+    while i < line.len {
+        if line.byte(i) == 27u8 && i + 1u64 < line.len && line.byte(i + 1u64) == '[' {
+            let end: u64 = esc_end(line, i)
+            if end > i {
+                out.push(Cell { text: line[i..end].clone(), width: 0u64, seq: true })
+                i = end
+                continue
+            }
+        }
+        let d: std.text.Decoded = std.text.decode_char(line, i)
+        let at: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+        let next: u64 = i + at
+        let code: u32 = d.c
+        out.push(Cell { text: line[i..next].clone(), width: char_width(code), seq: false })
+        i = next
+    }
+    out
+}
+
+/// Terminal columns taken by a styled row (escapes count zero).
+pub fn visible_length(line: str) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < line.len {
+        if line.byte(i) == 27u8 && i + 1u64 < line.len && line.byte(i + 1u64) == '[' {
+            let end: u64 = esc_end(line, i)
+            if end > i {
+                i = end
+                continue
+            }
+        }
+        let d: std.text.Decoded = std.text.decode_char(line, i)
+        let at: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+        n += char_width(d.c)
+        i += at
+    }
+    n
+}
+
+/// Appends `text` with every SGR sequence removed, matching style.ts stripAnsi.
+pub fn strip_ansi(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let e: u64 = sgr_end(text, i)
+        if e > i {
+            i = e
+            continue
+        }
+        let d: std.text.Decoded = std.text.decode_char(text, i)
+        let at: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+        out.push(text[i..i + at].clone())
+        i += at
+    }
+    out
+}
+
+/// Replaces each tab with `tab_width` spaces (the transcript's honest-width tab expansion).
+pub fn expand_tabs(text: str, tab_width: u64) -> str {
+    let out: str = ""
+    let pad: str = " ".repeat(tab_width)
+    let i: u64 = 0u64
+    while i < text.len {
+        if text.byte(i) == '\t' {
+            out.push(pad)
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(text, i)
+            let at: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+            out.push(text[i..i + at].clone())
+            i += at
+        }
+    }
+    out
+}
+
+/// Wraps by terminal columns, keeping ANSI styles across the split rows.
+pub fn wrap_ansi(line: str, max: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    if max < 1u64 || visible_length(line) <= max {
+        rows.push(line.clone())
+        return rows
+    }
+    let cur: str = ""
+    let visible: u64 = 0u64
+    let active: str = ""
+    for cell in cells(line) {
+        if cell.seq {
+            cur.push(cell.text)
+            if cell.text.ends_with("m") {
+                if cell.text == ANSI_RESET {
+                    active = ""
+                } else {
+                    active.push(cell.text)
+                }
+            }
+            continue
+        }
+        if visible + cell.width > max && visible > 0u64 {
+            if active.len > 0u64 {
+                cur.push(ANSI_RESET)
+            }
+            rows.push(move cur)
+            cur = active.clone()
+            visible = 0u64
+        }
+        cur.push(cell.text)
+        visible += cell.width
+    }
+    rows.push(move cur)
+    rows
+}
+
+struct Part {
+    text: str,
+    space: bool,
+}
+
+/// `line.split(/( +)/)`: alternating non-space and literal space-run parts, keeping escapes.
+priv fn split_parts(line: str) -> Vec<Part> {
+    let parts: Vec<Part> = Vec.new<Part>()
+    let i: u64 = 0u64
+    while i < line.len {
+        if line.byte(i) == 32u8 {
+            let start: u64 = i
+            while i < line.len && line.byte(i) == 32u8 {
+                i += 1u64
+            }
+            parts.push(Part { text: line[start..i].clone(), space: true })
+            continue
+        }
+        let start: u64 = i
+        while i < line.len && line.byte(i) != 32u8 {
+            i += 1u64
+        }
+        parts.push(Part { text: line[start..i].clone(), space: false })
+    }
+    parts
+}
+
+/// Append to `active` every SGR sequence in `text`, clearing on a full reset.
+priv fn track_sgr(mut active: str, text: str) {
+    let i: u64 = 0u64
+    while i < text.len {
+        let e: u64 = sgr_end(text, i)
+        if e > i {
+            let seq: str = text[i..e].clone()
+            if seq == ANSI_RESET {
+                std.text.clear(mut active)
+            } else {
+                active.push(seq)
+            }
+            i = e
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Wraps at word boundaries with a hanging `indent`; words longer than a row are cut by column.
+pub fn wrap_words(line: str, max: u64, indent: str) -> Vec<str> {
+    let rows: Vec<str> = []
+    if max < 1u64 || visible_length(line) <= max {
+        rows.push(line.clone())
+        return rows
+    }
+    let indent_width: u64 = visible_length(indent)
+    let parts: Vec<Part> = split_parts(line)
+    let cur: str = ""
+    let width: u64 = 0u64
+    let active: str = ""
+    for part in parts {
+        let w: u64 = visible_length(part.text)
+        if part.space {
+            if width > indent_width || rows.len() == 0u64 {
+                if width + w <= max {
+                    cur.push(part.text)
+                    width += w
+                } else {
+                    let piece: str = std.text.trim_end(cur).clone()
+                    if active.len > 0u64 {
+                        rows.push("$piece$ANSI_RESET")
+                    } else {
+                        rows.push(move piece)
+                    }
+                    cur = indent.clone()
+                    cur.push(active)
+                    width = indent_width
+                }
+            }
+            continue
+        }
+        if width + w > max && width > indent_width {
+            let piece: str = std.text.trim_end(cur).clone()
+            if active.len > 0u64 {
+                rows.push("$piece$ANSI_RESET")
+            } else {
+                rows.push(move piece)
+            }
+            cur = indent.clone()
+            cur.push(active)
+            width = indent_width
+        }
+        if width + w > max {
+            let combined: str = active.clone()
+            combined.push(part.text)
+            let avail: u64 = if max > width { max - width } else { 1u64 }
+            let pieces: Vec<str> = wrap_ansi(combined, avail)
+            let last_i: u64 = if pieces.len() > 0u64 { pieces.len() - 1u64 } else { 0u64 }
+            for k in 0..pieces.len() {
+                let piece: str = pieces[k].clone()
+                if k < last_i {
+                    cur.push(piece)
+                    track_sgr(mut active, cur)
+                    let trimmed: str = std.text.trim_end(cur).clone()
+                    if active.len > 0u64 {
+                        rows.push("$trimmed$ANSI_RESET")
+                    } else {
+                        rows.push(move trimmed)
+                    }
+                    cur = indent.clone()
+                    cur.push(active)
+                    width = indent_width
+                } else {
+                    cur.push(piece)
+                    width = visible_length(cur)
+                    track_sgr(mut active, cur)
+                }
+            }
+            continue
+        }
+        cur.push(part.text)
+        width += w
+        track_sgr(mut active, part.text)
+    }
+    rows.push(move cur)
+    rows
+}
+
+/// Cut a row to `max` columns with an ellipsis and a reset.
+pub fn clip_ansi(line: str, max: u64) -> str {
+    if visible_length(line) <= max {
+        return line.clone()
+    }
+    let out: str = ""
+    let visible: u64 = 0u64
+    for cell in cells(line) {
+        if !cell.seq && visible + cell.width >= max {
+            out.push("…")
+            out.push(ANSI_RESET)
+            return out
+        }
+        out.push(cell.text)
+        visible += cell.width
+    }
+    out
+}

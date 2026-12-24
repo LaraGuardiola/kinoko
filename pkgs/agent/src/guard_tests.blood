@@ -1,0 +1,67 @@
+namespace agent
+
+test "RepeatGuard trips on repeating long line across chunks" {
+    let g: RepeatGuard = RepeatGuard.new()
+    let line: str = "Writing chunk manager code for the mesher...\n"
+    let tripped: bool = false
+    for i in 0..REPEAT_LINES {
+        let a: str = slice_char_len(line, 10u64)
+        let b: str = line[10u64..line.len()].clone()
+        if g.push(a) { tripped = true }
+        if g.push(b) { tripped = true }
+    }
+    assert tripped
+}
+
+test "RepeatGuard trips on short line repeated REPEAT_RUN times in a row" {
+    let g: RepeatGuard = RepeatGuard.new()
+    let tripped: bool = false
+    for i in 0..REPEAT_RUN {
+        if g.push("    \"strict\": true,\n") { tripped = true }
+    }
+    assert tripped
+}
+
+test "RepeatGuard ignores short lines and varied text" {
+    let g: RepeatGuard = RepeatGuard.new()
+    let tripped: bool = false
+    for i in 0..50u64 {
+        if g.push("}\n```\n") { tripped = true }
+        if g.push("step ${i}: checking the next file now\n") { tripped = true }
+    }
+    assert !tripped
+}
+
+test "CallGuard counts the same error across different args and resets on success" {
+    let g: CallGuard = CallGuard.new()
+    let err: str = "error: Could not resolve: \"../config/test.ts\""
+    let c1: core.ToolCall = core.ToolCall { id: "1", name: "bash", args: core.jsonx.object() }
+    let c2: core.ToolCall = core.ToolCall { id: "2", name: "bash", args: core.jsonx.object() }
+    let c3: core.ToolCall = core.ToolCall { id: "3", name: "bash", args: core.jsonx.object() }
+    let c4: core.ToolCall = core.ToolCall { id: "4", name: "bash", args: core.jsonx.object() }
+    let c5: core.ToolCall = core.ToolCall { id: "5", name: "bash", args: core.jsonx.object() }
+    assert g.failures(c1, err) == 1u64
+    assert g.failures(c2, err) == 2u64
+    assert g.failures(c3, "src") == 0u64
+    assert g.failures(c4, err) == 1u64
+    assert g.failures(c5, "") == 0u64
+}
+
+test "CallGuard records the same call with the same result" {
+    let g: CallGuard = CallGuard.new()
+    let call: core.ToolCall = core.ToolCall { id: "1", name: "bash", args: core.jsonx.object() }
+    assert g.record(call, "fail") == 1u64
+    let call2: core.ToolCall = core.ToolCall { id: "2", name: "bash", args: core.jsonx.object() }
+    assert g.record(call2, "fail") == 2u64
+    assert g.record(call, "pass") == 1u64
+    let args: std.json.Value = core.jsonx.object()
+    let _ = core.jsonx.set_field(mut args, "cmd", core.jsonx.str_value("ls"))
+    let call3: core.ToolCall = core.ToolCall { id: "1", name: "bash", args }
+    assert g.record(call3, "pass") == 1u64
+}
+
+test "Guard notes match Kinoko wording" {
+    assert same_error_note(3u64).contains("exact same output")
+    assert repeat_note(3u64, true).contains("the file holds exactly this content")
+    assert repeat_note(3u64, false).contains("got this exact result every time")
+}

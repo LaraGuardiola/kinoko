@@ -1,0 +1,421 @@
+/// Extension discovery and preparation (src/ext-load.ts, Blood extension format).
+///
+/// Conventions:
+/// - User extensions live in `~/.kinoko/ext`, project ones in `./.kinoko/ext` (only when trusted).
+/// - Single file: `<name>.ext` (executable plugin speaking the JSONL protocol) or `<name>.blood`
+///   (Blood source compiled to a cached executable).
+/// - Folder: `<name>/index.blood` (or `main.blood`; compiled, `package.blood` supported) or
+///   `<name>/run` (executable plugin).
+/// - Entries are name-sorted inside each directory; user dir loads before project dir; unique
+///   directories deduped with `agent.unique_dirs`; disabled names and other platforms are skipped.
+/// - Legacy `.ts` entries are recognized and reported as unsupported (Blood cannot dynamically
+///   import JavaScript/TypeScript).
+namespace kinoko;
+
+pub struct LoadOptions {
+    pub cwd: str,
+    pub home: Option<str> = .None,
+    pub project: bool = false,
+}
+
+fn has_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some { value: std.sys.Fs.stat(path)? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match st_opt {
+        .Some(st) => st.kind is std.sys.FileKind.Dir,
+        .None => false,
+    }
+}
+
+fn path_components(path: str) -> Vec<str> {
+    let norm: str = std.text.replace(path, "\\", "/")
+    let parts: Vec<str> = std.text.split(norm, "/")
+    let out: Vec<str> = Vec.new()
+    for p in parts { if p.len > 0u64 { out.push(p.clone()) } }
+    out
+}
+
+/// What an extension entry is called: file without .blood/.ext/.ts, folder name (or parent of
+/// index.blood/main.blood/run/index.ts).
+pub fn extension_name(path: str) -> str {
+    let parts: Vec<str> = path_components(path)
+    if parts.len() == 0u64 { return path.clone() }
+    let mut_idx: u64 = parts.len() - 1u64
+    let leaf: str = parts[mut_idx].clone()
+    if leaf == "index.blood" || leaf == "main.blood" || leaf == "run" || leaf == "index.ts" {
+        if mut_idx == 0u64 { return leaf }
+        mut_idx -= 1u64
+        return parts[mut_idx].clone()
+    }
+    if leaf.ends_with(".blood") { return leaf[0u64..leaf.len - 6u64].clone() }
+    if leaf.ends_with(".ext") { return leaf[0u64..leaf.len - 4u64].clone() }
+    if leaf.ends_with(".ts") { return leaf[0u64..leaf.len - 3u64].clone() }
+    leaf
+}
+
+/// Sorted extension entries under `dir`: files with a recognized extension and folders with an
+/// `index.blood`, `main.blood`, `run`, or legacy `index.ts`.
+fn list_entries(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new(),
+    };
+    entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering { a.name.cmp(b.name) })
+    let out: Vec<str> = Vec.new()
+    for e in entries {
+        let path: str = std.path.join(dir, e.name)
+        let kind: std.sys.FileKind = if e.kind is std.sys.FileKind.Symlink {
+            let st_opt: Option<std.sys.Stat> = try {
+                Option.Some { value: std.sys.Fs.stat(path)? }
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            match st_opt {
+                .Some(st) => st.kind,
+                .None => std.sys.FileKind.Other,
+            }
+        } else { e.kind }
+        if kind is std.sys.FileKind.File {
+            if e.name.ends_with(".blood") || e.name.ends_with(".ext") || e.name.ends_with(".ts") {
+                out.push(path)
+            }
+        } else if kind is std.sys.FileKind.Dir {
+            if has_file(std.path.join(path, "index.blood"))
+                || has_file(std.path.join(path, "main.blood"))
+                || has_file(std.path.join(path, "run"))
+                || has_file(std.path.join(path, "index.ts")) {
+                out.push(path)
+            }
+        }
+    }
+    out
+}
+
+fn is_legacy_entry(path: str) -> bool needs { std.sys.Fs } {
+    if path.ends_with(".ts") { return true }
+    if is_dir(path) && has_file(std.path.join(path, "index.ts"))
+        && !has_file(std.path.join(path, "index.blood"))
+        && !has_file(std.path.join(path, "main.blood"))
+        && !has_file(std.path.join(path, "run")) {
+        return true
+    }
+    false
+}
+
+fn platforms_of_json(v: Option<std.json.Value>) -> Option<Vec<str>> {
+    match v {
+        .Some(manifest) => match core.jsonx.object_get(manifest, "os") {
+            .Some(osv) => store.platforms.platforms_of(osv),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn entry_platforms(path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if is_dir(path) {
+        let pkg: Option<std.json.Value> = store.config.read_json_file(std.path.join(path, "package.json"))
+        if pkg is .Some(_) {
+            if platforms_of_json(pkg) is .Some(p) { return .Some(p) }
+        };
+        let manifest: Option<std.json.Value> = store.config.read_json_file(std.path.join(path, "ext.json"))
+        return platforms_of_json(manifest)
+    };
+    let sidecar: Option<std.json.Value> = store.config.read_json_file("${path}.json")
+    platforms_of_json(sidecar)
+}
+
+fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return has_file(path) }
+    let st: Option<std.sys.Stat> = try { Option.Some { value: std.sys.Fs.stat(path)? } } catch { std.sys.IoError { .. } => Option.None }
+    match st {
+        .Some(s) => !(s.kind is std.sys.FileKind.Dir) && (s.mode == 0u16 || (s.mode & 73u16) != 0u16),
+        .None => false,
+    }
+}
+
+fn namespace_of(source: str) -> Option<str> {
+    let lines: Vec<str> = std.text.split(source, "\n")
+    for line in lines {
+        let t: str = std.text.trim(line)
+        if t.starts_with("namespace ") {
+            let rest: str = std.text.trim(t[10u64..t.len])
+            let n: u64 = rest.len
+            let mut_i: u64 = 0u64
+            while mut_i < n {
+                let b: u8 = rest.byte(mut_i)
+                if b == ';' || b == ' ' || b == '\t' || b == '\r' { break }
+                mut_i += 1u64
+            }
+            if mut_i > 0u64 { return .Some(rest[0u64..mut_i].clone()) }
+        }
+    }
+    .None
+}
+
+fn cache_root(home: Option<str>, cwd: str) -> str needs { std.sys.Fs } {
+    let base: str = match home {
+        .Some(h) => if h.len > 0u64 { std.path.join(std.path.join(h, ".kinoko"), "ext-cache") } else { "" },
+        .None => "",
+    };
+    let chosen: str = if base.len > 0u64 {
+        base
+    } else if cwd.len > 0u64 {
+        std.path.join(std.path.join(cwd, ".kinoko"), "ext-cache")
+    } else {
+        ".kinoko/ext-cache"
+    };
+    let _ = try { std.sys.Fs.make_dir_all(chosen)?; true } catch { std.sys.IoError { .. } => false }
+    let resolved: Option<str> = try {
+        Option.Some { value: std.path.resolve(chosen)? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match resolved {
+        .Some(v) => v,
+        .None => chosen,
+    }
+}
+
+fn build_error_text(out: std.sys.Output, code: i32) -> str {
+    let raw: str = std.text.trim("${out.stdout}${out.stderr}")
+    if raw.len == 0u64 { return "blood build failed with code ${code}" }
+    let text: str = if raw.len > 600u64 { raw[0u64..std.text.floor_char_boundary(raw, 600u64)].clone() } else { raw }
+    text
+}
+
+fn compile_blood(
+    source: str,
+    folder: str,
+    source_file: str,
+    package_text: str,
+    name: str,
+    home: Option<str>,
+    cwd: str,
+) -> std.Result<ExtProgram, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let h1: u64 = std.hash.fnv1a(source)
+    let h2: u64 = std.hash.fnv1a(package_text)
+    let roots: str = cache_root(home, cwd)
+    let bin: str = std.path.join(roots, "ext-${h1}-${h2}.bin")
+    if has_file(bin) {
+        return std.Result.Ok { value: ExtProgram { program: bin, args: Vec.new() } }
+    }
+    let build_dir: str = if package_text.len > 0u64 && folder.len > 0u64 {
+        folder
+    } else {
+        let dir: str = std.path.join(roots, "build-${name}-${h1}-${h2}")
+        let _ = try { std.sys.Fs.make_dir_all(std.path.join(dir, "src"))?; true } catch { std.sys.IoError { .. } => false }
+        let ns: str = match namespace_of(source) {
+            .Some(v) => v,
+            .None => return std.Result.Err { error: "Blood extension needs a namespace and pub fn main" },
+        };
+        let manifest: str = "Package {\n    name: \"ext_${h1}_${h2}\"\n    src: \"src\"\n    entry: \"${ns}.main\"\n}\n"
+        let _ = try { std.sys.Fs.write_atomic(std.path.join(dir, "src/main.blood"), source)?; true } catch { std.sys.IoError { kind, .. } => return std.Result.Err { error: kind.message() } }
+        let _ = try { std.sys.Fs.write_atomic(std.path.join(dir, "package.blood"), manifest)?; true } catch { std.sys.IoError { kind, .. } => return std.Result.Err { error: kind.message() } }
+        dir
+    };
+    let _ = source_file
+    let blood_opt: Option<str> = std.sys.which("blood", std.sys.WhichMode.BinaryOnly)
+    let blood_exe: str = match blood_opt { .Some(v) => v, .None => "blood" }
+    let cmd: std.sys.Command = std.sys.command(blood_exe)
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, ".")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, bin)
+    std.sys.in_dir(mut cmd, build_dir)
+    let out_opt: std.Result<std.sys.Output, std.sys.IoError> = try {
+        std.Result.Ok { value: std.sys.Process.run_status(cmd)? }
+    } catch {
+        e => std.Result.Err { error: e },
+    };
+    let out: std.sys.Output = match out_opt {
+        .Ok { value } => value,
+        .Err { error } => return std.Result.Err { error: "could not run blood build: ${error.kind.message()}" },
+    };
+    match out.status {
+        std.sys.Exit.Code { code } => {
+            if code != 0u8 { return std.Result.Err { error: build_error_text(out, code.to_i32()) } }
+        },
+        _ => return std.Result.Err { error: build_error_text(out, 1i32) },
+    }
+    if !has_file(bin) { return std.Result.Err { error: "blood build produced no executable" } }
+    std.Result.Ok { value: ExtProgram { program: bin, args: Vec.new() } }
+}
+
+/// Turns an extension entry into an executable program (checking/compiling Blood sources).
+pub fn prepare_program(path: str, name: str, home: Option<str>, cwd: str) -> std.Result<ExtProgram, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let abs_opt: Option<str> = try {
+        Option.Some { value: std.path.resolve(path)? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let abs: str = match abs_opt {
+        .Some(v) => v,
+        .None => std.path.normalize(path),
+    };
+    if path.ends_with(".ts") {
+        return std.Result.Err { error: "legacy TypeScript extension not supported (Blood cannot import .ts; port it to index.blood)" }
+    }
+    if !is_dir(abs) {
+        if path.ends_with(".ext") {
+            if !is_executable(abs) { return std.Result.Err { error: "not executable (chmod +x)" } }
+            return std.Result.Ok { value: ExtProgram { program: abs, args: Vec.new() } }
+        }
+        if path.ends_with(".blood") {
+            let source_opt: Option<str> = try {
+                Option.Some { value: std.sys.Fs.read_text(abs)? }
+            } catch {
+                std.sys.IoError { kind, .. } => return std.Result.Err { error: kind.message() },
+                std.Malformed { .. } => return std.Result.Err { error: "source is not valid UTF-8" },
+            };
+            let source: str = match source_opt { .Some(v) => v, .None => "" };
+            return compile_blood(source, "", abs, "", name, home, cwd)
+        }
+        return std.Result.Err { error: "not a Blood extension (expected .blood, .ext, or a folder with index.blood/run)" }
+    }
+    // Folder extension.
+    let index_blood: str = std.path.join(abs, "index.blood")
+    let main_blood: str = std.path.join(abs, "main.blood")
+    let source_file: str = if has_file(index_blood) {
+        index_blood
+    } else if has_file(main_blood) {
+        main_blood
+    } else {
+        let run: str = std.path.join(abs, "run")
+        if has_file(run) {
+            if !is_executable(run) { return std.Result.Err { error: "run is not executable (chmod +x)" } }
+            return std.Result.Ok { value: ExtProgram { program: run, args: Vec.new() } }
+        };
+        if has_file(std.path.join(abs, "index.ts")) {
+            return std.Result.Err { error: "legacy TypeScript extension not supported (Blood cannot import .ts; port it to index.blood)" }
+        };
+        return std.Result.Err { error: "no Blood entry (index.blood or executable run)" }
+    };
+    let source_opt: Option<str> = try {
+        Option.Some { value: std.sys.Fs.read_text(source_file)? }
+    } catch {
+        std.sys.IoError { kind, .. } => return std.Result.Err { error: kind.message() },
+        std.Malformed { .. } => return std.Result.Err { error: "source is not valid UTF-8" },
+    };
+    let source: str = match source_opt { .Some(v) => v, .None => "" };
+    let pkg_file: str = std.path.join(abs, "package.blood")
+    let package_text: str = if has_file(pkg_file) {
+        let pkg_opt: Option<str> = try {
+            Option.Some { value: std.sys.Fs.read_text(pkg_file)? }
+        } catch {
+            std.sys.IoError { kind, .. } => return std.Result.Err { error: kind.message() },
+            std.Malformed { .. } => return std.Result.Err { error: "package.blood is not valid UTF-8" },
+        };
+        match pkg_opt { .Some(v) => v, .None => "" }
+    } else { "" }
+    compile_blood(source, abs, source_file, package_text, name, home, cwd)
+}
+
+fn log_load_failure(path: str, err: str) needs { ExtHost } {
+    ExtHost.log("failed to load ${path}: ${err}")
+}
+
+/// Loads user extensions first, then project extensions (when trusted), each directory in name
+/// order. Broken/legacy/other-platform extensions are logged and skipped; returns loaded paths.
+pub fn load_extensions(opts: LoadOptions) -> Vec<str> needs { ExtHost, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let home_opt: Option<str> = match opts.home {
+        .Some(h) => .Some(h.clone()),
+        .None => store.home.user_home(),
+    };
+    let home: str = match home_opt { .Some(h) => h, .None => "" }
+    let user_dir: str = if home.len > 0u64 { std.path.join(std.path.join(home, ".kinoko"), "ext") } else { "" }
+    let project_dir: str = if opts.cwd.len > 0u64 {
+        std.path.join(std.path.join(opts.cwd, ".kinoko"), "ext")
+    } else { ".kinoko/ext" }
+    let dirs_in: Vec<str> = Vec.new()
+    if user_dir.len > 0u64 { dirs_in.push(user_dir.clone()) }
+    if opts.project { dirs_in.push(project_dir.clone()) }
+    let dirs: Vec<str> = agent.unique_dirs(dirs_in)
+    if !opts.project && project_dir != user_dir && list_entries(project_dir).len() > 0u64 {
+        ExtHost.log("project extensions in ${project_dir} not loaded (projectExtensions: true in config trusts this project)")
+    }
+    let off: Vec<str> = if home.len > 0u64 { store.disabled.read_disabled(home).extensions } else { Vec.new() }
+    let paths: Vec<str> = Vec.new()
+    for dir in dirs {
+        for entry in list_entries(dir) {
+            if !off.contains(extension_name(entry)) { paths.push(entry.clone()) }
+        }
+    }
+    let loaded: Vec<str> = Vec.new()
+    for path in paths {
+        let platforms: Option<Vec<str>> = entry_platforms(path)
+        if !store.platforms.runs_here_now(platforms) {
+            ExtHost.log("${extension_name(path)} is not for this system: not loaded")
+            continue
+        }
+        if is_legacy_entry(path) {
+            ExtHost.log("legacy TypeScript extension not loaded (Blood cannot import .ts): ${path}")
+            continue
+        }
+        let name: str = extension_name(path)
+        let prepared: std.Result<ExtProgram, str> = prepare_program(path, name.clone(), home_opt, opts.cwd)
+        let prog: ExtProgram = match prepared {
+            .Ok { value } => value,
+            .Err { error } => { log_load_failure(path, error); continue },
+        }
+        let started: std.Result<str, ExtStartError> = ExtHost.start_extension(name, path.clone(), prog.program, prog.args)
+        match started {
+            .Ok { .. } => loaded.push(path.clone()),
+            .Err { error } => match error {
+                ExtStartError.Load { error: msg } => {
+                    if msg.starts_with("no default export") {
+                        ExtHost.log("${path} has no default export, skipping")
+                    } else {
+                        ExtHost.log("failed to load ${path}: ${msg}")
+                    }
+                },
+                ExtStartError.Start { error: msg } => ExtHost.log("failed to start ${path}: ${msg}"),
+            },
+        }
+    }
+    loaded
+}
+
+/// (Re)loads one extension path while running: probes/registers first, then replaces the old
+/// copy and replays session_start. Returns why it did not load, or None.
+pub fn load_one(path: str) -> Option<str> needs { ExtHost, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let home_opt: Option<str> = store.home.user_home()
+    let name: str = extension_name(path)
+    if is_legacy_entry(path) {
+        ExtHost.log("failed to load ${path}: legacy TypeScript extension not supported (Blood cannot import .ts; port it to index.blood)")
+        return .Some("${name} did not load (see the log)")
+    }
+    let prepared: std.Result<ExtProgram, str> = prepare_program(path, name.clone(), home_opt, "")
+    let prog: ExtProgram = match prepared {
+        .Ok { value } => value,
+        .Err { error } => {
+            log_load_failure(path, error)
+            return .Some("${name} did not load (see the log)")
+        },
+    }
+    match ExtHost.start_extension(name.clone(), path.clone(), prog.program, prog.args) {
+        .Ok { .. } => .None,
+        .Err { error } => match error {
+            ExtStartError.Load { error: msg } => {
+                if msg.starts_with("no default export") {
+                    ExtHost.log("${path} has no default export, skipping")
+                } else {
+                    ExtHost.log("failed to load ${path}: ${msg}")
+                };
+                .Some("${name} did not load (see the log)")
+            },
+            ExtStartError.Start { error: msg } => {
+                ExtHost.log("failed to start ${path}: ${msg}")
+                .Some("${name} did not start: ${msg}")
+            },
+        },
+    }
+}

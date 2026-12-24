@@ -1,0 +1,330 @@
+/// Multiline line editor, pure state (ported 1-1 from editor.ts). Cursor offsets are byte offsets
+/// kept on UTF-8 boundaries; backspace/delete remove one scalar at a time.
+namespace kterm;
+
+@derive(Copy, Eq, Show)
+pub enum EditorAction {
+    None,
+    Changed,       // text or cursor moved
+    Submit,        // Enter on a non-empty buffer
+    Newline,       // Shift+Enter
+    HistoryPrev,
+    HistoryNext,
+    AltUp,         // left for the TUI (pull queued message)
+    AltDown,
+}
+
+pub struct EditorView {
+    pub lines: Vec<str>
+    pub row: u64
+    pub col: u64
+}
+
+pub struct EditorOptions {
+    pub history: Vec<str> = []
+    pub max_history: u64 = 0u64            // 0 means default 200
+}
+
+const DEFAULT_MAX_HISTORY: u64 = 200u64;
+
+pub struct Editor {
+    pub text: str = ""
+    pub cursor: u64 = 0u64
+    history: Vec<str> = []
+    max_history: u64 = DEFAULT_MAX_HISTORY
+    saved: str = ""
+    index: u64 = 0u64
+}
+
+pub fn Editor.new() -> Editor {
+    Editor.from_options(EditorOptions {})
+}
+
+pub fn Editor.from_options(move opts: EditorOptions) -> Editor {
+    let max: u64 = if opts.max_history == 0u64 { DEFAULT_MAX_HISTORY } else { opts.max_history }
+    let e: Editor = Editor { text: "", cursor: 0u64, history: move opts.history, max_history: max, saved: "", index: 0u64 }
+    e.index = e.history.len()
+    e
+}
+
+pub fn Editor.lines(e: Editor) -> Vec<str> {
+    e.text.split("\n")
+}
+
+pub fn Editor.is_empty(e: Editor) -> bool {
+    std.text.trim(e.text).len() == 0u64
+}
+
+priv fn is_ascii_space(b: u8) -> bool { b == 32u8 || (b >= 9u8 && b <= 13u8) }
+
+/// Inserts text as one edit: typing or pasted payloads (CRLF and CR become LF).
+pub fn Editor.insert(mut e: Editor, chunk: str) -> EditorAction {
+    let clean: str = std.text.replace(std.text.replace(chunk, "\r\n", "\n"), "\r", "\n")
+    let mut_text: str = std.text.with_capacity(e.text.len + clean.len)
+    mut_text.push(e.text[0..e.cursor])
+    mut_text.push(clean)
+    mut_text.push(e.text[e.cursor..e.text.len])
+    e.cursor += clean.len
+    e.text = mut_text
+    .Changed
+}
+
+/// Records a submitted line so Up can recall it. Returns the value added (for persistence) when
+/// it was new: blanks and immediate repeats return None.
+pub fn Editor.remember(mut e: Editor, line: str) -> Option<str> {
+    let value: str = std.text.trim(line)
+    if value.len() == 0u64 { return Option.None }
+    if e.history.len() > 0u64 && e.history[e.history.len() - 1u64] == value {
+        e.reset_index()
+        return Option.None
+    }
+    e.history.push(value.clone())
+    if e.history.len() > e.max_history {
+        let next: Vec<str> = []
+        for i in 1u64..e.history.len() { next.push(e.history[i].clone()) }
+        e.history = move next
+    }
+    e.reset_index()
+    Option.Some(value)
+}
+
+pub fn Editor.set_text(mut e: Editor, text: str, cursor: u64) {
+    e.text = text.clone()
+    let lim: u64 = std.text.floor_char_boundary(e.text, std.num.min<u64>(cursor, e.text.len))
+    e.cursor = lim
+}
+
+pub fn Editor.clear(mut e: Editor) {
+    e.text = ""
+    e.cursor = 0u64
+    e.reset_index()
+}
+
+pub fn Editor.handle(mut e: Editor, key: Key) -> EditorAction {
+    match key.name {
+        .Char => {
+            if key.alt { return .None }
+            match key.char {
+                .Some(ch) => e.insert(ch),
+                .None => .None,
+            }
+        },
+        .Paste => match key.char {
+            .Some(ch) => e.insert(ch),
+            .None => .None,
+        },
+        .Enter => {
+            if key.alt || key.ctrl { return e.newline() }
+            if e.is_empty() { .None } else { .Submit }
+        },
+        .ShiftEnter => e.newline(),
+        .Backspace => e.backspace(),
+        .Delete => e.delete(),
+        .Left => {
+            e.cursor = e.move_word(-1i64, key.ctrl || key.alt)
+            .Changed
+        },
+        .Right => {
+            e.cursor = e.move_word(1i64, key.ctrl || key.alt)
+            .Changed
+        },
+        .Up => if key.alt { .AltUp } else { e.arrow(-1i64) },
+        .Down => if key.alt { .AltDown } else { e.arrow(1i64) },
+        .Home => {
+            e.cursor = e.line_start(e.cursor)
+            .Changed
+        },
+        .CtrlA => {
+            e.cursor = e.line_start(e.cursor)
+            .Changed
+        },
+        .End => {
+            e.cursor = e.line_end(e.cursor)
+            .Changed
+        },
+        .CtrlE => {
+            e.cursor = e.line_end(e.cursor)
+            .Changed
+        },
+        .CtrlU => {
+            let start: u64 = e.line_start(e.cursor)
+            let next: str = std.text.with_capacity(e.text.len)
+            next.push(e.text[0..start])
+            next.push(e.text[e.cursor..e.text.len])
+            e.text = next
+            e.cursor = start
+            .Changed
+        },
+        .CtrlK => {
+            let end: u64 = e.line_end(e.cursor)
+            let next: str = std.text.with_capacity(e.text.len)
+            next.push(e.text[0..e.cursor])
+            next.push(e.text[end..e.text.len])
+            e.text = next
+            .Changed
+        },
+        .CtrlW => {
+            e.cursor = e.delete_word_back()
+            .Changed
+        },
+        .CtrlP => e.history_step(-1i64),
+        .CtrlN => e.history_step(1i64),
+        _ => .None,
+    }
+}
+
+/// Where the cursor sits in a wrapped view of the editor (callback wraps one logical line).
+pub fn Editor.view(e: Editor, wrap: (str) -> Vec<str>) -> EditorView {
+    let before: str = e.text[0..e.cursor].clone()
+    let rows: Vec<str> = []
+    let ls: Vec<str> = e.lines()
+    for i in 0..ls.len() {
+        let pieces: Vec<str> = wrap(ls[i])
+        for j in 0..pieces.len() { rows.push(pieces[j].clone()) }
+    }
+    let lines_before: Vec<str> = before.split("\n")
+    let row: u64 = 0u64
+    for i in 0..(lines_before.len() - 1u64) {
+        row += wrap(lines_before[i]).len()
+    }
+    let last: str = lines_before[lines_before.len() - 1u64]
+    let wrapped: Vec<str> = wrap(last)
+    if wrapped.len() > 1u64 { row += wrapped.len() - 1u64 }
+    let col: u64 = if wrapped.len() > 0u64 { wrapped[wrapped.len() - 1u64].len() } else { 0u64 }
+    EditorView { lines: rows, row, col }
+}
+
+/// Convenience view: wrap each logical line to `width` columns with ANSI-aware wrapping.
+pub fn Editor.view_wrapped(e: Editor, width: u64) -> EditorView {
+    e.view { line => wrap_ansi(line, width) }
+}
+
+priv fn Editor.newline(mut e: Editor) -> EditorAction { e.insert("\n") }
+
+priv fn Editor.backspace(mut e: Editor) -> EditorAction {
+    if e.cursor == 0u64 { return .None }
+    let prev: u64 = std.text.floor_char_boundary(e.text, e.cursor - 1u64)
+    let next: str = std.text.with_capacity(e.text.len)
+    next.push(e.text[0..prev])
+    next.push(e.text[e.cursor..e.text.len])
+    e.cursor = prev
+    e.text = next
+    .Changed
+}
+
+priv fn Editor.delete(mut e: Editor) -> EditorAction {
+    if e.cursor >= e.text.len { return .None }
+    let d: std.text.Decoded = std.text.decode_char(e.text, e.cursor)
+    let step: u64 = if d.len == 0u64 { 1u64 } else { d.len }
+    let next: str = std.text.with_capacity(e.text.len)
+    next.push(e.text[0..e.cursor])
+    next.push(e.text[e.cursor + step..e.text.len])
+    e.text = next
+    .Changed
+}
+
+priv fn Editor.delete_word_back(mut e: Editor) -> u64 {
+    let head: str = e.text[0..e.cursor].clone()
+    let trimmed: str = std.text.trim_end(head)
+    let n: u64 = trimmed.len()
+    let cut: u64 = n
+    while cut > 0u64 && !is_ascii_space(trimmed.byte(cut - 1u64)) { cut -= 1u64 }
+    let next: str = std.text.with_capacity(e.text.len)
+    next.push(trimmed[0..cut])
+    next.push(e.text[e.cursor..e.text.len])
+    e.text = next
+    cut
+}
+
+priv fn Editor.line_start(e: Editor, at: u64) -> u64 {
+    if at == 0u64 { return 0u64 }
+    let lim: u64 = std.num.min<u64>(at, e.text.len)
+    match std.bytes.rfind_byte(e.text[0..lim], 10u8) {
+        .Some(pos) => pos + 1u64,
+        .None => 0u64,
+    }
+}
+
+priv fn Editor.line_end(e: Editor, at: u64) -> u64 {
+    let start: u64 = std.num.min<u64>(at, e.text.len)
+    let hit: u64 = std.text.find_byte_in(e.text, start, e.text.len, 10u8)
+    if hit >= e.text.len { e.text.len } else { hit }
+}
+
+priv fn Editor.move_line(e: Editor, dir: i64) -> u64 {
+    let start: u64 = e.line_start(e.cursor)
+    let end: u64 = e.line_end(e.cursor)
+    let column: u64 = e.cursor - start
+    if dir < 0i64 {
+        if start == 0u64 { return e.cursor }
+        let prev_start: u64 = e.line_start(start - 1u64)
+        let prev_len: u64 = start - 1u64 - prev_start
+        prev_start + std.num.min<u64>(column, prev_len)
+    } else {
+        if end >= e.text.len { return e.cursor }
+        let next_start: u64 = end + 1u64
+        let next_end: u64 = e.line_end(next_start)
+        next_start + std.num.min<u64>(column, next_end - next_start)
+    }
+}
+
+priv fn Editor.move_word(e: Editor, dir: i64, word: bool) -> u64 {
+    if !word {
+        if dir < 0i64 {
+            if e.cursor == 0u64 { return 0u64 }
+            return std.text.floor_char_boundary(e.text, e.cursor - 1u64)
+        }
+        if e.cursor >= e.text.len { return e.text.len }
+        let d: std.text.Decoded = std.text.decode_char(e.text, e.cursor)
+        let step: u64 = if d.len == 0u64 { 1u64 } else { d.len }
+        return std.num.min<u64>(e.text.len, e.cursor + step)
+    }
+    if dir > 0i64 {
+        let rest: str = e.text[e.cursor..e.text.len].clone()
+        let trimmed: str = std.text.trim_start(rest)
+        let lead: u64 = rest.len() - trimmed.len()
+        let mut_len: u64 = 0u64
+        while mut_len < trimmed.len() && !is_ascii_space(trimmed.byte(mut_len)) { mut_len += 1u64 }
+        let at: u64 = lead + mut_len
+        let step: u64 = if at == 0u64 { 1u64 } else { at }
+        std.num.min<u64>(e.text.len, e.cursor + step)
+    } else {
+        let head: str = e.text[0..e.cursor].clone()
+        let trimmed: str = std.text.trim_end(head)
+        let n: u64 = trimmed.len()
+        let cut: u64 = n
+        while cut > 0u64 && !is_ascii_space(trimmed.byte(cut - 1u64)) { cut -= 1u64 }
+        cut
+    }
+}
+
+priv fn Editor.arrow(mut e: Editor, dir: i64) -> EditorAction {
+    let moved: u64 = e.move_line(dir)
+    if moved != e.cursor {
+        e.cursor = moved
+        return .Changed
+    }
+    if e.cursor == 0u64 || e.cursor == e.text.len {
+        let step: EditorAction = e.history_step(dir)
+        if !(step is .None) { return step }
+    }
+    e.cursor = if dir < 0i64 { 0u64 } else { e.text.len }
+    .Changed
+}
+
+priv fn Editor.history_step(mut e: Editor, dir: i64) -> EditorAction {
+    if e.history.len() == 0u64 { return .None }
+    if e.index == e.history.len() { e.saved = e.text.clone() }
+    let next: i64 = e.index.to_i64() + dir
+    let clamped: u64 = if next < 0i64 { 0u64 } else if next.to_u64() > e.history.len() { e.history.len() } else { next.to_u64() }
+    if clamped == e.index { return .None }
+    e.index = clamped
+    if clamped == e.history.len() { e.text = e.saved.clone() } else { e.text = e.history[clamped].clone() }
+    e.cursor = e.text.len
+    if dir < 0i64 { .HistoryPrev } else { .HistoryNext }
+}
+
+priv fn Editor.reset_index(mut e: Editor) {
+    e.index = e.history.len()
+    e.saved = ""
+}

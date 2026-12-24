@@ -1,0 +1,136 @@
+namespace sse
+
+test "stream parser turns SSE payloads into events usage and tool calls" {
+    let p = StreamParser.new()
+    let e1: Vec<core.StreamEvent> = p.push_payload(r#"{"prompt_progress":{"total":100,"processed":40},"choices":[{"delta":{"reasoning_content":"plan ","content":"hi"},"finish_reason":null}]}"#)
+    assert e1.len() == 3u64
+    let ok0: bool = match e1[0] {
+        .Progress { done, total } => done == 40u64 && total == 100u64,
+        _ => false,
+    }
+    let ok1: bool = match e1[1] {
+        .Thinking { delta } => delta == "plan ",
+        _ => false,
+    }
+    let ok2: bool = match e1[2] {
+        .Text { delta } => delta == "hi",
+        _ => false,
+    }
+    assert ok0 && ok1 && ok2
+    let fallback: Vec<core.StreamEvent> = p.push_payload(r#"{"choices":[{"delta":{"reasoning_content":"","reasoning":"alt"}}]}"#)
+    assert fallback.len() == 1u64
+    let fb_ok: bool = match fallback[0] {
+        .Thinking { delta } => delta == "alt",
+        _ => false,
+    }
+    assert fb_ok
+    let e2: Vec<core.StreamEvent> = p.push_payload(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":"{\"path\":\"a"}}]}}]}"#)
+    assert e2.len() == 1u64
+    let pending_ok: bool = match e2[0] {
+        .ToolPending { name, args, index } => name == "read" && args is .None && (index ?? 99u64) == 0u64,
+        _ => false,
+    }
+    assert pending_ok
+    let e3: Vec<core.StreamEvent> = p.push_payload(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":".txt\",\"limit\":10}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":7}}}"#)
+    assert e3.len() == 1u64
+    let ev3: core.StreamEvent = e3.get(0u64)?
+    let .ToolPending { name, args, index } = ev3 else { assert false; return }
+    assert name == "read" && (index ?? 99u64) == 0u64
+    let partial: Map<str, str> = match args {
+        .Some(f) => f,
+        .None => Map.new<str, str>(),
+    }
+    assert (partial.get("path") ?? "") == "a.txt"
+    let fin: Vec<core.StreamEvent> = p.finish()
+    assert fin.len() == 2u64
+    let ev_call: core.StreamEvent = fin.get(0u64)?
+    let .ToolCall { call } = ev_call else { assert false; return }
+    assert call.id == "call_1" && call.name == "read"
+    assert (core.jsonx.object_get_str(call.args, "path") ?? "") == "a.txt"
+    assert (core.jsonx.object_get_u64(call.args, "limit") ?? 0u64) == 10u64
+    let ev_done: core.StreamEvent = fin.get(1u64)?
+    let .Done { stop, usage } = ev_done else { assert false; return }
+    assert stop is .ToolUse
+    let u: core.Usage = match usage {
+        .Some(v) => v,
+        .None => core.Usage {},
+    }
+    assert u.input == 12u64 && u.output == 5u64 && u.cache_read is .Some(7u64)
+}
+
+test "stream parser splits think tags across content chunks" {
+    let open: str = "\u{3C}think\u{3E}"
+    let close: str = "\u{3C}/think\u{3E}"
+    let p = StreamParser.new()
+    let c1: str = "before"
+    c1.push(open[0..2].clone())
+    let e1: Vec<core.StreamEvent> = p.push_payload("{\"choices\":[{\"delta\":{\"content\":\"$c1\"}}]}")
+    assert e1.len() == 1u64
+    let ok1: bool = match e1[0] {
+        .Text { delta } => delta == "before",
+        _ => false,
+    }
+    assert ok1
+    let c2: str = open[2..open.len()].clone()
+    c2.push("hidden reasoning")
+    c2.push(close[0..3].clone())
+    let e2: Vec<core.StreamEvent> = p.push_payload("{\"choices\":[{\"delta\":{\"content\":\"$c2\"}}]}")
+    assert e2.len() == 1u64
+    let ok2: bool = match e2[0] {
+        .Thinking { delta } => delta == "hidden reasoning",
+        _ => false,
+    }
+    assert ok2
+    let c3: str = close[3..close.len()].clone()
+    c3.push(" after")
+    let e3: Vec<core.StreamEvent> = p.push_payload("{\"choices\":[{\"delta\":{\"content\":\"$c3\"}}]}")
+    assert e3.len() == 1u64
+    let ok3: bool = match e3[0] {
+        .Text { delta } => delta == " after",
+        _ => false,
+    }
+    assert ok3
+}
+
+test "stream parser honors length and suppresses complete-looking tool calls" {
+    let p = StreamParser.new()
+    let _ = p.push_payload(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"w","arguments":"{}"}}]},"finish_reason":"length"}]}"#)
+    let fin: Vec<core.StreamEvent> = p.finish()
+    assert fin.len() == 1u64
+    let done_ok: bool = match fin[0] {
+        .Done { stop, .. } => stop is .Length,
+        _ => false,
+    }
+    assert done_ok
+}
+
+test "stream parser orders sparse tool call indices and reports invalid JSON args" {
+    let p = StreamParser.new()
+    let _ = p.push_payload(r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c1","function":{"name":"one","arguments":"{}"}}]}}]}"#)
+    let fin: Vec<core.StreamEvent> = p.finish()
+    assert fin.len() == 2u64
+    let call_ok: bool = match fin[0] {
+        .ToolCall { call } => call.id == "c1" && call.name == "one",
+        _ => false,
+    }
+    assert call_ok
+    let done_ok: bool = match fin[1] {
+        .Done { stop, .. } => stop is .ToolUse,
+        _ => false,
+    }
+    assert done_ok
+
+    let p2 = StreamParser.new()
+    let _ = p2.push_payload(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"w","arguments":"{bad"}}]},"finish_reason":"tool_calls"}]}"#)
+    let bad: Vec<core.StreamEvent> = p2.finish()
+    assert bad.len() == 2u64
+    let err_ok: bool = match bad[0] {
+        .Error { message, retry } => message.contains("w") && !retry,
+        _ => false,
+    }
+    let err_done: bool = match bad[1] {
+        .Done { stop, .. } => stop is .Error,
+        _ => false,
+    }
+    assert err_ok && err_done
+}

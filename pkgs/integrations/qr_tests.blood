@@ -1,0 +1,87 @@
+namespace integrations.qr
+
+priv fn matrix_string(c: QrCode) -> str {
+    let s: str = ""
+    for i in 0..c.modules.len() {
+        s.push(if c.modules[i] != 0u8 { "1" } else { "0" })
+    }
+    s
+}
+
+priv fn matrix_sha(c: QrCode) -> str {
+    let s: str = matrix_string(c)
+    let digest: [u8; 32] = std.crypto.sha256(s)
+    std.enc.hex_str(digest)
+}
+
+priv fn finder(c: QrCode, x: u64, y: u64) -> bool {
+    for dy in 0..7 {
+        for dx in 0..7 {
+            let ax: i64 = dx.to_i64() - 3
+            let ay: i64 = dy.to_i64() - 3
+            let mx: i64 = if ax < 0 { -ax } else { ax }
+            let my: i64 = if ay < 0 { -ay } else { ay }
+            let ring: i64 = if mx > my { mx } else { my }
+            if c.dark(x + dx, y + dy) != (ring != 2) { return false }
+        }
+    }
+    true
+}
+
+test "QR versions grow with the text like qr.ts" {
+    let hi = encode("hi")?
+    assert hi.size == 21u64
+    let hundred = encode("x".repeat(100))?
+    assert hundred.size == 41u64
+    let thousand = encode("x".repeat(1000))?
+    assert thousand.size == 121u64
+    assert thousand.size % 4u64 == 1u64
+}
+
+test "QR matrix matches kinoko qr.ts byte for byte" {
+    let hi: QrCode = encode("hi")?
+    assert matrix_string(hi) == "111111100111101111111100000100110101000001101110101101101011101101110101100101011101101110101001101011101100000101100101000001111111101010101111111000000001011100000000101111100000101111100011101010010100100001001100110101010011110111010000100000110100111010100001010010101000000001001111001001111111100010101100010100000101111111001001101110101000100100100101110101110100100100101110101001010011100100000100110000110100111111101011010011110"
+    assert matrix_sha(encode("same")?) == "0fb748a045a14d8873e3cdf564d7ea530f4cd19b76ff6ab5603163991bfbf2e3"
+    assert matrix_sha(encode("kinoko://pair?u=https%3A%2F%2Fhost.ts.net%3A8443&c=abc")?) == "a796375eed72609c894846296c9115938fe29db497f26c76ec8f6d6a9e23fd95"
+    assert matrix_sha(encode("x".repeat(100))?) == "3b1cbac996b5a950f7fb084505c80f58f5a2d87789861f63eb6c2d0a2337e9d0"
+    assert matrix_sha(encode("x".repeat(1000))?) == "a84b7fbe72da0dff9a2fc431dab4ff650284c43ee17e4bb5387185cdb35d4027"
+}
+
+test "QR finder patterns, timing lines and dark module" {
+    let g = encode("kinoko://pair?u=https%3A%2F%2Fhost.ts.net%3A8443&c=abc")?
+    let n = g.size
+    assert finder(g, 0, 0)
+    assert finder(g, n - 7, 0)
+    assert finder(g, 0, n - 7)
+    for i in 8..n - 8 {
+        assert g.dark(i, 6) == (i % 2 == 0)
+    }
+    assert g.dark(8, n - 8)
+}
+
+test "QR refuses text too long for version 40 and is deterministic" {
+    let a = encode("same")?
+    let b = encode("same")?
+    assert matrix_string(a) == matrix_string(b)
+    let too_long: bool = try { let _ = encode("x".repeat(3000))?; false } catch { QrTooLong { .. } => true }
+    assert too_long
+}
+
+test "QR renderers: terminal blocks, ASCII and SVG" {
+    let g = encode("hi")?
+    let lines = text(g)
+    let count: u64 = 1
+    for i in 0..lines.len() {
+        if lines.byte(i) == '\n' { count += 1 }
+    }
+    assert count == 13u64
+    assert lines.starts_with("\x1b[30;47m")
+    assert lines.ends_with("\x1b[0m")
+    let a = ascii(g)
+    assert a.starts_with("    ")
+    assert std.text.contains(a, "##")
+    let s = svg(g)
+    assert s.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+    assert s.contains("M2 2h1v1h-1z")
+    assert s.ends_with("</svg>")
+}

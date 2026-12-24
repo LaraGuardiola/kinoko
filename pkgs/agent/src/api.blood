@@ -1,0 +1,463 @@
+/// Public API of Kinoko's agent engine (Blood port of src/loop.ts and companions).
+///
+/// An agent is a shared handle: `AgentHandle = Shared<Mutex<AgentState>>`. One task calls
+/// `prompt` (or `compact_now`); any other task may call `steer`, `follow_up`, `send_now`,
+/// `unqueue`, `abort`, `approve`, `note`, `set_tools`, `set_model`, `set_provider`,
+/// `set_thinking`, `inspect`, `announce`, `models` or `messages` concurrently.
+/// Events are appended to the agent's buffer (drain with `take_events`) and broadcast through
+/// the ambient `Events` service (provide `Events.None` to drop them, or a host layer to stream).
+/// Extensions implement the `Extensions` service (default `Extensions.None`);
+/// providers implement `Provider` (production: `Provider.Sse` from provider_sse.blood);
+/// tools implement `ToolHost` (production: `ToolHost.Kinoko` from tool_host.blood).
+namespace agent
+
+pub struct Queued {
+    pub text: str,
+    pub images: Vec<core.Image> = [],
+    pub seq: u64 = 0u64,
+    pub kind: core.AppendKind = core.AppendKind.Prompt,
+}
+
+pub struct PendingApproval {
+    pub id: str,
+    pub key: str,
+    pub call: core.ToolCall,
+    pub answered: bool = false,
+    pub allow: bool = false,
+    pub by: core.ApprovalBy = core.ApprovalBy.Tui,
+    pub remember: bool = false,
+}
+
+pub struct UsageInfo {
+    pub model: str,
+    pub usage: core.Usage,
+    pub at: i64,
+}
+
+/// All state of one agent. Construct with `new_agent`, close with `close_agent`.
+pub struct AgentState {
+    pub running: bool = false,
+    pub model: str,
+    pub system_fixed: Option<str> = .None,
+    pub system_cwd: str = "",
+    pub system_date: str = "",
+    pub system_line: Option<str> = .None,
+    pub context: Vec<ContextFile> = [],
+    pub skills: Vec<SkillEntry> = [],
+    pub provider: core.ProviderOptions,
+    pub tools: Vec<core.ToolSpec> = [],
+    pub max_turns: u64 = 500u64,
+    pub max_cost: f64 = 5.0,
+    pub context_window: u64 = 0u64,
+    pub retries: u64 = 3u64,
+    pub retry_ms: u64 = 2000u64,
+    pub approval_timeout_ms: u64 = 600_000u64,
+    pub auto_approve: bool = false,
+    pub background_enabled: bool = true,
+    pub effort: Option<str> = .None,
+    pub budget: Option<i64> = .None,
+    pub messages: Vec<core.Message> = [],
+    pub steer: Vec<Queued> = [],
+    pub follow_up: Vec<Queued> = [],
+    pub next_seq: u64 = 0u64,
+    pub notes: Vec<str> = [],
+    pub turns: u64 = 0u64,
+    pub cost: f64 = 0.0,
+    pub malformed: u64 = 0u64,
+    pub nudges: u64 = 0u64,
+    pub approvals: Vec<PendingApproval> = [],
+    pub remembered: Vec<str> = [],
+    pub events: Vec<core.AgentEvent> = [],
+    pub abort_requested: bool = false,
+    pub cut_turn: bool = false,
+    pub cut_tools: bool = false,
+    pub turn_active: bool = false,
+    pub tools_active: bool = false,
+    pub tools_cut: bool = false,
+    pub cancel_gen: u64 = 0u64,
+    pub phase_seq: u64 = 0u64,
+    pub cwd: str = "",
+    pub background: bool = true,
+    pub session: Option<store.session.Session> = .None,
+    pub last_request: Option<std.json.Value> = .None,
+    pub last_usage: Option<UsageInfo> = .None,
+    pub jobs_running: u64 = 0u64,
+}
+
+pub struct AgentOptions {
+    pub model: str,
+    pub provider: core.ProviderOptions,
+    pub system: Option<str> = .None,
+    pub cwd: str = "",
+    pub date: str = "",
+    pub system_line: Option<str> = .None,
+    pub context: Vec<ContextFile> = [],
+    pub skills: Vec<SkillEntry> = [],
+    pub tools: Vec<core.ToolSpec> = [],
+    pub max_turns: u64 = 500u64,
+    pub max_cost: f64 = 5.0,
+    pub context_window: u64 = 0u64,
+    pub retries: u64 = 3u64,
+    pub retry_ms: u64 = 2000u64,
+    pub approval_timeout_ms: u64 = 600_000u64,
+    pub auto_approve: bool = false,
+    pub background_enabled: bool = true,
+    pub session: Option<store.session.Session> = .None,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AgentRunState {
+    Idle,
+    Running,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum UnqueueWhich {
+    Last,
+    All,
+}
+
+@derive(std.Eq, std.Show)
+pub enum AgentError {
+    AlreadyRunning,
+    Session { detail: str },
+    MissingClient,
+}
+
+/// Event listener abstraction. `Events.None` drops events; hosts implement a layer to stream.
+pub shareable service Events {
+    fn emit(event: core.AgentEvent);
+}
+
+pub layer Events.None: Events {
+    fn emit(event: core.AgentEvent) {
+        let _ = event
+    }
+}
+
+/// Provider operation contract. `Provider.Sse` wraps `sse.stream_chat`/`sse.list_models`.
+pub service Provider {
+    fn stream(
+        options: core.ProviderOptions,
+        request: core.ProviderRequest,
+        on_event: |core.StreamEvent| -> bool,
+    ) -> core.StreamResult;
+    fn models(
+        options: core.ProviderOptions,
+        timeout_ms: u64,
+        cancel: std.tasks.CancelToken,
+    ) -> Result<Vec<sse.Served>, sse.ListModelsError>;
+}
+
+/// Tool execution contract; production built-ins live in `ToolHost.Kinoko`.
+pub service ToolHost {
+    fn run(name: str, args: std.json.Value, ctx: core.ToolContext) -> core.ToolResult;
+    fn read_only(name: str) -> bool;
+}
+
+/// Usage notification hook (main's omarchy usage accounting).
+pub service UsageHook {
+    fn on_usage(model: str, usage: core.Usage, at: i64);
+}
+
+pub layer UsageHook.None: UsageHook {
+    fn on_usage(model: str, usage: core.Usage, at: i64) {
+        let _ = model
+        let _ = usage
+        let _ = at
+    }
+}
+
+/// The extensions' word on a tool call: this call (possibly with rewritten args) and decision.
+pub struct ExtToolGate {
+    pub call: core.ToolCall,
+    pub decision: core.GateDecision = core.GateDecision.Pass,
+    pub reason: Option<str> = .None,
+    pub by: Option<str> = .None,
+}
+
+/// Extension hooks matching Kinoko's ext API (src/ext.ts).
+pub shareable service Extensions {
+    fn session_start(cwd: str, model: str, mode: str);
+    fn context(messages: Vec<core.Message>) -> Vec<core.Message>;
+    fn before_provider_request(mut request: core.ProviderRequest);
+    fn before_tool(call: core.ToolCall, cancel: std.tasks.CancelToken) -> ExtToolGate;
+    fn tool_result(name: str, output: str) -> str;
+    fn turn_end(message: core.Message);
+    fn compact(before: u64, after: u64);
+    fn run_end(result: core.RunResult);
+    fn agent_event(event: core.AgentEvent);
+    fn interrupt();
+}
+
+pub layer Extensions.None: Extensions {
+    fn session_start(cwd: str, model: str, mode: str) {
+        let _ = cwd
+        let _ = model
+        let _ = mode
+    }
+    fn context(messages: Vec<core.Message>) -> Vec<core.Message> {
+        messages.clone()
+    }
+    fn before_provider_request(mut request: core.ProviderRequest) {
+        let _ = request
+    }
+    fn before_tool(call: core.ToolCall, cancel: std.tasks.CancelToken) -> ExtToolGate {
+        let _ = cancel
+        ExtToolGate { call: call.clone() }
+    }
+    fn tool_result(name: str, output: str) -> str {
+        let _ = name
+        output.clone()
+    }
+    fn turn_end(message: core.Message) {
+        let _ = message
+    }
+    fn compact(before: u64, after: u64) {
+        let _ = before
+        let _ = after
+    }
+    fn run_end(result: core.RunResult) {
+        let _ = result
+    }
+    fn agent_event(event: core.AgentEvent) {
+        let _ = event
+    }
+    fn interrupt() {}
+}
+
+// ---- Construction and control ----
+
+pub fn new_agent(opts: AgentOptions) -> std.sync.Shared<std.sync.Mutex<AgentState>> {
+    let initial: Vec<core.Message> = match opts.session {
+        .Some(s) => store.session.Session.view(s),
+        .None => [],
+    }
+    let state: AgentState = AgentState {
+        model: opts.model.clone(),
+        system_fixed: opts.system.clone(),
+        system_cwd: opts.cwd.clone(),
+        system_date: opts.date.clone(),
+        system_line: opts.system_line.clone(),
+        context: opts.context.clone(),
+        skills: opts.skills.clone(),
+        provider: opts.provider.clone(),
+        tools: opts.tools.clone(),
+        max_turns: opts.max_turns,
+        max_cost: opts.max_cost,
+        context_window: opts.context_window,
+        retries: opts.retries,
+        retry_ms: opts.retry_ms,
+        approval_timeout_ms: opts.approval_timeout_ms,
+        auto_approve: opts.auto_approve,
+        background_enabled: opts.background_enabled,
+        background: opts.background_enabled,
+        cwd: opts.cwd.clone(),
+        messages: initial,
+        session: opts.session.clone(),
+    }
+    std.sync.Shared.new_mutex<AgentState>(state)
+}
+
+pub fn close_agent(move a: std.sync.Shared<std.sync.Mutex<AgentState>>) {
+    std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| {
+        if st.session is .Some(s) {
+            store.session.Session.close(s)
+            st.session = .None
+        }
+    })
+    std.sync.Shared.release_mutex(move a)
+}
+
+/// The public handle type spelled out for callers: `Shared<Mutex<AgentState>>`.
+pub fn agent_state(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> AgentRunState {
+    let running: bool = std.sync.Shared.with_mutex<AgentState, bool>(a, |mut st: AgentState| -> bool { st.running })
+    if running { AgentRunState.Running } else { AgentRunState.Idle }
+}
+
+pub fn agent_model(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> str {
+    std.sync.Shared.with_mutex<AgentState, str>(a, |mut st: AgentState| -> str { st.model.clone() })
+}
+
+pub fn agent_messages(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> Vec<core.Message> {
+    std.sync.Shared.with_mutex<AgentState, Vec<core.Message>>(a, |mut st: AgentState| -> Vec<core.Message> {
+        st.messages.clone()
+    })
+}
+
+pub fn take_events(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> Vec<core.AgentEvent> {
+    std.sync.Shared.with_mutex<AgentState, Vec<core.AgentEvent>>(a, |mut st: AgentState| -> Vec<core.AgentEvent> {
+        std.mem.take(mut st.events)
+    })
+}
+
+pub fn events_snapshot(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> Vec<core.AgentEvent> {
+    std.sync.Shared.with_mutex<AgentState, Vec<core.AgentEvent>>(a, |mut st: AgentState| -> Vec<core.AgentEvent> {
+        st.events.clone()
+    })
+}
+
+pub fn last_usage(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> Option<UsageInfo> {
+    std.sync.Shared.with_mutex<AgentState, Option<UsageInfo>>(a, |mut st: AgentState| -> Option<UsageInfo> {
+        st.last_usage.clone()
+    })
+}
+
+pub fn prompt(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    text: str,
+    images: Vec<core.Image> = [],
+) -> core.RunResult needs {
+        Provider,
+        ToolHost,
+        Extensions,
+        Events,
+        UsageHook,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        std.tasks.Tasks,
+    } fails { AgentError } {
+    engine_prompt(a, text, images)?
+}
+
+pub fn compact_now(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> bool
+    needs {
+        Provider,
+        Extensions,
+        Events,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        std.tasks.Tasks,
+    } {
+    engine_compact_now(a)
+}
+
+pub fn steer(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    text: str,
+    images: Vec<core.Image> = [],
+) needs { Events, Extensions } {
+    engine_steer(a, text, images)
+}
+
+pub fn follow_up(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    text: str,
+    images: Vec<core.Image> = [],
+) needs { Events, Extensions } {
+    engine_follow_up(a, text, images)
+}
+
+pub fn send_now(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> bool {
+    engine_send_now(a)
+}
+
+pub fn abort(a: std.sync.Shared<std.sync.Mutex<AgentState>>) {
+    engine_abort(a)
+}
+
+pub fn interrupt(a: std.sync.Shared<std.sync.Mutex<AgentState>>) needs { Extensions } {
+    let _ = a
+    Extensions.interrupt()
+}
+
+@derive(Copy)
+pub struct ApproveOptions {
+    pub by: Option<core.ApprovalBy> = .None,
+    pub remember: bool = false,
+}
+
+pub fn approve(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    id: str,
+    allow: bool,
+    options: ApproveOptions = ApproveOptions {},
+) -> bool {
+    engine_approve(a, id, allow, options.by, options.remember)
+}
+
+pub fn unqueue(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    which: UnqueueWhich,
+) -> Vec<str> needs { Events, Extensions } {
+    engine_unqueue(a, which)
+}
+
+pub fn set_auto_approve(a: std.sync.Shared<std.sync.Mutex<AgentState>>, on: bool) {
+    std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| { st.auto_approve = on })
+}
+
+pub fn auto_approve(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> bool {
+    std.sync.Shared.with_mutex<AgentState, bool>(a, |mut st: AgentState| -> bool { st.auto_approve })
+}
+
+pub fn set_tools(a: std.sync.Shared<std.sync.Mutex<AgentState>>, tools: Vec<core.ToolSpec>) {
+    std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| { st.tools = tools.clone() })
+}
+
+pub fn set_model(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    model: str,
+) needs { Events, Extensions } {
+    engine_set_model(a, model)
+}
+
+pub fn set_context_window(a: std.sync.Shared<std.sync.Mutex<AgentState>>, window: u64) {
+    std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| { st.context_window = window })
+}
+
+pub fn set_provider(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    provider: core.ProviderOptions,
+    context_window: Option<u64> = .None,
+) {
+    std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| {
+        st.provider = provider.clone()
+        if context_window is .Some(w) { st.context_window = w }
+    })
+}
+
+pub fn set_thinking(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    effort: Option<str>,
+    budget: Option<i64>,
+) {
+    std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| {
+        st.effort = effort.clone()
+        st.budget = budget
+    })
+}
+
+pub fn note(a: std.sync.Shared<std.sync.Mutex<AgentState>>, text: str) {
+    std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| { st.notes.push(text.clone()) })
+}
+
+pub fn announce(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    event: core.AgentEvent,
+) needs { Events, Extensions } {
+    emit_event(a, event)
+}
+
+pub fn restart(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    session: Option<store.session.Session>,
+) fails { AgentError } {
+    engine_restart(a, session)?
+}
+
+pub fn inspect(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    what: Inspectable,
+) -> Option<std.json.Value> {
+    engine_inspect(a, what)
+}
+
+pub fn models(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    timeout_ms: u64,
+) -> Vec<str> needs { Provider } {
+    engine_models(a, timeout_ms)
+}

@@ -1,0 +1,41 @@
+namespace store.platforms_tests;
+
+test "platforms parse aliases, run-here checks and labels" {
+    let macos: std.json.Value = core.jsonx.parse("[\"linux\",\"macos\"]")?
+    if store.platforms.platforms_of(macos) is .Some(list) {
+        assert list.len() == 2u64 && list[0] == "linux" && list[1] == "darwin"
+    } else { assert false }
+    if store.platforms.platforms_of(core.jsonx.str_value("linux, Windows")) is .Some(list) {
+        assert list.len() == 2u64 && list[0] == "linux" && list[1] == "win32"
+    } else { assert false }
+    if store.platforms.platforms_of(core.jsonx.str_value("[mac, osx]")) is .Some(list) {
+        assert list.len() == 1u64 && list[0] == "darwin"
+    } else { assert false }
+    let unknown: std.json.Value = core.jsonx.parse("[\"beos\"]")?
+    assert store.platforms.platforms_of(unknown) is .None
+    assert store.platforms.platforms_of(.Null) is .None
+
+    assert store.platforms.runs_here(.None, "win32")
+    assert !store.platforms.runs_here(.Some(["linux"]), "win32")
+    assert store.platforms.runs_here(.Some(["linux", "darwin"]), "darwin")
+    assert store.platforms.platforms_label(["linux"]) == "Linux only"
+    assert store.platforms.platforms_label(["linux", "darwin"]) == "Linux and macOS"
+    assert store.platforms.platforms_label(["linux", "darwin", "win32"]) == "Linux, macOS and Windows"
+    assert store.platforms.platforms_of_text("linux, Windows") is .Some(_)
+    assert store.platforms.runs_here_now(.Some([store.platforms.current_platform()]))
+}
+
+test "extension platforms come from package.json os field" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ext/a")?
+        std.sys.Fs.write_atomic("/ext/a/package.json", "{\"os\":[\"linux\",\"win32\"]}")?
+        if store.platforms.extension_platforms("/ext/a") is .Some(list) {
+            assert list.len() == 2u64 && list[0] == "linux" && list[1] == "win32"
+        } else { assert false }
+        std.sys.Fs.make_dir_all("/ext/b")?
+        std.sys.Fs.write_atomic("/ext/b/package.json", "{\"description\":\"everywhere\"}")?
+        assert store.platforms.extension_platforms("/ext/b") is .None
+        assert store.platforms.extension_platforms("/ext/missing") is .None
+    }
+}

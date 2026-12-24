@@ -1,0 +1,13 @@
+namespace integrations
+
+pub fn greet() -> str {
+    "hello from integrations\n"
+}
+
+priv fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(greet())?
+}
+
+test "greets" {
+    assert greet() == "hello from integrations\n"
+}

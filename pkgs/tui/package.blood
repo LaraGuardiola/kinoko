@@ -1,0 +1,17 @@
+/// Kinoko's interactive TUI: App state, live-region rendering, editor/keys/menus, slash pages,
+/// side panel, approvals, streaming blocks, models/thinking/sessions/startup and host boundary.
+Package {
+    name: "tui"
+    version: "0.7.1"
+    src: "src"
+    entry: "tui.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "kinoko_term", caps: [.Env, .Fs, .Process, .Stdio, .Tty], allow_ffi: true }
+        Dep { name: "render", caps: [.Env, .Fs, .Stdio] }
+        Dep { name: "store", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "agent", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}

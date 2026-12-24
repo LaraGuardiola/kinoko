@@ -1,0 +1,256 @@
+/// The models page grouped by provider, and the add-provider steps.
+namespace tui
+
+pub struct Served {
+    pub id: str
+    pub context_window: Option<u64> = .None
+}
+
+pub struct ServedGroup {
+    pub base_url: str
+    pub items: Vec<Served>
+}
+
+pub struct ModelsView {
+    pub model: str
+    pub endpoint: str
+    pub served: Vec<ServedGroup>
+    pub loading: bool
+    pub saved: Vec<core.SavedModel>
+    pub can_add: bool
+    pub fixed_base: str = ""
+    pub fixed_model: str = ""
+    pub can_default: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModelChoiceKind { Use, Add, Remove, Default }
+
+fn url_host(url: str) -> str {
+    let s: str = url.clone()
+    if s.starts_with("https://") { s = s[8u64..s.len].clone() }
+    else if s.starts_with("http://") { s = s[7u64..s.len].clone() }
+    let slash: u64 = s.len
+    for i in 0..s.len {
+        if s.byte(i) == 47u8 { slash = i; break }
+    }
+    s[0..slash].clone()
+}
+
+pub fn host_of(url: str) -> str { url_host(url) }
+
+pub fn endpoint_of(typed: str) -> Option<str> {
+    let text: str = std.text.trim(typed)
+    while text.len > 0u64 && text.byte(text.len - 1u64) == 47u8 {
+        text = text[0..text.len - 1u64].clone()
+    }
+    if text == "" { return .None }
+    let low: str = std.text.ascii_lower_str(text.clone())
+    if low.starts_with("http://") || low.starts_with("https://") { .Some(text) }
+    else { .Some("http://${text}") }
+}
+
+pub fn provider_label(base_url: str, saved: [core.SavedModel]) -> str {
+    for m in saved {
+        if m.base_url == base_url && m.label is .Some(l) && l.len() > 0u64 { return l.clone() }
+    }
+    if base_url == "" { "engine" } else { url_host(base_url) }
+}
+
+struct ProviderGroup { base_url: str, label: str }
+
+fn group_index(groups: Vec<ProviderGroup>, base_url: str) -> i64 {
+    for i in 0..groups.len() {
+        if groups[i].base_url == base_url { return i.to_i64() }
+    }
+    -1i64
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn ascii_less(a: str, b: str) -> bool {
+    let n: u64 = if a.len < b.len { a.len } else { b.len }
+    for i in 0..n {
+        let ca: u8 = ascii_lower_byte(a.byte(i))
+        let cb: u8 = ascii_lower_byte(b.byte(i))
+        if ca != cb { return ca < cb }
+    }
+    a.len < b.len
+}
+
+fn sort_groups(mut groups: Vec<ProviderGroup>) {
+    let i: u64 = 1u64
+    while i < groups.len() {
+        let cur: ProviderGroup = ProviderGroup { base_url: groups[i].base_url.clone(), label: groups[i].label.clone() }
+        let j: u64 = i
+        while j > 0u64 && ascii_less(cur.label, groups[j - 1u64].label) {
+            groups[j] = ProviderGroup { base_url: groups[j - 1u64].base_url.clone(), label: groups[j - 1u64].label.clone() }
+            j -= 1u64
+        }
+        groups[j] = cur
+        i += 1u64
+    }
+}
+
+fn served_items(groups: [ServedGroup], base_url: str) -> Vec<Served> {
+    for g in groups {
+        if g.base_url == base_url {
+            let out: Vec<Served> = []
+            for it in g.items { out.push(Served { id: it.id.clone(), context_window: it.context_window }) }
+            return out
+        }
+    }
+    []
+}
+
+pub fn models_page(view: ModelsView, fixed: bool) -> MenuPage {
+    let page: MenuPage = MenuPage.list(if view.loading { "Models (asking the providers…)" } else { "Models" }, .Models)
+    let endpoints: Vec<str> = []
+    endpoints.push(view.endpoint.clone())
+    for m in view.saved {
+        if !endpoints.contains(m.base_url) { endpoints.push(m.base_url.clone()) }
+    }
+    for g in view.served {
+        if !endpoints.contains(g.base_url) { endpoints.push(g.base_url.clone()) }
+    }
+    let groups: Vec<ProviderGroup> = []
+    for base_url in endpoints {
+        if base_url.len == 0u64 && view.saved.len() == 0u64 && view.served.len() == 0u64 { continue }
+        groups.push(ProviderGroup { base_url: base_url.clone(), label: provider_label(base_url, view.saved.view_of()) })
+    }
+    sort_groups(mut groups)
+    for grp in groups {
+        let entries: Vec<core.SavedModel> = []
+        for m in view.saved {
+            if m.base_url == grp.base_url { entries.push(m.clone()) }
+        }
+        let base: core.SavedModel = if entries.len() > 0u64 {
+            core.SavedModel { model: entries[0].model.clone(), base_url: grp.base_url.clone(), api_key: entries[0].api_key.clone(), provider: entries[0].provider.clone(), context_window: entries[0].context_window, label: entries[0].label.clone(), created: entries[0].created, rotated_at: entries[0].rotated_at }
+        } else {
+            core.SavedModel { model: "", base_url: grp.base_url.clone(), api_key: "", provider: .None, context_window: .None, label: .None, created: 0i64, rotated_at: .None }
+        }
+        let rows: Vec<(core.SavedModel, bool)> = []
+        let offered: Vec<Served> = served_items(view.served.view_of(), grp.base_url.clone())
+        for s in offered {
+            let known_idx: i64 = -1i64
+            for k in 0..entries.len() {
+                if entries[k].model == s.id { known_idx = k.to_i64(); break }
+            }
+            if known_idx >= 0i64 {
+                let entry: core.SavedModel = entries[known_idx.to_u64()].clone()
+                rows.push((entry, true))
+            } else {
+                let entry: core.SavedModel = core.SavedModel {
+                    model: s.id.clone(),
+                    base_url: base.base_url.clone(),
+                    api_key: base.api_key.clone(),
+                    provider: base.provider.clone(),
+                    context_window: match s.context_window { .Some(w) => .Some(w), .None => base.context_window },
+                    label: base.label.clone(),
+                    created: 0i64,
+                    rotated_at: .None,
+                }
+                rows.push((entry, false))
+            }
+        }
+        for e in entries {
+            let seen: bool = false
+            for r in rows {
+                if r.0.model == e.model { seen = true; break }
+            }
+            if !seen { rows.push((e.clone(), true)) }
+        }
+        if rows.len() == 0u64 { continue }
+        let header_desc: str = if grp.base_url == "" { "" } else {
+            let h: str = url_host(grp.base_url)
+            if h == grp.label { "" } else { h }
+        }
+        let header_key: str = "header|${grp.base_url}"
+        page.items.push(MenuItem { name: grp.label.clone(), description: header_desc, key: .Some(header_key), removable: false, current: false, off: false, header: true })
+        for row in rows {
+            let entry: core.SavedModel = row.0.clone()
+            let saved: bool = row.1
+            let key: str = "use|${grp.base_url}|${entry.model}"
+            let current: bool = grp.base_url == view.endpoint && entry.model == view.model
+            let is_fixed: bool = fixed && view.fixed_base == grp.base_url && view.fixed_model == entry.model
+            let removable: bool = saved && view.can_add && !is_fixed
+            let desc: str = ""
+            if current { desc.push("in use") }
+            if is_fixed { if desc.len > 0u64 { desc.push(" · ") }; desc.push("default") }
+            page.items.push(MenuItem { name: "  ${model_name(entry.model)}", description: desc, key: .Some(key), removable, current, off: false, header: false })
+        }
+    }
+    if view.can_add {
+        page.items.push(MenuItem { name: "+ add provider", description: "An engine or API that serves models (OpenAI-compatible)", key: .Some("add"), removable: false, current: false, off: false, header: false })
+    }
+    page.empty = "no models yet"
+    let mut_hint: str = "Enter to use"
+    if view.can_default { mut_hint.push(" · D: the default for new sessions") }
+    let any_removable: bool = false
+    for it in page.items {
+        if it.removable { any_removable = true; break }
+    }
+    if any_removable { mut_hint.push(" · Del twice to remove a saved model") }
+    page.hint = mut_hint
+    page
+}
+
+pub fn model_choice_of_key(view: ModelsView, key: str) -> Option<core.SavedModel> {
+    let parts: Vec<str> = key.split("|")
+    if parts.len() != 3u64 || parts[0] != "use" { return .None }
+    let base_url: str = parts[1].clone()
+    let model: str = parts[2].clone()
+    for m in view.saved {
+        if m.base_url == base_url && m.model == model { return .Some(m.clone()) }
+    }
+    let provider_key: str = ""
+    for m in view.saved {
+        if m.base_url == base_url && m.api_key != "" { provider_key = m.api_key.clone(); break }
+    }
+    let ctx: Option<u64> = .None
+    for g in view.served {
+        if g.base_url == base_url {
+            for it in g.items {
+                if it.id == model { ctx = it.context_window }
+            }
+        }
+    }
+    .Some(core.SavedModel { model, base_url, api_key: provider_key, provider: .None, context_window: ctx, label: .None, created: 0i64, rotated_at: .None })
+}
+
+pub fn label_page() -> MenuPage {
+    MenuPage.input("Add provider · 1/4", "Name", "What to call it in this list, e.g. strata, llama.cpp, openrouter · Enter to continue · Esc to go back", false, .AddProviderLabel)
+}
+
+pub fn endpoint_page() -> MenuPage {
+    MenuPage.input("Add provider · 2/4", "Endpoint", "The address that serves /chat/completions, e.g. http://127.0.0.1:8080/v1 · Enter to continue · Esc to go back", false, .AddProviderEndpoint)
+}
+
+pub fn key_page() -> MenuPage {
+    let p: MenuPage = MenuPage.input("Add provider · 3/4", "API key", "Leave it empty when the endpoint needs none · Enter to continue · Esc to go back", true, .AddProviderKey)
+    p
+}
+
+pub fn served_page(host: str, served: Vec<Served>) -> MenuPage {
+    let page: MenuPage = MenuPage.list("Add provider · 4/4 · ${host}", .AddProviderServed)
+    page.empty = "asking the endpoint which models it serves…"
+    for s in served {
+        let desc: str = match s.context_window {
+            .Some(w) => "${commas(w)} tokens of context",
+            .None => "",
+        }
+        page.items.push(MenuItem { name: model_name(s.id.clone()), description: desc, key: .Some(s.id.clone()), removable: false, current: false, off: false, header: false })
+    }
+    page
+}
+
+pub fn name_page(host: str, reachable: bool) -> MenuPage {
+    let why: str = if reachable {
+        "The endpoint did not list its models: type the model id"
+    } else {
+        "Nothing answered at ${host}: is its server running? Esc to go back, or type the model id anyway".clone()
+    }
+    MenuPage.input("Add provider · 4/4 · ${host}", "Model", "${why} · Enter to continue · Esc to go back", false, .AddProviderModel)
+}

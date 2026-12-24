@@ -1,0 +1,159 @@
+namespace ktools;
+
+pub const READ_MAX_CHARS: u64 = 40_000u64;
+pub const READ_DEFAULT_LIMIT: u64 = 2000u64;
+
+pub fn image_max_bytes() -> u64 { 3_750_000u64 }
+
+pub fn sniff_mime(bytes: [u8]) -> Option<str> {
+    if bytes.len >= 4u8 && bytes[0] == 0x89u8 && bytes[1] == 0x50u8 && bytes[2] == 0x4Eu8 && bytes[3] == 0x47u8 {
+        return Option.Some("image/png")
+    };
+    if bytes.len >= 3u8 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 && bytes[2] == 0xFFu8 {
+        return Option.Some("image/jpeg")
+    };
+    if bytes.len >= 3u8 && bytes[0] == 0x47u8 && bytes[1] == 0x49u8 && bytes[2] == 0x46u8 {
+        return Option.Some("image/gif")
+    };
+    if bytes.len >= 12u8 && bytes[0] == 0x52u8 && bytes[1] == 0x49u8 && bytes[2] == 0x46u8 && bytes[3] == 0x46u8
+        && bytes[8] == 0x57u8 && bytes[9] == 0x45u8 && bytes[10] == 0x42u8 && bytes[11] == 0x50u8 {
+        return Option.Some("image/webp")
+    };
+    Option.None
+}
+
+pub fn too_large_message(size: u64) -> str {
+    "image too large (${fmt_mb(size)} MB, max ${fmt_mb(image_max_bytes())} MB)"
+}
+
+pub fn to_image(bytes: [u8]) -> Result<core.Image, str> {
+    if bytes.len == 0u64 { return Result.Err { error: "no image in the clipboard" } };
+    let mime: str = match sniff_mime(bytes) {
+        .Some(value) => value,
+        .None => return Result.Err { error: "not a PNG, JPEG, GIF or WebP image" },
+    };
+    if bytes.len > image_max_bytes() {
+        return Result.Err { error: too_large_message(bytes.len) }
+    };
+    let data: str = std.enc.base64_str(bytes, std.enc.Base64.Standard);
+    Result.Ok { value: core.Image { mime, data } }
+}
+
+pub fn format_slice(text: str, offset: u64, limit: u64, max_chars: u64) -> str {
+    let lines: Vec<str> = split_lines(text);
+    if offset > lines.len() { return "read: offset ${offset} is past end of file (${lines.len()} lines)" };
+    let last: u64 = std.num.min(lines.len(), offset + limit - 1u64);
+    let width: u64 = digit_width(last);
+    let out: str = "";
+    let chars: u64 = 0u64;
+    let n: u64 = offset;
+    while n <= last {
+        let row: str = "";
+        push_pad_u64(mut row, n, width);
+        row.push(": ");
+        row.push(lines[n - 1u64]);
+        if chars + row.len > max_chars && n > offset { break };
+        if out.len > 0u64 { out.push("\n") };
+        out.push(row);
+        chars += row.len + 1u64;
+        n += 1u64
+    };
+    let more: str = if n <= lines.len() { "; continue with offset=${n}" } else { "" };
+    if offset > 1u64 || more.len > 0u64 {
+        out.push("\n[lines ${offset}-${n - 1u64} of ${lines.len()}${more}]")
+    };
+    out
+}
+
+fn read_many(cleaned: Vec<str>, abs_paths: Vec<str>, offset: u64, limit: u64) -> str needs { std.sys.Fs, TrackerStore } {
+    let per_file: u64 = std.num.max(2000u64, READ_MAX_CHARS / cleaned.len());
+    let sections: Vec<str> = Vec.new();
+    let total_chars: u64 = 0u64;
+    for i in 0..cleaned.len() {
+        let rel: str = cleaned[i];
+        let abs: str = abs_paths[i];
+        let exists: bool = try { std.sys.Fs.exists(abs)? } catch { std.sys.IoError { .. } => false };
+        let text_opt: Option<str> = if exists {
+            try {
+                let bytes: Vec<u8> = std.sys.Fs.read(abs)?;
+                Option.Some { value: std.text.from_utf8_lossy(bytes.view_of()) }
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+        } else { Option.None };
+        if text_opt is Option.None {
+            sections.push("=== ${rel} ===\nERROR: file not found: ${rel}");
+            continue
+        };
+        let text: str = match text_opt { .Some(value) => value, .None => "" };
+        if is_binary(text) {
+            sections.push("=== ${rel} ===\nERROR: read refused: ${rel} looks binary");
+            continue
+        };
+        let remaining: u64 = if total_chars >= READ_MAX_CHARS { 1000u64 } else { std.num.max(1000u64, READ_MAX_CHARS - total_chars) };
+        let cap: u64 = std.num.min(per_file, remaining);
+        let section: str = "=== ${rel} ===\n${format_slice(text, offset, limit, cap)}";
+        remember(abs, text);
+        total_chars = total_chars + section.len + 2u64;
+        sections.push(section);
+        if total_chars >= READ_MAX_CHARS && i + 1u64 < cleaned.len() {
+            sections.push("[truncated: ${cleaned.len() - i - 1u64} more files omitted due to output budget]");
+            break
+        }
+    };
+    let out: str = "";
+    for i in 0..sections.len() {
+        if i > 0u64 { out.push("\n\n") };
+        out.push(sections[i])
+    };
+    out
+}
+
+pub fn read_tool(args: std.json.Value, ctx: core.ToolContext) -> core.ToolResult needs { std.sys.Fs, TrackerStore } {
+    let paths_elems: Vec<std.json.Value> = match core.jsonx.object_get(args, "paths") {
+        .Some(pv) => match core.jsonx.array_elems(pv) { .Some(v) => v, .None => [] },
+        .None => [],
+    };
+    if paths_elems.len() > 0u64 {
+        let cleaned: Vec<str> = Vec.new();
+        for i in 0..paths_elems.len() {
+            if paths_elems[i].as_str() is .Some(raw) {
+                if std.text.trim(raw).len > 0u64 { cleaned.push(raw) }
+            }
+        };
+        if cleaned.len() == 0u64 { return core.ToolResult { text: "ERROR: read: paths must be a non-empty array of strings", ok: false } };
+        let abs_paths: Vec<str> = Vec.with_capacity(cleaned.len());
+        for i in 0..cleaned.len() { abs_paths.push(resolve_path(ctx.cwd, cleaned[i])) };
+        let offset: u64 = number_arg_min1(args, "offset", 1u64);
+        let limit: u64 = number_arg_min1(args, "limit", READ_DEFAULT_LIMIT);
+        return core.ToolResult { text: read_many(cleaned, abs_paths, offset, limit), ok: true }
+    };
+    let path: str = match core.jsonx.object_get_str(args, "path") {
+        .Some(value) => value,
+        .None => return core.ToolResult { text: "ERROR: read: path must be a string", ok: false },
+    };
+    let abs: str = resolve_path(ctx.cwd, path);
+    let exists: bool = try { std.sys.Fs.exists(abs)? } catch { std.sys.IoError { .. } => false };
+    if !exists { return core.ToolResult { text: "ERROR: file not found: ${path}", ok: false } };
+    let bytes: Vec<u8> = try { std.sys.Fs.read(abs)? } catch {
+        std.sys.IoError { kind, .. } => return core.ToolResult { text: "ERROR: read: ${path}: ${kind.message()}", ok: false },
+    };
+    if sniff_mime(bytes.view_of()) is .Some(_) {
+        if bytes.len() > image_max_bytes() {
+            return core.ToolResult { text: "ERROR: read: ${path} is ${fmt_mb(bytes.len())} MB (max ${fmt_mb(image_max_bytes())} MB); resize it first", ok: false }
+        };
+        match to_image(bytes.view_of()) {
+            .Ok { value: image } => {
+                let text: str = "read image ${path} (${image.mime}, ${fmt_mb(bytes.len())} MB); it is attached below for you to look at.";
+                return core.ToolResult { text, images: [image], ok: true }
+            },
+            .Err { error: message } => return core.ToolResult { text: "ERROR: read: ${message}", ok: false },
+        }
+    };
+    let text: str = std.text.from_utf8_lossy(bytes.view_of());
+    if is_binary(text) { return core.ToolResult { text: "ERROR: read refused: ${path} looks binary", ok: false } };
+    let offset: u64 = number_arg_min1(args, "offset", 1u64);
+    let limit: u64 = number_arg_min1(args, "limit", READ_DEFAULT_LIMIT);
+    remember(abs, text);
+    core.ToolResult { text: format_slice(text, offset, limit, READ_MAX_CHARS), ok: true }
+}

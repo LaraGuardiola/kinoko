@@ -1,0 +1,136 @@
+namespace agent
+
+test "system prompt stays inside the line budget and is byte-stable" {
+    assert persona_lines() <= 40u64
+    let input: PromptInput = PromptInput {
+        cwd: "/home/user/project",
+        model: "/home/user/Downloads/Qwen3.6-35B-A3B-Q4_K_M.gguf",
+        date: "2026-10-07",
+        tools: [
+            core.ToolSpec { name: "read", description: "Read a file", schema: core.jsonx.object() },
+            core.ToolSpec { name: "bash", description: "Run a command", schema: core.jsonx.object() },
+        ],
+        context: [ContextFile { path: "/home/user/project/AGENTS.md", body: "no tabs" }],
+        skills: [SkillEntry { path: "/home/user/.agents/skills/om/SKILL.md", name: "om", description: "desktop setup" }],
+    }
+    let first: str = build_system_prompt(input)
+    let second: str = build_system_prompt(input)
+    assert second == first
+    assert first.starts_with("You are Kinoko")
+    assert first.contains("Tools: read, bash.")
+    assert first.contains("Date: 2026-10-07\nModel: Qwen3.6-35B-A3B-Q4_K_M (Kinoko is the harness, this is the model)\nWorking directory: /home/user/project")
+    assert first.contains("<ctx path=\"/home/user/project/AGENTS.md\">\nno tabs\n</ctx>")
+    assert first.contains("<skill path=\"/home/user/.agents/skills/om/SKILL.md\" name=\"om\">desktop setup</skill>")
+    assert first.contains("Load a skill body with read")
+    let users: Vec<str> = []
+    let _ = users
+}
+
+test "system prompt date and model blocks change deterministically" {
+    let base: PromptInput = PromptInput {
+        cwd: "/tmp",
+        model: "m",
+        date: "2026-10-07",
+        tools: [],
+        context: [],
+        skills: [],
+    }
+    let today: str = build_system_prompt(base)
+    let mut_input: PromptInput = base.clone()
+    mut_input.date = "2026-10-08"
+    let tomorrow: str = build_system_prompt(mut_input)
+    assert today != tomorrow
+    assert today.contains("Tools: none.")
+    assert !today.contains("<ctx")
+    assert !today.contains("<skills>")
+    assert today.ends_with("Date: 2026-10-07\nModel: m (Kinoko is the harness, this is the model)\nWorking directory: /tmp")
+}
+
+test "model_name strips directories, extensions and shard suffixes" {
+    assert model_name("/home/u/Downloads/Qwen3.6-35B-A3B-Q4_K_M.gguf") == "Qwen3.6-35B-A3B-Q4_K_M"
+    assert model_name("/m/Qwen3.8-Flash-IQ1_M-00001-of-00002.gguf") == "Qwen3.8-Flash-IQ1_M"
+    assert model_name("C:\\models\\phi.GGUF") == "phi"
+    assert model_name("gpt-4o-mini") == "gpt-4o-mini"
+    assert model_name("qwen3.8-flash-next-coder-iq1_m-120k") == "qwen3.8-flash-next-coder-iq1_m-120k"
+}
+
+test "frontmatter reads name/description with quotes, folded blocks and wrapped lines" {
+    let a: Frontmatter = frontmatter("---\nname: \"quoted\"\ndescription: 'single'\n---\nbody")
+    assert a.name == .Some("quoted") && a.description == .Some("single")
+    let none: Frontmatter = frontmatter("no frontmatter here")
+    assert none.name is .None && none.description is .None
+    let unterminated: Frontmatter = frontmatter("---\nname: x\ndescription: y")
+    assert unterminated.name is .None
+    let folded: Frontmatter = frontmatter("---\nname: send-files\ndescription: >\n  Send files to the phone.\n\n  Triggers: send, phone.\nother: z\n---\n")
+    assert folded.name == .Some("send-files")
+    assert folded.description == .Some("Send files to the phone. Triggers: send, phone.")
+    let lit: Frontmatter = frontmatter("---\ndescription: |-\n  line one\n  line two\n---\n")
+    assert lit.description == .Some("line one line two")
+    let wrapped: Frontmatter = frontmatter("---\ndescription: starts here\n  and wraps\nname: n\n---\n")
+    assert wrapped.description == .Some("starts here and wraps") && wrapped.name == .Some("n")
+    let nested: Frontmatter = frontmatter("---\nmeta:\n  name: nested\n---\n")
+    assert nested.name is .None
+}
+
+priv fn write_file(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = std.path.parent(path) ?? ""
+    if parent.len() > 0u64 { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.write(path, std.bytes.of_str(body))?
+}
+
+test "discover_context walks up root-first and trims trailing newlines" {
+    provide { std.sys.MemFs } {
+        write_file("/ctxproj/AGENTS.md", "root rules\n")?
+        write_file("/ctxproj/mid/AGENTS.md", "mid rules\n")?
+        write_file("/ctxproj/mid/deep/AGENTS.md", "deep rules\n")?
+        write_file("/ctxproj/mid/deep/src/notes.md", "not instructions\n")?
+        let found: Vec<ContextFile> = discover_context("/ctxproj/mid/deep/src")
+        assert found.len() == 3u64
+        assert (found.get_cloned(0u64) ?? ContextFile { path: "", body: "" }).path == "/ctxproj/AGENTS.md"
+        assert (found.get_cloned(1u64) ?? ContextFile { path: "", body: "" }).path == "/ctxproj/mid/AGENTS.md"
+        assert (found.get_cloned(2u64) ?? ContextFile { path: "", body: "" }).path == "/ctxproj/mid/deep/AGENTS.md"
+        assert (found.get_cloned(0u64) ?? ContextFile { path: "", body: "" }).body == "root rules"
+        let partial: Vec<ContextFile> = discover_context("/ctxproj/mid")
+        assert partial.len() == 2u64
+        let rendered: str = render_context(found)
+        assert rendered.contains("<ctx path=\"/ctxproj/AGENTS.md\">\nroot rules\n</ctx>")
+        assert render_context([]) == ""
+    }
+}
+
+test "discover_skills: project then home then installed, unique, disabled skipped" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        write_file("/ctxproj/proj/.agents/skills/zeta/SKILL.md", "---\nname: zeta-skill\ndescription: does zeta things\n---\n\n# Body\nshould never be indexed\n")?
+        write_file("/ctxproj/proj/.agents/skills/alpha/SKILL.md", "---\nname: \"alpha-skill\"\ndescription: \"handles alpha\"\n---\nbody\n")?
+        write_file("/ctxhome/.agents/skills/gamma/SKILL.md", "---\ndescription: home skill\n---\nbody\n")?
+        write_file("/ctxhome/.kinoko/skills/write-ext/SKILL.md", "---\nname: write-ext\ndescription: from the catalog\n---\n")?
+        write_file("/ctxhome/.kinoko/skills/omarchy/SKILL.md", "---\nname: omarchy\ndescription: shadowed\n---\n")?
+        write_file("/ctxhome/.agents/skills/omarchy/SKILL.md", "---\nname: omarchy\ndescription: home omarchy\n---\n")?
+        write_file("/ctxhome/.kinoko/disabled.json", "{\"extensions\":[],\"skills\":[\"gamma\"]}")?
+        let skills: Vec<SkillEntry> = discover_skills("/ctxproj/proj", .Some("/ctxhome"))
+        assert skills.len() == 4u64
+        assert (skills.get_cloned(0u64) ?? SkillEntry { path: "", name: "", description: "" }).name == "alpha-skill"
+        assert (skills.get_cloned(1u64) ?? SkillEntry { path: "", name: "", description: "" }).name == "zeta-skill"
+        assert (skills.get_cloned(2u64) ?? SkillEntry { path: "", name: "", description: "" }).name == "omarchy"
+        assert (skills.get_cloned(3u64) ?? SkillEntry { path: "", name: "", description: "" }).name == "write-ext"
+        let idx: str = render_skills(skills)
+        assert idx.starts_with("<skills>\n<skill path=\"/ctxproj/proj/.agents/skills/alpha/SKILL.md\" name=\"alpha-skill\">handles alpha</skill>")
+        assert idx.contains("does zeta things")
+        assert !idx.contains("should never be indexed")
+        assert !idx.contains("gamma")
+        assert !idx.contains("shadowed")
+        assert render_skills([]) == ""
+    }
+}
+
+test "skill platform filter respects platforms frontmatter" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let linux_name: str = "linux"
+        let other_name: str = if linux_name == "linux" { "windows" } else { "linux" }
+        write_file("/plat/.agents/skills/here/SKILL.md", "---\nname: here\ndescription: works\nplatforms: linux\n---\n")?
+        write_file("/plat/.agents/skills/there/SKILL.md", "---\nname: there\ndescription: elsewhere\nplatforms: ${other_name}\n---\n")?
+        let skills: Vec<SkillEntry> = discover_skills("/plat", .Some("/nohome"))
+        assert skills.len() == 1u64
+        assert (skills.get_cloned(0u64) ?? SkillEntry { path: "", name: "", description: "" }).name == "here"
+    }
+}

@@ -1657,3 +1657,134 @@ Deferred, for whenever a second wire format is actually needed:
 - Merged `fix/tui-rendering-0.7` and `fix/mycelium-tui-rendering` into their `main` branches; rebuilt the release workspace (`kino` V8 + `mycelium` + Kino tools) and Kino/Mycelium AOT Kinoko binary.
 - Verification: `kino run check` (651 pass, 0 warnings), `cargo test -p mycelium-runtime --release` (61 pass), `tests/mycelium/run.sh` green, TUI V8 vs AOT screen diffs identical; installed `kinoko 0.7.1` to `~/.local/bin/kinoko`.
 - NOT done: GitHub release workflow still installs `kino-runtime` from `LaraGuardiola/kino-runtime`, which does not exist publicly, so CI runs continue to fail at that step (same as 0.7.0).
+
+## feat/tui-blood: Kinoko interactive TUI in Blood (`pkgs/tui`)
+- Implemented the Blood TUI package on `core`, `kterm`, `render`, `store` and the `agent`
+  boundary: `App` state + 33ms live-region rendering loop (`run_tui`, `run_tui_state`),
+  scrollback/transcript, streaming markdown/thinking/tool blocks (output, edit diff and write
+  code panels, images as half blocks/sixel), rule glow, marker, sprout compaction note, queue
+  and interruption semantics (Enter/steer, Alt+Enter follow-up, Esc, Ctrl-C ladder, Ctrl-D,
+  Alt+Up/Alt+X/Alt+C, Shift+Enter/Ctrl-J, Ctrl-V, Ctrl-T, Ctrl-O), slash menu/pages
+  (thinking, models/add-provider, extensions/skills, profile, sessions, jobs, copy, help,
+  clear, new, fork, compact, shell, quit), @ file picker, side panel (todos + git changes),
+  approvals (y/n/a/Esc), startup/mushroom panel with capabilities refresh, replay, model
+  health check, backend stats/status line, extension commands/keys and hub link service.
+- Added the `TuiHost` service + `TuiHub` service as the thin boundary for root main; documented
+  `run_tui(TuiOptions) -> u8` exit behavior in `pkgs/tui/src/main.blood`. Added
+  `Dep { name: "kinoko_term", allow_ffi: true }` to `pkgs/tui/package.blood` so lint accepts the
+  transitive terminal FFI edge.
+- Tests: 47 Blood tests in `pkgs/tui/src/tui_tests.blood` and `app_tests.blood` (pure rendering,
+  menus, panels, replay, files, backend stats, mushroom art and headless App flows).
+- Verification: `blood check pkgs/tui` ok; `blood test pkgs/tui/src --engine native --release`
+  47 pass / 0 fail; `blood lint pkgs/tui` exit 0, 0 warnings (204 advice); `blood build tui.main`
+  ok. Default dev native test link fails outside this package with the pre-existing std archive
+  TLS symbol mismatch, so tests were run in release native mode.
+- NOT done / blockers: root `src/main.blood` still needs to provide a `TuiHost` layer wiring the
+  concrete Agent/store/shell (agent API is in progress); the host layer should keep `discover`,
+  `models`, `paste_image` non-blocking (spawn/async) for the strictest interruption guarantee.
+  Built-in click-expansion redraws the transcript from an App-side copy because kterm/render
+  `SourceKind` has no per-block redraw callback; this clears/reprints the screen on toggle.
+  Inline code block folding uses render's state, not yet wired to clicks in the App.
+
+## feat/tui-blood: root TUI host wiring (`src/tui_host.blood`)
+- Added concrete root adapters in `src/tui_host.blood`: `HostConfig`/`HostState`, `TuiHost.Kinoko`
+  (Agent/store/config/catalogs/extensions/skills/profiles/sessions/models/discovery/backend
+  metrics/clipboard/images/shell handover/Telegram settings/files/capabilities/farewell/link JSONL),
+  `TuiHub.Kinoko` (Unix socket link to `~/.kinoko/serve.sock` polled from `poll_events`),
+  `ExtUiHost.Kinoko` (queues extension messages for the worker) and `CommandActions.Tui` (phone/RPC
+  slash commands). Added `host_run_tui(HostConfig) -> u8` which builds the shared state, provides
+  the layers, runs `host_worker_loop` in a `scope`, stops/joins it and releases state; lower-level
+  `host_state_new`/`host_state_share`/`host_worker_loop`/`host_startup_parts`/`host_tui_options`
+  remain available for a caller-owned scope.
+- Added `src/testing/tui_host_tests.blood` (3 tests): helper/URL/model-window/JSON/image mapping,
+  `ExtUiHost` queue+status, state options/socket path/commands, no-model refusal.
+- Verification in an isolated copy of the workspace/package with expanded root deps:
+  `blood check` ok; `blood test src/testing/tui_host_tests.blood --engine native --release`
+  3 pass / 0 fail; `blood lint src/tui_host.blood src/testing/tui_host_tests.blood` has no
+  warnings except expected `unwired_export` for public root entrypoints while `src/main.blood` is
+  still a stub.
+- NOT done / assumptions: root `package.blood` still needs `tui`, `kinoko_term`, `render`,
+  `http` (`source: .Blood`) and `integrations` dependencies + grants before the root package
+  compiles with this file; `src/main.blood` must construct `HostConfig` and call `host_run_tui`
+  (or wire the lower-level helpers). TUI surface gaps remain: no initial saved-model list/status
+  channel, no host reset callback for `/new` from a phone/linked command, no extension status text
+  in the TUI, and link sends are best-effort non-blocking. The new file is larger than the ~300
+  line guideline because the follow-up scoped the wiring to one new root file.
+
+## feat/blood-root-main: Blood root entrypoint and mode wiring
+- Added `src/main.blood` and helpers (`src/main_support.blood`, `src/print_mode.blood`,
+  `src/rpc_actions.blood`): version/icon/serve/db/memory subcommands, argument/config/model/session
+  setup (last-added fallback, no-model handling, session lookup/continue, live local context-window
+  discovery, saved/configured/resumed model selection, profile/thinking/auto-approve initialization),
+  extension slash commands and loading, print/RPC/TUI mode dispatch, signal handlers (INT abort,
+  TERM/HUP kill jobs + exit 143/129), RPC command actions/lifecycle, and TUI host state/config.
+- Root package wiring: added `sse`, `integrations`, `db`, `tui`, `kinoko_term`, `render`, `server`,
+  `http` and `http.tls` dependencies; added root `.` to workspace members; exported
+  `kinoko_db.run_cli`; added initial saved models and extension status/commands to the TUI host
+  surface; updated `tui_host.blood` with session route for new TUI sessions, skill refresh, session
+  model persistence on model switch, and `host_run_tui_state`.
+- Tests: added `src/testing/main_setup_tests.blood` (2 tests); `blood check` ok; full
+  `blood test --engine native --release` 452 pass / 0 fail; new/modified files have zero lint
+  warnings (the 10 remaining workspace lint warnings are pre-existing in other root/package files);
+  built `kinoko.main` and smoke-tested `--version`, no-model error, unknown extension slash,
+  extension `/hello`, print mode with a fake SSE server, `--continue`/`--session`, RPC
+  `get_state`/`get_commands`/`thinking`/`new`, `db stats`, `memory list`, `serve` health + `/lab`,
+  and TUI startup under a pty.
+- NOT 1-1 / assumptions: DB-backed sessions are not wired because Blood's agent writes through
+  `store.session.Session.append`, which rejects the `.Db` backend (DB CLI works; non-ephemeral
+  sessions fall back to JSONL; ephemeral uses memory); `serve` child command assumes the compiled
+  binary (`[self]`), while `blood run src/main.blood serve` cannot respawn itself; TUI shell
+  hand-over still runs while kterm raw mode is active; extension markdown fence renderers are not
+  connected to the TUI host surface; TUI SIGINT from outside is handled as agent abort rather than
+  an app ctrl-c key.
+
+## feat/written-in-blood: extension fence/math renderer service hooks
+- Added `render.FenceHooks` (`default FenceHooks.None`) and service-driven Markdown APIs:
+  `render_inline_hooked`, `render_markdown_hooked`, `markdown_text_hooked`,
+  `render_table_hooked`, plus `md_check_drawn` width validation shared with callback hooks;
+  existing callback APIs stay unchanged and math-inline uses width `1000`.
+- Added `render.FenceHooks.Kinoko` (`needs { ExtHost }`, forwarding to `ExtHost.render`) and
+  provided it in `host_run_tui_state`; propagated `needs { render.FenceHooks }` through TUI
+  finalized blocks, replay, input and run paths. Updated TUI tests to provide
+  `render.FenceHooks.None` and added a hooked `TuiTestFenceHooks` test covering finalized
+  assistant output and replay, including fence, math, inline-math in tables and fallback cases.
+- Verification: `blood check` ok; `blood lint` exit 0, 0 warnings; full
+  `blood test --engine native --release` 457 pass / 0 fail; built `kinoko.main` release to
+  `kinoko-out/kinoko`, smoke-tested `--version` and isolated no-model print mode, installed
+  `~/.local/bin/kinoko` (`kinoko 0.7.1`).
+- NOT done / assumptions: live-region streaming keeps the existing `format_block` callback path;
+  hooks apply to finalized assistant/markdown blocks and replay. `render.FenceHooks` is
+  synchronous and delegates extension rendering to `ExtHost.render`; no new RAG/agent features.
+
+## feat/written-in-blood: Kinoko migrated from Kino/TypeScript to Blood — DONE
+
+- Replaced the Kino + strict TypeScript codebase entirely with a Blood workspace (`workspace.blood`,
+  `package.blood`, `pkgs/*/package.blood`): core types/protocol JSON, agent loop (abort/steer/follow-up,
+  guards, compaction, approvals, jobs, extensions hooks, retries), OpenAI-compatible SSE provider,
+  six tools + memory tools, renderer (markdown/code/tables/diffs/trees/extension fence+máth hooks),
+  raw TUI, `serve` hub (HTTP/WebSocket protocol v1, devices/pairing, LAN TLS, Tailscale, Telegram,
+  voice/speech, uploads, projects, QR, embedded Kinoko Lab assets/JS page), config/store/sessions,
+  CLI (`tui`|`print`|`rpc`|`serve`|`db`|`memory`|`session`), extension system (Blood executable
+  JSONL protocol with registry/hooks/tools/commands/renderers/keys/live reload), Omarchy usage/icon,
+  shell helpers and docs/CI/install workflows. Removed all old `.ts`/Kino files, configs and tests.
+- KinokoDB post-quantum layer in Blood: pure-Blood ML-KEM-768 (FIPS 203, verified against OpenSSL/
+  `cryptography` vectors) + X25519-ML-KEM-768 hybrid KEM and `KPQ1` seals; `KBDB` encrypted container
+  over an in-memory SQLite image with chunk AEAD (AES-256-GCM/ChaCha20-Poly1305), passphrase
+  PBKDF2-HMAC-SHA512, identity file `~/.kinoko/identity.pq.json`, modes `private-pq`/`passphrase`/
+  `ephemeral`/`plain`, schema/FTS5/memory ranking with local hashed embeddings + cosine RRF,
+  stats/migrate/backup/rekey/vault/studio CLI, lazy project JSONL import for DB routes, DB-backed
+  sessions end to end, and a sibling `.lock` advisory lock serializing whole-image container
+  read/modify/write across processes.
+- Verification: `blood check` ok; `blood lint` exit 0 / 0 warnings; `blood test --engine native --release`
+  460/460; `blood build kinoko.main -o kinoko-out/kinoko`; smokes: `--version`, no-model/usage errors,
+  extension `/hello`, print mode against fake SSE, `--session`/`--continue` JSONL and DB routes
+  including lazy migration, RPC `get_state`/`get_commands`/`thinking`/`new`, `db`/`memory`/`session`
+  CLI and PQ roundtrip/rekey/tamper tests, `serve` `/v1/health` + `/lab` + embedded assets from `/tmp`,
+  TUI startup/keys/rendering under PTY.
+- NOT done / unavoidable changes: legacy TypeScript `.ts` extensions are skipped (Blood cannot
+  dynamically import JS/TS; extensions must be ported to `index.blood` per `src/ext_plugin.blood`);
+  old Kino `KNDB` database files are not binary-compatible with the Blood `KBDB` container (export via
+  JSONL/`db migrate`); `serve` child agents assume the compiled `kinoko` binary (source-run
+  `kinoko serve` cannot respawn itself); encrypted store writes whole-image snapshots under a lock
+  rather than a page-level SQLite VFS; Blood's TLS/crypto are pre-alpha/unaudited; Windows CI is
+  experimental under Blood. Old history entries above describe the Kino/TS era.

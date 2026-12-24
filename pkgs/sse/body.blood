@@ -1,0 +1,265 @@
+namespace sse
+
+priv fn jstr(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn jbool(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+priv fn jarray(move items: buf<std.json.Value>) -> std.json.Value {
+    .List { items }
+}
+
+priv fn field_opt(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    core.jsonx.object_get(v, key)
+}
+
+priv fn newest_assistant(messages: Vec<core.Message>) -> Option<u64> {
+    let n: u64 = messages.len()
+    loop (i: u64 = n) {
+        if i == 0u64 { break Option.None }
+        let at: u64 = i - 1u64
+        if messages.get_view(at) is .Some(v) && v.role is .Assistant { break Option.Some(at) }
+        continue(at)
+    }
+}
+
+priv fn last_user_turn(messages: Vec<core.Message>) -> Option<u64> {
+    let n: u64 = messages.len()
+    loop (i: u64 = n) {
+        if i == 0u64 { break Option.None }
+        let at: u64 = i - 1u64
+        if messages.get_view(at) is .Some(v)
+            && v.role is .User
+            && !v.content.starts_with("[kinoko]") {
+            break Option.Some(at)
+        }
+        continue(at)
+    }
+}
+
+pub fn should_replay(messages: Vec<core.Message>, index: u64, mode: core.ThinkingReplay) -> bool {
+    let newest: Option<u64> = newest_assistant(messages)
+    let is_newest_length: bool = match newest {
+        .Some(at) => at == index && messages.get_view(index) is .Some(m) && m.stop is .Some(core.StopReason.Length),
+        .None => false,
+    }
+    if is_newest_length { return true }
+    match mode {
+        core.ThinkingReplay.None => return false,
+        core.ThinkingReplay.Turn => (),
+    }
+    let user_at: Option<u64> = last_user_turn(messages)
+    if messages.get_view(index) is .Some(v) && v.role is .Assistant {
+        match user_at {
+            .None => true,
+            .Some(at) => index > at,
+        }
+    } else {
+        false
+    }
+}
+
+priv fn image_part(img: core.Image) -> std.json.Value {
+    let url: str = "data:${img.mime};base64,${img.data}"
+    let iu = std.json.object()
+    iu.push("url", jstr(url))
+    let part = std.json.object()
+    part.push("type", jstr("image_url"))
+    part.push("image_url", iu.finish())
+    part.finish()
+}
+
+priv fn tool_args_text(args: std.json.Value) -> str {
+    if args is .Null { "{}" } else { std.json.encode<std.json.Value>(args.clone()) }
+}
+
+priv fn tool_call_value(call: core.ToolCall) -> std.json.Value {
+    let f = std.json.object()
+    f.push("name", jstr(call.name))
+    f.push("arguments", jstr(tool_args_text(call.args)))
+    let o = std.json.object()
+    o.push("id", jstr(call.id))
+    o.push("type", jstr("function"))
+    o.push("function", f.finish())
+    o.finish()
+}
+
+priv fn image_content_parts(m: core.Message) -> std.json.Value {
+    let parts: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let text = std.json.object()
+    text.push("type", jstr("text"))
+    text.push("text", jstr(m.content))
+    parts.push(text.finish())
+    for img in m.images {
+        parts.push(image_part(img))
+    }
+    jarray(move parts)
+}
+
+priv fn wire_message(m: core.Message, with_thinking: bool) -> std.json.Value {
+    if m.role is .Tool {
+        let o = std.json.object()
+        o.push("role", jstr("tool"))
+        o.push("content", jstr(m.content))
+        match m.tool_call_id {
+            .Some(t) => o.push("tool_call_id", jstr(t)),
+            .None => (),
+        }
+        return o.finish()
+    }
+    if m.tool_calls.len() > 0u64 {
+        let calls: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for call in m.tool_calls {
+            calls.push(tool_call_value(call))
+        }
+        let o = std.json.object()
+        o.push("role", jstr(core.role_name(m.role)))
+        o.push("content", jstr(m.content))
+        if with_thinking && m.thinking is .Some(think) && think.len() > 0u64 {
+            o.push("reasoning_content", jstr(think))
+        }
+        o.push("tool_calls", jarray(move calls))
+        return o.finish()
+    }
+    if m.images.len() > 0u64 {
+        let o = std.json.object()
+        o.push("role", jstr(core.role_name(m.role)))
+        o.push("content", image_content_parts(m))
+        return o.finish()
+    }
+    let o = std.json.object()
+    o.push("role", jstr(core.role_name(m.role)))
+    o.push("content", jstr(m.content))
+    if with_thinking && m.thinking is .Some(think) && think.len() > 0u64 {
+        o.push("reasoning_content", jstr(think))
+    }
+    o.finish()
+}
+
+priv fn tools_value(tools: Vec<core.ToolSpec>) -> std.json.Value {
+    let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for t in tools {
+        let f = std.json.object()
+        f.push("name", jstr(t.name))
+        f.push("description", jstr(t.description))
+        f.push("parameters", t.schema)
+        let o = std.json.object()
+        o.push("type", jstr("function"))
+        o.push("function", f.finish())
+        arr.push(o.finish())
+    }
+    jarray(move arr)
+}
+
+priv fn next_is_tool(messages: Vec<core.Message>, i: u64) -> bool {
+    if i + 1u64 >= messages.len() { return false }
+    messages.get_view(i + 1u64) is .Some(next) && next.role is .Tool
+}
+
+priv fn tool_run_images(messages: Vec<core.Message>, last: u64) -> Option<std.json.Value> {
+    let first: u64 = last
+    while first > 0u64 && messages.get_view(first - 1u64) is .Some(prev) && prev.role is .Tool {
+        first = first - 1u64
+    }
+    let count: u64 = 0u64
+    for i in first..=last {
+        if messages.get_view(i) is .Some(t) {
+            count = count + t.images.len()
+        }
+    }
+    if count == 0u64 { return Option.None }
+    let parts: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let label: str = if count > 1u64 {
+        "[the images from the tool result above]"
+    } else {
+        "[the image from the tool result above]"
+    }
+    let text = std.json.object()
+    text.push("type", jstr("text"))
+    text.push("text", jstr(label))
+    parts.push(text.finish())
+    for i in first..=last {
+        if messages.get_view(i) is .Some(t) {
+            for img in t.images {
+                parts.push(image_part(img))
+            }
+        }
+    }
+    let o = std.json.object()
+    o.push("role", jstr("user"))
+    o.push("content", jarray(move parts))
+    Option.Some(o.finish())
+}
+
+pub fn build_body(req: core.ProviderRequest, opts: core.ProviderOptions) -> std.json.Value {
+    let o = std.json.object()
+    o.push("model", jstr(req.model))
+    o.push("stream", jbool(true))
+    let stream_options = std.json.object()
+    stream_options.push("include_usage", jbool(true))
+    o.push("stream_options", stream_options.finish())
+    let local: bool = is_local(opts.base_url)
+    if local {
+        o.push("return_progress", jbool(true))
+    }
+    let messages: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if req.system.len() > 0u64 {
+        let sys = std.json.object()
+        sys.push("role", jstr("system"))
+        sys.push("content", jstr(req.system))
+        messages.push(sys.finish())
+    }
+    for i in 0u64..req.messages.len() {
+        match req.messages.get_view(i) {
+            .Some(m) => {
+                let with_thinking: bool = should_replay(req.messages, i, opts.thinking_replay)
+                messages.push(wire_message(m, with_thinking))
+                if m.role is .Tool && !next_is_tool(req.messages, i) {
+                    if tool_run_images(req.messages, i) is .Some(extra) {
+                        messages.push(extra)
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    o.push("messages", jarray(move messages))
+    let effort: Option<str> = match req.effort {
+        .Some(e) => Option.Some(e.clone()),
+        .None => match opts.reasoning_effort {
+            .Some(e) => Option.Some(e.clone()),
+            .None => Option.None,
+        },
+    }
+    if effort is .Some(e) && e.len() > 0u64 {
+        o.push("reasoning_effort", jstr(e))
+    }
+    if local && effort is .Some(e) && e == "off" {
+        let kwargs = std.json.object()
+        kwargs.push("enable_thinking", jbool(false))
+        o.push("chat_template_kwargs", kwargs.finish())
+    }
+    if opts.max_output_tokens is .Some(n) && n > 0u64 {
+        o.push("max_tokens", std.json.Value.from_u64(n))
+    }
+    let budget: Option<i64> = match req.budget {
+        .Some(b) => Option.Some(b),
+        .None => opts.thinking_budget,
+    }
+    if budget is .Some(b) && (local || opts.thinking_budget is .Some(_)) {
+        let wire_budget: i64 = if b == 0i64 { -1i64 } else { b }
+        o.push("reasoning_budget_tokens", std.json.Value.from_i64(wire_budget))
+    }
+    if req.tools.len() > 0u64 {
+        o.push("tools", tools_value(req.tools))
+        o.push("parallel_tool_calls", jbool(true))
+    }
+    o.finish()
+}
+
+pub fn encode_body(req: core.ProviderRequest, opts: core.ProviderOptions) -> str {
+    std.json.encode<std.json.Value>(build_body(req, opts))
+}

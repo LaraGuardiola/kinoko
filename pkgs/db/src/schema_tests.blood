@@ -1,0 +1,21 @@
+namespace kinoko_db
+
+test "apply_schema creates tables and FTS5 on memory SQLite" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        provide { sql.sqlite.Memory } {
+            apply_schema(1_700_000_000_000)?
+            assert schema_version()? == SCHEMA_VERSION
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM sessions", [])? == 0
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM memories", [])? == 0
+            let _ = sql.exec(
+                "INSERT INTO projects (id, cwd, name, last_opened_at, created_at) VALUES (?, ?, ?, ?, ?)",
+                [sql.text("p1"), sql.text("/tmp/proj"), sql.text("proj"), sql.int(1), sql.int(1)],
+            )?
+            let _ = sql.exec(
+                "INSERT INTO memories (id, kind, title, content, tags_json, importance, pinned, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [sql.text("m1"), sql.text("fact"), sql.text("Editor"), sql.text("Use helix for edits"), sql.text("[\"editor\"]"), sql.real(0.8), sql.int(1), sql.int(1), sql.int(1)],
+            )?
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH ?", [sql.text("\"helix\"")])? == 1
+        }
+    }
+}

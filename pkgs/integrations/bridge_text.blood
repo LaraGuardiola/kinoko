@@ -1,0 +1,253 @@
+// What the Telegram bridge writes: replies as Telegram HTML (fenced code in <pre>, inline code,
+// bold), run endings, the agents list, approvals and their outcomes. Pure functions.
+namespace integrations.bridge_text
+
+pub struct AgentApproval {
+    pub id: str,
+    pub call: core.ToolCall,
+    pub reason: str,
+}
+
+pub struct AgentInfo {
+    pub id: str,
+    pub origin: str = "app",
+    pub cwd: str = "",
+    pub project: str,
+    pub model: str = "",
+    pub state: str = "idle",
+    pub session: Option<str> = .None,
+    pub title: Option<str> = .None,
+    pub started: i64 = 0,
+    pub activity: i64 = 0,
+    pub error: Option<str> = .None,
+    pub ended: Option<str> = .None,
+    pub last: Option<str> = .None,
+    pub jobs: Option<u64> = .None,
+    pub approval: Option<AgentApproval> = .None,
+}
+
+pub const HELP: str = "Write to talk to the selected agent (a reply to one of my messages goes to that agent).\nSend a file or a photo (with a caption): it is saved on the computer and the agent is told where.\n/agents · pick an agent\n/new · start an agent in a project\n/status · what the selected agent is doing\n/stop · stop its run\n/compact · summarize its history\n/models · switch its model"
+
+priv fn escape_html(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+priv enum Part {
+    Text { text: str },
+    Code { text: str },
+}
+
+priv fn line_end(s: str, at: u64) -> (u64, bool) {
+    let nl: u64 = std.bytes.find_byte(s, at, s.len(), '\n')
+    if nl >= s.len() { (s.len(), false) } else { (nl, true) }
+}
+
+priv fn starts_with_at(s: str, at: u64, prefix: str) -> bool {
+    if at + prefix.len() > s.len() { return false }
+    for i in 0..prefix.len() {
+        if s.byte(at + i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn blanks_tail(s: str, from: u64, to: u64) -> bool {
+    for k in from..to {
+        let b: u8 = s.byte(k)
+        if !(b == ' ' || b == '\t') { return false }
+    }
+    true
+}
+
+/// Splits on fenced blocks exactly like /^```[^\n]*\n([\s\S]*?)^```[ \t]*$/m.
+priv fn fence_parts(md: str) -> Vec<Part> {
+    let parts: Vec<Part> = Vec.new()
+    let n: u64 = md.len()
+    let text_from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if starts_with_at(md, i, "```") {
+            let (open_end, open_nl): (u64, bool) = line_end(md, i)
+            if open_nl {
+                let content_start: u64 = open_end + 1
+                let found: Option<(u64, u64, bool)> = loop (j: u64 = content_start) {
+                    if j >= n { break .None }
+                    let (ce, cnl): (u64, bool) = line_end(md, j)
+                    if starts_with_at(md, j, "```") && blanks_tail(md, j + 3, ce) {
+                        break .Some((j, ce, cnl))
+                    }
+                    if !cnl { break .None }
+                    continue(ce + 1)
+                }
+                match found {
+                    .Some((close_start, close_end, close_nl)) => {
+                        if text_from < i { parts.push(Part.Text { text: md[text_from..i].clone() }) }
+                        let code: str = md[content_start..close_start].clone()
+                        if code.ends_with("\n") { code = code[0..code.len() - 1].clone() }
+                        parts.push(Part.Code { text: code })
+                        text_from = close_end
+                        i = if close_nl { close_end + 1 } else { close_end }
+                        continue
+                    },
+                    .None => (),
+                }
+            }
+        }
+        let (e, nl): (u64, bool) = line_end(md, i)
+        if !nl { break }
+        i = e + 1
+    }
+    if text_from < n { parts.push(Part.Text { text: md[text_from..n].clone() }) }
+    parts
+}
+
+/// `**bold**` with no `*` or newline inside, as Kinoko's /\*\*([^*\n]+)\*\*/g.
+priv fn inline_bold(escaped: str) -> str {
+    let out: str = ""
+    let n: u64 = escaped.len()
+    let i: u64 = 0
+    let seg: u64 = 0
+    while i < n {
+        if i + 1 < n && escaped.byte(i) == '*' && escaped.byte(i + 1) == '*' {
+            let j: u64 = loop (k: u64 = i + 2) {
+                if k >= n { break n }
+                let b: u8 = escaped.byte(k)
+                if b == '\n' || b == '*' { break k }
+                continue(k + 1)
+            }
+            if j > i + 2 && j + 1 < n && escaped.byte(j) == '*' && escaped.byte(j + 1) == '*' {
+                out.push(escaped[seg..i])
+                out.push("<b>")
+                out.push(escaped[i + 2..j])
+                out.push("</b>")
+                i = j + 2
+                seg = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(escaped[seg..n])
+    out
+}
+
+/// `` `code` `` with no backtick or newline inside, as Kinoko's /`([^`\n]+)`/g.
+priv fn inline_code(escaped: str) -> str {
+    let out: str = ""
+    let n: u64 = escaped.len()
+    let i: u64 = 0
+    let seg: u64 = 0
+    while i < n {
+        if escaped.byte(i) == '`' {
+            let j: u64 = loop (k: u64 = i + 1) {
+                if k >= n { break n }
+                let b: u8 = escaped.byte(k)
+                if b == '\n' || b == '`' { break k }
+                continue(k + 1)
+            }
+            if j > i + 1 && j < n && escaped.byte(j) == '`' {
+                out.push(escaped[seg..i])
+                out.push("<code>")
+                out.push(escaped[i + 1..j])
+                out.push("</code>")
+                i = j + 1
+                seg = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(escaped[seg..n])
+    out
+}
+
+/// Markdown as Telegram's HTML: fenced code in `<pre>`, inline code in `<code>`, bold in `<b>`.
+pub fn to_html(markdown: str) -> str {
+    let out: str = ""
+    for part in fence_parts(markdown) {
+        match part {
+            .Text { text } => out.push(inline_bold(inline_code(escape_html(text)))),
+            .Code { text } => {
+                out.push("<pre>")
+                out.push(escape_html(text))
+                out.push("</pre>")
+            },
+        }
+    }
+    std.text.trim(out)
+}
+
+/// "45s", "2m 10s", "1h 5m".
+pub fn duration(ms: u64) -> str {
+    let s: u64 = (ms + 500u64) / 1000u64
+    if s < 60u64 { return "${s}s" }
+    if s < 3600u64 { return "${s / 60u64}m ${s % 60u64}s" }
+    "${s / 3600u64}h ${(s % 3600u64) / 60u64}m"
+}
+
+/// A run that ended: how, how long, then the reply (cut to fit a message).
+pub fn ended_text(info: AgentInfo, reason: str, ms: u64, reply: str, detail: Option<str> = .None) -> str {
+    let how: str = if reason == "error" {
+        match detail { .Some(d) => "failed: $d", .None => "failed" }
+    } else if reason == "limit" {
+        match detail { .Some(d) => "stopped at a limit: $d", .None => "stopped at a limit" }
+    } else {
+        "done"
+    }
+    let head: str = "🍄 <b>${escape_html(info.project)}</b> · ${escape_html(how)} in ${duration(ms)}"
+    let trimmed: str = std.text.trim(reply)
+    if trimmed.len() == 0 { return integrations.telegram.cap_message(head) }
+    integrations.telegram.cap_message("${head}\n\n${to_html(reply)}")
+}
+
+/// The agents, one line each, the selected one marked.
+pub fn agents_text(list: Vec<AgentInfo>, selected: Option<str> = .None) -> str {
+    if list.len() == 0 { return "No agents running. /new starts one." }
+    let lines: Vec<str> = Vec.with_capacity(list.len())
+    for a in list {
+        let mark: str = match selected { .Some(id) if id == a.id => "▶", _ => "·" }
+        let title: str = match a.title {
+            .Some(t) if t.len() > 0 => " · ${escape_html(t)}",
+            _ => "",
+        }
+        lines.push("${mark} <b>${escape_html(a.project)}</b> ${state_word(a.clone())}${title}")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn state_word(a: AgentInfo) -> str {
+    if a.approval is .Some(_) { return "waiting for you" }
+    if a.state == "running" { return "working" }
+    if a.state == "exited" { return "exited" }
+    if a.origin == "terminal" { "idle (terminal)" } else { "idle" }
+}
+
+/// What an approval asks: the command in `<pre>`, and why.
+pub fn approval_text(project: str, call: core.ToolCall, reason: str) -> str {
+    let command: Option<str> = match core.jsonx.object_get_str(call.args, "command") {
+        .Some(c) => .Some(c),
+        .None => core.jsonx.object_get_str(call.args, "cmd"),
+    }
+    let what: str = if call.name == "bash" && command is .Some(c) {
+        c.clone()
+    } else {
+        "${call.name} ${core.jsonx.stringify(call.args)}"
+    }
+    let cut: u64 = if what.len() > 3000u64 { what.floor_char_boundary(3000u64) } else { what.len() }
+    integrations.telegram.cap_message("🔐 <b>${escape_html(project)}</b> wants to run:\n<pre>${escape_html(what[0..cut].clone())}</pre>\n${escape_html(reason)}")
+}
+
+/// The approval's message once answered, by whoever answered.
+pub fn answered_text(asked: str, allow: bool, by: core.ApprovalBy) -> str {
+    let where: str = match by {
+        core.ApprovalBy.Tui => "from the terminal",
+        core.ApprovalBy.App => "from the phone app",
+        core.ApprovalBy.Telegram => "here",
+        _ => "",
+    }
+    let outcome: str = match by {
+        core.ApprovalBy.Timeout => "⌛ nobody answered: denied",
+        core.ApprovalBy.Abort => "⏹ the run was stopped",
+        _ => if allow { "✅ allowed ${where}" } else { "❌ denied ${where}" },
+    }
+    "${asked}\n\n${outcome}"
+}

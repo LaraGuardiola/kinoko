@@ -1,0 +1,412 @@
+/// Protocol tests for the hub server: hub state/events, pairing/auth/rate-limit/static routes, and
+/// a live loopback WebSocket device session (hello, list, render, start, uploads, stop, ping).
+namespace server
+
+priv fn http_call(port: u16, raw: str) -> str needs { std.sys.Net } {
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try {
+        std.sys.Net.send(fd, raw)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_upto(fd, mut out, 8192u64)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match res {
+            .Ok(0u64) => break,
+            .Ok(_) => (),
+            .Err(_) => break,
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn body_of(resp: str) -> str {
+    let sep: [u8] = b"\r\n\r\n"
+    let at: u64 = std.bytes.find(resp.clone(), 0u64, resp.len(), sep)
+    if at >= resp.len() { return "" }
+    resp[at + 4u64..resp.len()].clone()
+}
+
+priv fn client_http(port: u16) -> str needs { std.sys.Net } {
+    let bad: str = http_call(port, "GET /v1/agents HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !std.text.contains(bad, "401") { return "expected 401 without auth" }
+    let health: str = http_call(port, "GET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !std.text.contains(health, "\"protocol\":1") { return "bad health" }
+    let lab: str = http_call(port, "GET /lab HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !std.text.contains(lab, "200") || !std.text.contains(lab, "text/html; charset=utf-8") || !std.text.contains(lab, "<title>Kinoko Lab</title>") { return "bad lab static" }
+    let root_lab: str = http_call(port, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !std.text.contains(root_lab, "<title>Kinoko Lab</title>") { return "bad root lab static" }
+    let css: str = http_call(port, "GET /lab.css HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !std.text.contains(css, "200") || !std.text.contains(css, "text/css; charset=utf-8") || !std.text.contains(css, "--ink: #0e0f15;") { return "bad lab.css static" }
+    let main_js: str = http_call(port, "GET /page/main.js HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !std.text.contains(main_js, "200") || !std.text.contains(main_js, "text/javascript; charset=utf-8") || !std.text.contains(main_js, "import { Factory } from \"../factory.js\";") { return "bad page/main.js static" }
+    let lab_main: str = http_call(port, "GET /lab/page/main.js HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !std.text.contains(lab_main, "200") || !std.text.contains(lab_main, "import { Factory } from \"../factory.js\";") { return "bad /lab/page/main.js static" }
+    let factory: str = http_call(port, "GET /factory.js HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !std.text.contains(factory, "200") || !std.text.contains(factory, "text/javascript; charset=utf-8") || !std.text.contains(factory, "export class Factory {") { return "bad factory.js static" }
+    let machines: str = http_call(port, "GET /machines.js HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !std.text.contains(machines, "200") || !std.text.contains(machines, "text/javascript; charset=utf-8") || !std.text.contains(machines, "export const MACHINE_IDS = [") { return "bad machines.js static" }
+    let art: str = http_call(port, "GET /mushroom-art.js HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !std.text.contains(art, "200") || !std.text.contains(art, "text/javascript; charset=utf-8") || !std.text.contains(art, "export const MUSHROOM_RGB = {") { return "bad mushroom-art.js static" }
+    let missing: str = http_call(port, "GET /missing-file.js HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !std.text.contains(missing, "404") { return "missing static not 404" }
+    let legacy_ts: str = http_call(port, "GET /factory.ts HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !std.text.contains(legacy_ts, "404") { return "legacy .ts asset not 404" }
+    let legacy_tsconfig: str = http_call(port, "GET /tsconfig.json HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !std.text.contains(legacy_tsconfig, "404") { return "legacy tsconfig not 404" }
+    let esc: str = http_call(port, "GET /../etc/passwd HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !std.text.contains(esc, "404") { return "traversal not refused" }
+    "ok"
+}
+
+priv fn client_ws(port: u16, token: str, cwd: str, uploads_dir: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, http.HostLookup } {
+    try {
+        let cfg: http.WsDialConfig = http.WsDialConfig {
+            allow_insecure: true,
+            allow_private_ips: true,
+            connect_timeout_ms: 5_000u64,
+        }
+        let conn: http.WsConn = http.WsConn.connect("ws://127.0.0.1:${port}/v1/ws?token=${token}", [], Option.None, cfg)?
+        defer conn.close(http.WsClose.normal(), 1_000u64)
+        let dl: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+
+        let hello_ok: bool = false
+        loop (i: u64 = 0) {
+            if i >= 50u64 { break }
+            match conn.next_event(dl)? {
+                .Some(http.WsEvent.Message(http.WsMessage.Text(t))) => {
+                    if std.text.contains(t, "\"type\":\"hello\"") && std.text.contains(t, "Test Phone") {
+                        hello_ok = true
+                        break
+                    }
+                },
+                .Some(_) => (),
+                .None => break,
+            }
+            continue(i + 1)
+        }
+        if !hello_ok { return "missing hello" }
+
+        conn.send_text("{\"type\":\"list\",\"id\":\"1\"}", dl)?
+        let list_ok: bool = false
+        loop (i: u64 = 0) {
+            if i >= 50u64 { break }
+            match conn.next_event(dl)? {
+                .Some(http.WsEvent.Message(http.WsMessage.Text(t))) => {
+                    if std.text.contains(t, "\"type\":\"agents\"") && std.text.contains(t, "\"id\":\"1\"") {
+                        list_ok = true
+                        break
+                    }
+                },
+                .Some(_) => (),
+                .None => break,
+            }
+            continue(i + 1)
+        }
+        if !list_ok { return "missing list reply" }
+
+        conn.send_text("{\"type\":\"render\",\"id\":\"2\",\"text\":\"a\\nb\",\"width\":40}", dl)?
+        let render_ok: bool = false
+        loop (i: u64 = 0) {
+            if i >= 50u64 { break }
+            match conn.next_event(dl)? {
+                .Some(http.WsEvent.Message(http.WsMessage.Text(t))) => {
+                    if std.text.contains(t, "\"type\":\"rendered\"") && std.text.contains(t, "\"id\":\"2\"") {
+                        render_ok = true
+                        break
+                    }
+                },
+                .Some(_) => (),
+                .None => break,
+            }
+            continue(i + 1)
+        }
+        if !render_ok { return "missing rendered reply" }
+
+        conn.send_text("{\"type\":\"start\",\"id\":\"3\",\"cwd\":${std.json.encode<str>(cwd)}}", dl)?
+        let agent_id: str = ""
+        loop (i: u64 = 0) {
+            if i >= 50u64 { break }
+            match conn.next_event(dl)? {
+                .Some(http.WsEvent.Message(http.WsMessage.Text(t))) => {
+                    if std.text.contains(t, "\"type\":\"ok\"") && std.text.contains(t, "\"id\":\"3\"") {
+                        let v: std.json.Value = std.json.Value.parse(t)?
+                        match field(v, "agent") {
+                            .Some(a) => {
+                                agent_id = field_str(a, "id") ?? ""
+                                break
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+                .Some(_) => (),
+                .None => break,
+            }
+            continue(i + 1)
+        }
+        if agent_id.len() == 0u64 { return "start did not return agent" }
+
+        // Uploads are saved before the RPC line goes to the child.
+        let prompt: str = "{\"type\":\"prompt\",\"id\":\"4\",\"agent\":${std.json.encode<str>(agent_id.clone())},\"text\":\"look\",\"files\":[{\"name\":\"hello.txt\",\"mime\":\"text/plain\",\"data\":\"aGVsbG8=\"}]}"
+        conn.send_text(prompt, dl)?
+        let saw_file: bool = false
+        let tries: u64 = 0u64
+        while tries < 40u64 {
+            let slept: bool = try {
+                std.tasks.sleep(std.time.millis(25i64))?
+                true
+            } catch {
+                std.tasks.Cancelled { .. } => false,
+            }
+            if !slept { break }
+            let list: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(uploads_dir)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+            for e in list {
+                if e.name.ends_with("-hello.txt") { saw_file = true }
+            }
+            if saw_file { break }
+            tries += 1u64
+        }
+        if !saw_file { return "upload was not saved" }
+
+        conn.send_text("{\"type\":\"stop\",\"id\":\"5\",\"agent\":${std.json.encode<str>(agent_id)}}", dl)?
+        let stop_ok: bool = false
+        loop (i: u64 = 0) {
+            if i >= 50u64 { break }
+            match conn.next_event(dl)? {
+                .Some(http.WsEvent.Message(http.WsMessage.Text(t))) => {
+                    if std.text.contains(t, "\"type\":\"ok\"") && std.text.contains(t, "\"id\":\"5\"") {
+                        stop_ok = true
+                        break
+                    }
+                },
+                .Some(_) => (),
+                .None => break,
+            }
+            continue(i + 1)
+        }
+        if !stop_ok { return "stop failed" }
+        "ok"
+    } catch {
+        http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => {
+            std.sys.Stdio.eprintln("client_ws failed")
+            "ws error"
+        },
+        std.json.Bad { .. } => "ws bad json",
+    }
+}
+
+priv fn client_run(port: u16, code: str, proj_dir: str, uploads_dir: str, ctrl: http.ServerHandle) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, http.HostLookup } {
+    try {
+        let pair_req: str = "POST /v1/pair HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body_len_pair(code)}\r\n\r\n{\"code\":${std.json.encode<str>(code.clone())},\"name\":\"Test Phone\"}"
+        let pair_resp: str = http_call(port, pair_req)
+        if !std.text.contains(pair_resp, "200") { return "pair failed: ${body_of(pair_resp)}" }
+        let pv: std.json.Value = std.json.Value.parse(body_of(pair_resp))?
+        let token: str = field_str(pv, "token") ?? ""
+        if token.len() == 0u64 { return "no token" }
+        let agents_req: str = "GET /v1/agents HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\nConnection: close\r\n\r\n"
+        let agents_resp: str = http_call(port, agents_req)
+        if !std.text.contains(agents_resp, "200") { return "agents auth failed" }
+        let http_ok: str = client_http(port)
+        if http_ok != "ok" { return http_ok }
+        let bad_body: str = "{\"code\":\"000000\",\"name\":\"x\"}"
+        let bad_req: str = "POST /v1/pair HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: ${bad_body.len()}\r\n\r\n${bad_body}"
+        let bad_resp: str = http_call(port, bad_req)
+        if !std.text.contains(bad_resp, "403") { return "expected 403 bad code" }
+        let ws_result: str = client_ws(port, token, proj_dir, uploads_dir)
+        ctrl.shutdown()
+        ws_result
+    } catch {
+        err => "client error: ${show_err(err)}",
+    }
+}
+
+test "hub state tracks agents, events, sanitizes images and correlates replies" {
+    provide { std.sys.Clock.Fixed } {
+        let state = hub_new(["kinoko"], "0.7.1")
+        defer std.sync.Shared.release_mutex(move state)
+        let info: std.json.Value = hub_add_app_agent(state, "/tmp/proj", "", "")
+        let id: str = field_str(info, "id") ?? ""
+        assert id == "1"
+        assert hub_reserve_start(state)
+        assert hub_take_start_id(state) == .Some(id.clone())
+        let tag: str = hub_add_pending(state, 7u64, "req-1", id, 0u8, "")
+        assert tag == "h1"
+        let reply: std.json.Value = std.json.Value.parse("{\"type\":\"ok\",\"id\":\"h1\",\"text\":\"started\"}")?
+        hub_handle_agent_line(state, id, encode(reply))
+        let out: Vec<OutMsg> = hub_out_since(state, 0u64)
+        let saw_ok: bool = false
+        for m in out { if m.kind == 2u8 && m.target == "7" && std.text.contains(m.json, "\"req-1\"") { saw_ok = true } }
+        assert saw_ok
+        let ev: std.json.Value = std.json.Value.parse("{\"type\":\"message_end\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":\"hello\",\"images\":[{\"mime\":\"image/png\",\"data\":\"QUJD\"}]}}")?
+        hub_apply_event(state, id, ev)
+        let out2: Vec<OutMsg> = hub_out_since(state, 0u64)
+        let saw_event: bool = false
+        for m in out2 {
+            if m.kind == 1u8 && m.agent == id {
+                assert std.text.contains(m.json, "\"content\":\"hello\"")
+                assert std.text.contains(m.json, "\"data\":\"\"")
+                assert !std.text.contains(m.json, "QUJD")
+                saw_event = true
+            }
+        }
+        assert saw_event
+        let agents: std.json.Value = hub_agents_list_json(state)
+        assert std.text.contains(encode(agents), "\"last\":\"hello\"")
+    }
+}
+
+test "lab static uses KINOKO_LAB_ROOT override then falls back to embedded assets" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        std.sys.Env.Test.unset("KINOKO_LAB_ROOT")
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-lab-root-")?
+        defer td.close_quiet()
+        let root: str = td.join("lab")?
+        let empty: str = td.join("empty")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(empty)?
+        std.sys.write_text(std.path.join(root, "index.html"), "<title>Override Lab</title>")?
+
+        let emb: http.Response = serve_static(empty, "index.html", http.Method.Get)
+        assert emb.status == 200u16
+        assert emb.content_type == "text/html; charset=utf-8"
+        assert std.bytes.to_str(http.Body.as_bytes(emb.body))? == (lab_embedded("index.html") ?? "")
+
+        std.sys.Env.Test.set("KINOKO_LAB_ROOT", root)
+        let found: str = find_lab_root()
+        assert found == root
+        let over: http.Response = serve_static(found, "index.html", http.Method.Get)
+        assert over.status == 200u16
+        assert std.bytes.to_str(http.Body.as_bytes(over.body))? == "<title>Override Lab</title>"
+
+        let css: http.Response = serve_static(found, "lab.css", http.Method.Get)
+        assert css.status == 200u16
+        assert css.content_type == "text/css; charset=utf-8"
+        assert std.bytes.to_str(http.Body.as_bytes(css.body))? == (lab_embedded("lab.css") ?? "")
+
+        assert normalize_lab_key("/lab/page/main.js") == .Some("page/main.js")
+        assert normalize_lab_key("/lab/") == .Some("index.html")
+        assert normalize_lab_key("/../etc/passwd") is .None
+        let bad: http.Response = serve_static(found, "../etc/passwd", http.Method.Get)
+        assert bad.status == 404u16
+        let miss: http.Response = serve_static(found, "missing.js", http.Method.Get)
+        assert miss.status == 404u16
+    }
+}
+
+test "loopback protocol: pair, auth, static, websocket hello/list/render/start/uploads/stop" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemEnv,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.SystemStdio,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        http.LiteralLookup,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-serve-")?
+        defer td.close_quiet()
+        let home: str = td.path()
+        let devices_file: str = td.join("serve.json")?
+        let lab_root: str = td.join("lab")?
+        let sessions_dir: str = td.join("sessions")?
+        let uploads_dir: str = td.join("uploads")?
+        let proj_dir: str = td.join("proj")?
+        std.sys.Fs.make_dir_all(lab_root)?
+        std.sys.Fs.make_dir_all(sessions_dir)?
+        std.sys.Fs.make_dir_all(proj_dir)?
+
+        let devices: integrations.devices.Devices = integrations.devices.Devices.new(devices_file.clone())
+        let now: u64 = now_ms()
+        let code: str = devices.code(now)?
+
+        let state = hub_new(["/bin/sh", "-c", "while IFS= read -r l; do echo \"$$l\"; done"], "0.7.1")
+        defer std.sync.Shared.release_mutex(move state)
+        hub_configure(state, HubConfig {
+            sessions_dir: sessions_dir.clone(),
+            uploads_dir: uploads_dir.clone(),
+            home: home.clone(),
+            devices_file: devices_file.clone(),
+            lab_root: lab_root.clone(),
+        })
+
+        provide {
+            http.SseHub.None,
+            http.Ticker.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+            HubRoutes(state, devices_file.clone(), sessions_dir.clone(), uploads_dir.clone(), "0.7.1", lab_root, td.join("voice.json")?, td.join("voices")?, [], "", false),
+        } {
+            let bound: (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig {
+                addr: http.LOOPBACK,
+                port: 0u16,
+                max_conns: 32u64,
+                tick_ms: Option.Some(10u64),
+                drain_ms: 100u64,
+            })?
+            let (srv, handle) = bound
+            defer handle.release()
+            let port: u16 = handle.port()
+            let ctrl: http.ServerHandle = handle.share()
+            defer ctrl.release()
+
+            let (client_ok, serve_err): (str, str) = scope {
+                let hub = fork {
+                    let s = std.sync.Shared.share(state)
+                    agent_supervisor(move s)
+                }
+                let ws = fork {
+                    let s = std.sync.Shared.share(state)
+                    ws_supervisor(move s)
+                }
+                let client = fork {
+                    client_run(port, code.clone(), proj_dir.clone(), uploads_dir.clone(), ctrl)
+                }
+                let serve_err: str = try {
+                    srv.run()?
+                    ""
+                } catch {
+                    std.sys.IoError { .. } => "io error",
+                    http.RouteConflict.Duplicate { .. }
+                    | http.RouteConflict.AmbiguousParam { .. }
+                    | http.RouteConflict.AmbiguousAffix { .. }
+                    | http.RouteConflict.DuplicateRouteId { .. }
+                    | http.RouteConflict.InvalidPattern { .. }
+                    | http.RouteConflict.BacktrackLimitExceeded { .. } => "route conflict",
+                }
+                let client_ok: str = std.tasks.Task.join_ok<str>(move client)
+                hub_stop(state)
+                std.tasks.Task.join_ok<()>(move hub)
+                std.tasks.Task.join_ok<()>(move ws)
+                (client_ok, serve_err)
+            }
+            assert serve_err == ""
+            assert client_ok == "ok"
+        }
+    }
+}
+
+priv fn body_len_pair(code: str) -> u64 {
+    let body: str = "{\"code\":${std.json.encode<str>(code)},\"name\":\"Test Phone\"}"
+    body.len()
+}

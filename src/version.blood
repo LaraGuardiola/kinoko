@@ -1,0 +1,4 @@
+/// Kinoko's version (src/version.ts).
+namespace kinoko;
+
+pub const VERSION: str = "0.7.1";

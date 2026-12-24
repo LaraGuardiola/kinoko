@@ -1,0 +1,1526 @@
+/// Key handling, prompt input, the slash menu and the slash commands.
+namespace tui
+
+fn copy_key(k: kterm.Key) -> kterm.Key {
+    kterm.Key {
+        name: k.name,
+        char: k.char.clone(),
+        size: k.size,
+        at: k.at,
+        attributes: k.attributes.clone(),
+        mouse: k.mouse,
+        alt: k.alt,
+        ctrl: k.ctrl,
+    }
+}
+
+pub fn App.feed(mut a: App, chunk: str) needs { render.FenceHooks } {
+    let keys: Vec<kterm.Key> = a.input.push_str(chunk)
+    for i in 0..keys.len() {
+        a.handle_key(copy_key(keys[i]))
+    }
+}
+
+pub fn App.poll_keys(mut a: App) needs { render.FenceHooks } {
+    let keys: Vec<kterm.Key> = a.input.flush()
+    for i in 0..keys.len() {
+        a.handle_key(copy_key(keys[i]))
+    }
+}
+
+fn is_ctrl_space(name: kterm.KeyName) -> bool { name is .CtrlSpace }
+
+pub fn App.quit_app(mut a: App) {
+    a.commands.push(TuiCommand.Quit)
+    a.writes.push(a.renderer.release())
+    a.quit = true
+}
+
+pub fn App.handle_key(mut a: App, key: kterm.Key) needs { render.FenceHooks } {
+    if a.held { return }
+    match key.name {
+        .SizeReport | .CursorReport | .DeviceAttributes => {
+            a.handle_report(key)
+            return
+        },
+        .Mouse => {
+            a.handle_mouse(key)
+            return
+        },
+        _ => (),
+    }
+    // approval first
+    match a.approval.clone() {
+        .Some(view) => {
+            if key.name != .CtrlC {
+                match approval_key(copy_key(key)) {
+                    .Some(ans) => a.commands.push(TuiCommand.Approve { id: view.id.clone(), allow: ans.allow, remember: ans.remember }),
+                    .None => (),
+                }
+                return
+            }
+        },
+        .None => (),
+    }
+    if a.slash_key(key.clone()) { return }
+    if a.plan_key(key.clone()) { return }
+    if key.name is .CtrlT {
+        a.toggle_last_tool()
+        return
+    }
+    if is_ctrl_space(key.name) {
+        a.commands.push(TuiCommand.ExtensionKey { key: "ctrl-space" })
+        return
+    }
+    if key.name is .Escape || key.name is .CtrlC {
+        a.commands.push(TuiCommand.ExtensionInterrupt)
+    }
+    let running: bool = a.running
+    let ctx: kterm.KeyContext = kterm.KeyContext { running, editor_empty: a.editor.is_empty() }
+    let action: kterm.KeyAction = kterm.action_for(copy_key(key), ctx)
+    match action {
+        .Abort => {
+            a.commands.push(TuiCommand.Abort)
+            return
+        },
+        .Quit => {
+            a.quit_app()
+            return
+        },
+        .ClearEditor => {
+            a.editor.clear()
+            a.render()
+            return
+        },
+        .PullQueued => {
+            a.pull_last_queued()
+            return
+        },
+        .SendNow => {
+            a.commands.push(TuiCommand.SendNow)
+            a.render()
+            return
+        },
+        .CancelQueued => {
+            a.cancel_queued()
+            return
+        },
+        .Submit => {
+            a.submit_text()
+            return
+        },
+        .FollowUp => {
+            a.follow_up_text()
+            return
+        },
+        .PasteImage => {
+            a.commands.push(TuiCommand.PasteImage)
+            return
+        },
+        .Editor => {
+            if key.name is .Paste {
+                match key.char {
+                    .Some(ch) => if ch == "" {
+                        a.commands.push(TuiCommand.PasteImage)
+                        return
+                    },
+                    .None => {
+                        a.commands.push(TuiCommand.PasteImage)
+                        return
+                    },
+                }
+            }
+            let ea: kterm.EditorAction = a.editor.handle(key)
+            match ea {
+                .Submit => a.submit_text(),
+                .AltUp => a.pull_last_queued(),
+                .AltDown => (),
+                .HistoryPrev | .HistoryNext | .Changed | .Newline | .None => a.render(),
+            }
+            return
+        },
+        .None => {
+            a.render()
+            return
+        },
+    }
+}
+
+fn App.handle_report(mut a: App, key: kterm.Key) {
+    match key.name {
+        .SizeReport => {
+            match key.size {
+                .Some(sz) => {
+                    if sz.of is .Cell {
+                        a.cell_px = .Some(sz.width)
+                        let _ = sz.height
+                    } else {
+                        a.side.size_report(sz.of is .Window, sz.width)
+                        if sz.of is .Window { a.window_px = .Some(sz.width) }
+                    }
+                },
+                .None => (),
+            }
+            if key.attributes.len() > 0u64 {
+                for attr in key.attributes { if attr == 4u32 { a.sixel = true } }
+            }
+            match key.at {
+                .Some(at) => a.renderer.position(at.row),
+                .None => (),
+            }
+            a.sync_renderer()
+            a.writes.push(a.renderer.flush())
+        },
+        .CursorReport => {
+            match key.at {
+                .Some(at) => a.renderer.position(at.row),
+                .None => (),
+            }
+            a.sync_renderer()
+            a.writes.push(a.renderer.flush())
+        },
+        .DeviceAttributes => {
+            for attr in key.attributes { if attr == 4u32 { a.sixel = true } }
+            match key.at {
+                .Some(at) => a.renderer.position(at.row),
+                .None => (),
+            }
+            a.sync_renderer()
+            a.writes.push(a.renderer.flush())
+        },
+        _ => (),
+    }
+}
+
+fn App.handle_mouse(mut a: App, key: kterm.Key) {
+    let .Some(m) = key.mouse else { return }
+    if a.last_mouse_menu {
+        a.slash_mouse(m)
+        return
+    }
+    if m.press && m.button == 0u64 && m.wheel is .None {
+        a.click_block(m.x, m.y)
+    }
+}
+
+fn App.click_block(mut a: App, x: u64, y: u64) {
+    let row_opt: Option<str> = a.renderer.row_at(y)
+    let .Some(row) = row_opt else { return }
+    // ⧉ copy click: the mark or a cell either side
+    let plain: str = render.strip_ansi(row.clone())
+    // column x is 1-based on screen; renderer row has leading margin
+    let want: i64 = x.to_i64() - 1i64
+    let hit_copy: bool = copy_mark_at(plain, want) || copy_mark_at(plain, want - 1i64) || copy_mark_at(plain, want + 1i64)
+    if hit_copy {
+        let below: Vec<str> = []
+        let next: u64 = y + 1u64
+        let lim: u64 = std.num.min<u64>(y + 10u64, y + 10u64)
+        let at: u64 = next
+        while at <= lim && below.len() < 8u64 {
+            match a.renderer.row_at(at) {
+                .Some(r) => below.push(render.strip_ansi(r)),
+                .None => break,
+            }
+            at += 1u64
+        }
+        match render.copy_for(below.view_of()) {
+            .Some(code) => {
+                let lines: u64 = code.split("\n").len()
+                let word: str = if lines == 1u64 { "line" } else { "lines" }
+                a.marker.inform("copied: ${lines} ${word}", .None, a.now_ms)
+                a.commands.push(TuiCommand.Copy { text: code })
+                a.render()
+                return
+            },
+            .None => (),
+        }
+    }
+    match a.renderer.key_at(y) {
+        .Some(key) => {
+            if key.starts_with("tool:") {
+                let id: str = key[5u64..key.len].clone()
+                a.toggle_tool(id)
+                return
+            }
+        },
+        .None => (),
+    }
+}
+
+fn copy_mark_at(plain: str, col: i64) -> bool {
+    if col < 0i64 { return false }
+    // find COPY glyph position in plain (UTF-8 bytes); approximate with cells
+    let cells: Vec<render.Cell> = render.cells(plain)
+    let idx: i64 = 0i64
+    for c in cells {
+        if c.seq { continue }
+        if idx == col { return c.text == render.COPY }
+        idx += if c.width == 0u64 { 1i64 } else { c.width.to_i64() }
+    }
+    false
+}
+
+pub fn App.pull_last_queued(mut a: App) {
+    if a.queued.len() == 0u64 {
+        a.commands.push(TuiCommand.UnqueueLast)
+        return
+    }
+    let last: queued_kind = queued_pop_last(mut a)
+    let _ = last
+    a.commands.push(TuiCommand.UnqueueLast)
+    a.render()
+}
+
+struct queued_kind { text: str }
+
+fn queued_pop_last(mut a: App) -> queued_kind {
+    let n: u64 = a.queued.len()
+    let text: str = a.queued[n - 1u64].text.clone()
+    let next: Vec<QueuedView> = []
+    for i in 0..n - 1u64 { next.push(a.queued[i].clone()) }
+    a.queued = next
+    a.take_back([text.clone()])
+    queued_kind { text }
+}
+
+pub fn App.cancel_queued(mut a: App) {
+    let texts: Vec<str> = []
+    for q in a.queued.clone() { texts.push(q.text.clone()) }
+    a.queued = []
+    a.take_back(texts)
+    a.commands.push(TuiCommand.UnqueueAll)
+    a.render()
+}
+
+pub fn App.on_unqueued(mut a: App, texts: Vec<str>) {
+    a.take_back(texts)
+}
+
+pub fn App.submit_text(mut a: App) needs { render.FenceHooks } {
+    let text: str = std.text.trim(a.editor.text.clone())
+    if text == "" { return }
+    if text.starts_with("!") {
+        let _ = a.editor.remember(text.clone())
+        a.editor.clear()
+        a.handle_shell(std.text.trim(text[1u64..text.len].clone()))
+        return
+    }
+    if text.starts_with("/") {
+        a.editor.clear()
+        if !a.run_command(text.clone()) {
+            a.print_block(.System, "unknown command ${text}: try /help", .None, .None)
+        }
+        a.render()
+        return
+    }
+    if a.no_model {
+        a.open_models_page()
+        a.render()
+        return
+    }
+    if a.editor.remember(text.clone()) is .Some(v) { a.commands.push(TuiCommand.SaveHistory { text: v }) }
+    a.editor.clear()
+    a.marker.clear()
+    let images: Vec<core.Image> = a.images.attached(text.clone())
+    if a.running {
+        a.queued.push(QueuedView { kind: .Steer, text: text.clone() })
+        a.commands.push(TuiCommand.Steer { text: text.clone(), images })
+        a.render()
+        return
+    }
+    a.run_started()
+    a.echo_user(text.clone())
+    a.commands.push(TuiCommand.Prompt { text, images })
+    a.render()
+}
+
+pub fn App.follow_up_text(mut a: App) needs { render.FenceHooks } {
+    let text: str = std.text.trim(a.editor.text.clone())
+    if text == "" { return }
+    if a.editor.remember(text.clone()) is .Some(v) { a.commands.push(TuiCommand.SaveHistory { text: v }) }
+    a.editor.clear()
+    a.run_started()
+    a.marker.clear()
+    let images: Vec<core.Image> = a.images.attached(text.clone())
+    if a.running {
+        a.queued.push(QueuedView { kind: .FollowUp, text: text.clone() })
+        a.commands.push(TuiCommand.FollowUp { text, images })
+        a.render()
+        return
+    }
+    a.echo_user(text.clone())
+    a.commands.push(TuiCommand.Prompt { text, images })
+    a.render()
+}
+
+pub fn App.send_user(mut a: App, text: str, steer_now: bool) -> bool needs { render.FenceHooks } {
+    if a.no_model || std.text.trim(text.clone()) == "" { return false }
+    a.marker.clear()
+    let images: Vec<core.Image> = a.images.attached(text.clone())
+    if a.running {
+        a.queued.push(QueuedView { kind: .Steer, text: text.clone() })
+        a.commands.push(TuiCommand.Steer { text: text.clone(), images })
+        if steer_now { a.commands.push(TuiCommand.SendNow) }
+        a.render()
+        return true
+    }
+    a.run_started()
+    a.echo_user(text.clone())
+    a.commands.push(TuiCommand.Prompt { text: text.clone(), images })
+    a.render()
+    true
+}
+
+pub fn App.attach_image(mut a: App, image: core.Image) {
+    let mark: str = a.images.add(image.clone())
+    a.editor.insert("${mark} ")
+    a.render()
+}
+
+pub fn App.on_clipboard_image(mut a: App, res: kterm.ImageResult) {
+    match res {
+        .Ok { image } => a.attach_image(image),
+        .Err { message } => {
+            a.marker.warn("Image not attached: ${message}")
+            a.render()
+        },
+    }
+}
+
+pub fn App.handle_shell(mut a: App, command: str) {
+    a.close_slash()
+    if a.running {
+        a.marker.warn("a run is going: Esc it first, then the shell")
+        a.render()
+        return
+    }
+    a.marker.clear()
+    let line: str = if command != "" {
+        "${render.ANSI_DIM}!${render.ANSI_RESET} ${command}"
+    } else {
+        "${render.ANSI_DIM}your shell: exit (or Ctrl-D) comes back to kinoko${render.ANSI_RESET}"
+    }
+    a.print_block(.System, line, .None, .None)
+    a.sync_renderer()
+    a.writes.push(a.renderer.flush())
+    a.held = true
+    a.writes.push(a.renderer.suspend())
+    a.commands.push(TuiCommand.HandOver { command: command.clone() })
+}
+
+pub fn App.clear_screen(mut a: App) {
+    a.close_slash()
+    a.marker.clear()
+    a.sync_renderer()
+    a.writes.push(a.renderer.clear())
+    a.printed_any = false
+    a.render()
+}
+
+fn App.plan_key(mut a: App, key: kterm.Key) -> bool {
+    let cols: Option<u64> = a.viewport_cols
+    let col_opt: Option<SideColumn> = match cols { .Some(_) => a.side.column(cols), .None => .None }
+    if key.name is .CtrlO {
+        match col_opt {
+            .Some(_) => a.side.toggle(),
+            .None => {
+                if a.side.todos.len() == 0u64 {
+                    a.marker.warn("no plan yet")
+                } else {
+                    let text: str = plan_lines_from(a.side.todos.clone())
+                    a.print_block(.System, text, .None, .None)
+                }
+            },
+        }
+        a.render()
+        return true
+    }
+    let .Some(col) = col_opt else { return false }
+    if !a.side.expanded || key.alt { return false }
+    let width: u64 = col.width
+    match key.name {
+        .Up => a.side.scroll_by(-1i64, width),
+        .Down => a.side.scroll_by(1i64, width),
+        .PageUp => a.side.scroll_by(-5i64, width),
+        .PageDown => a.side.scroll_by(5i64, width),
+        .Home => a.side.scroll_to(false, width),
+        .End => a.side.scroll_to(true, width),
+        .Escape => a.side.fold(),
+        _ => return false,
+    }
+    a.render()
+    true
+}
+
+pub fn plan_lines_from(todos: Vec<Todo>) -> str {
+    let done: u64 = 0u64
+    for t in todos.clone() { if t.status is .Done { done += 1u64 } }
+    let out: str = "${render.ANSI_BOLD}Plan${render.ANSI_RESET} ${render.ANSI_DIM}${done}/${todos.len()}${render.ANSI_RESET}"
+    for t in todos {
+        let mark: str = match t.status {
+            .Done => "${render.ANSI_DIM}✓".clone(),
+            .InProgress => "${render.ANSI_TOOL_DOT}●${render.ANSI_RESET}${render.ANSI_BOLD}".clone(),
+            .Pending => "○",
+        }
+        out.push("\n${mark} ${t.text}${render.ANSI_RESET}")
+    }
+    out
+}
+
+// ---- the slash menu and @ files ----
+
+pub fn App.toggle_last_tool(mut a: App) {
+    let mut_id: Option<str> = .None
+    for e in a.transcript.clone() {
+        match e.tool {
+            .Some(tool) => match tool.id {
+                .Some(id) => mut_id = .Some(id.clone()),
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    match mut_id {
+        .Some(id) => a.toggle_tool(id),
+        .None => {
+            a.marker.warn("no tool block to expand")
+            a.render()
+        },
+    }
+}
+
+pub fn App.close_slash(mut a: App) {
+    a.menu.close()
+    a.editor.clear()
+    a.startup_menu_closed()
+}
+
+fn App.startup_menu_closed(mut a: App) {
+    if !a.startup_stale { return }
+    a.startup_stale = false
+    let lines: Vec<str> = a.startup_panel_text.split("\n")
+    let mut_at: i64 = -1i64
+    let mut_end: u64 = lines.len()
+    for i in 0..lines.len() {
+        if lines[i].contains("[Capabilities]") { mut_at = i.to_i64() }
+        if mut_at >= 0i64 && i > mut_at.to_u64() && lines[i].len == 0u64 { mut_end = i; break }
+    }
+    if mut_at < 0i64 { return }
+    let section: str = std.text.join(lines.slice(mut_at.to_u64(), mut_end), "\n")
+    a.print_block(.System, section, .Some(true), .None)
+}
+
+fn no_whitespace(s: str) -> bool {
+    for i in 0..s.len {
+        let b: u8 = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { return false }
+    }
+    true
+}
+
+fn App.menu_root_items(a: App) -> Vec<MenuItem> {
+    let base: Vec<MenuItem> = root_menu_entries()
+    let out: Vec<MenuItem> = []
+    for i in 0..base.len() { out.push(base[i].clone()) }
+    for ec in a.ext_commands.clone() {
+        let exists: bool = for r in out.clone() { if r.name == ec.name { break true } } else { false }
+        if !exists {
+            out.push(MenuItem { name: ec.name.clone(), description: ec.description.clone(), key: .None, removable: false, current: false, off: false, header: false })
+        }
+    }
+    out
+}
+
+fn App.filtered_root(a: App) -> Option<Vec<MenuItem>> {
+    let text: str = a.editor.text.clone()
+    if !text.starts_with("/") || !no_whitespace(text.clone()) { return .None }
+    .Some(filter_root(a.menu_root_items(), text))
+}
+
+pub fn App.slash_showing(a: App) -> bool {
+    if a.menu.page is .Some(_) { return true }
+    match a.filtered_root() {
+        .Some(items) => if items.len() > 0u64 { return true } else { return false },
+        .None => (),
+    }
+    a.files.open()
+}
+
+pub fn App.slash_rows(mut a: App) -> Vec<str> {
+    match a.menu.page.clone() {
+        .Some(page) => page_rows(page, a.menu.index, a.menu.text.clone(), a.menu.armed.clone()),
+        .None => {
+            match a.filtered_root() {
+                .Some(items) => {
+                    if items.len() > 0u64 {
+                        a.menu.clamp(items.len())
+                        return list_rows(items, a.menu.index, "", "", a.menu.armed.clone(), "")
+                    }
+                },
+                .None => (),
+            }
+            let cursor: u64 = a.editor.cursor
+            a.files.sync(a.editor.text.clone(), cursor)
+            if !a.files.open() {
+                a.files_requested = ""
+                return []
+            }
+            let entries_opt: Option<Vec<FileEntry>> = a.files.visible_entries()
+            let mut_items: Vec<MenuItem> = []
+            let empty: str = match entries_opt.clone() {
+                .None => {
+                    if a.files_requested != a.files.where_dir {
+                        a.files_requested = a.files.where_dir.clone()
+                        a.commands.push(TuiCommand.RequestFiles { dir: a.files.where_dir.clone() })
+                    }
+                    "reading…"
+                },
+                .Some(list) => {
+                    for e in list {
+                        mut_items.push(MenuItem { name: if e.dir { "${e.name}/" } else { e.name.clone() }, description: "", key: .None, removable: false, current: false, off: false, header: false })
+                    }
+                    "no matches"
+                },
+            }
+            let title: str = "Files · ${a.files.where_dir}"
+            list_rows(mut_items, a.files.index, title, empty, .None, "Tab or Enter to complete · Esc to close")
+        },
+    }
+}
+
+fn App.slash_key(mut a: App, key: kterm.Key) -> bool {
+    if a.slash_menu_key(key.clone()) { return true }
+    a.file_key(key)
+}
+
+fn App.slash_menu_key(mut a: App, key: kterm.Key) -> bool {
+    let page_opt: Option<MenuPage> = a.menu.page.clone()
+    let root: Vec<MenuItem> = match page_opt { .None => a.filtered_root() ?? [], .Some(_) => [] }
+    if page_opt is .None && root.len() == 0u64 { return false }
+    let page: Option<MenuPage> = page_opt
+    let count: u64 = match page.clone() {
+        .Some(p) => if p.kind is .List { p.items.len() } else { 0u64 },
+        .None => root.len(),
+    }
+    let letter: str = if key.name is .Char {
+        match key.char { .Some(ch) => std.text.ascii_lower_str(ch), .None => "" }
+    } else { "" }
+    let selected_opt: Option<MenuItem> = match page.clone() {
+        .Some(p) if p.kind is .List && a.menu.index < p.items.len() => .Some(p.items[a.menu.index].clone()),
+        _ => .None,
+    }
+    match page.clone() {
+        .Some(p) if p.kind is .Input && key.name != .Escape => {
+            if key.name is .Char || key.name is .Paste {
+                match key.char { .Some(ch) => a.menu.type_text(ch.clone()), .None => () }
+            } else if key.name is .Backspace {
+                a.menu.erase()
+            } else if key.name is .Enter {
+                let typed: str = a.menu.text.clone()
+                a.dispatch_submit(page.unwrap_or(p), typed)
+                a.render()
+                return true
+            } else if key.name is .CtrlC {
+                a.close_slash()
+                a.render()
+                return true
+            }
+            a.render()
+            return true
+        },
+        .None => (),
+        _ => (),
+    }
+    if key.name is .Delete || key.name is .Backspace {
+        if page is .Some(_) {
+            let let_some_page: MenuPage = match page.clone() { .Some(p) => p, .None => return true }
+            if let_some_page.kind is .List && removable_page(let_some_page.action) {
+                match selected_opt.clone() {
+                    .Some(sel) => if sel.removable && sel.key is .Some(sel_key) {
+                        let k: str = match sel.key { .Some(v) => v.clone(), .None => "" }
+                        if a.menu.armed is .Some(armed_key) && armed_key == k {
+                            a.dispatch_remove(let_some_page, sel)
+                            a.menu.arm(.None)
+                        } else {
+                            a.menu.arm(.Some(k))
+                        }
+                        a.render()
+                        return true
+                    },
+                    .None => (),
+                }
+            }
+        }
+    }
+    if key.name is .Up || key.name is .Down {
+        if !key.alt {
+            a.menu.arm(.None)
+            let skip: bool = match page.clone() { .Some(p) => p.kind is .List, .None => false }
+            a.menu.step(if key.name is .Up { -1i64 } else { 1i64 }, count, skip)
+            a.render()
+            return true
+        }
+    }
+    if key.name is .Escape {
+        if !a.menu.back() {
+            a.editor.clear()
+            a.startup_menu_closed()
+        }
+        a.render()
+        return true
+    }
+    if key.name is .Enter && !key.alt {
+        match page.clone() {
+            .Some(p) if p.kind is .List => {
+                match selected_opt {
+                    .Some(sel) => {
+                        if sel.header { return true }
+                        let stay: bool = p.stay
+                        let title: str = p.title.clone()
+                        a.dispatch_pick(p, sel)
+                        match a.menu.page.clone() {
+                            .Some(now) => if now.title == title && !stay { a.close_slash() },
+                            .None => (),
+                        }
+                        a.render()
+                        return true
+                    },
+                    .None => return true,
+                }
+            },
+            .Some(p) if p.kind is .Info => {
+                a.dispatch_info_enter(p)
+                a.render()
+                return true
+            },
+            .Some(p) => {
+                a.menu.back()
+                a.render()
+                return true
+            },
+            .None => {
+                if a.menu.index < root.len() {
+                    let item: MenuItem = root[a.menu.index].clone()
+                    a.open_root_item(item)
+                }
+                a.render()
+                return true
+            },
+        }
+    }
+    // letter actions on list/info pages
+    if letter != "" {
+        match page.clone() {
+            .Some(p) if p.kind is .List => {
+                if p.action is .Models && letter == "d" && a.can_default {
+                    match selected_opt {
+                        .Some(sel) => {
+                            let key_s: str = match sel.key { .Some(v) => v.clone(), .None => "" }
+                            let .Some(entry) = model_choice_of_key(a.models_view(), key_s) else {
+                                a.render()
+                                return true
+                            }
+                            let host: str = if entry.base_url == "" { "" } else { host_of(entry.base_url.clone()) }
+                            let where_text: str = if entry.base_url == "" { "" } else { " at ${host}" }
+                            a.marker.inform("default: ${model_name(entry.model.clone())}${where_text}, for new sessions", .None, a.now_ms)
+                            a.fixed_base = entry.base_url.clone()
+                            a.fixed_model = entry.model.clone()
+                            a.commands.push(TuiCommand.DefaultModel { entry })
+                        },
+                        .None => (),
+                    }
+                    a.render()
+                    return true
+                }
+                if (p.action is .CatalogExtensions || p.action is .CatalogSkills) && letter == "u" {
+                    match selected_opt {
+                        .Some(sel) => {
+                            let kind: CatalogKind = if p.action is .CatalogSkills { .Skills } else { .Extensions }
+                            a.marker.inform("updating ${sel.name}…", .None, a.now_ms)
+                            a.commands.push(TuiCommand.CatalogChange { kind, name: sel.name.clone(), action: "update" })
+                        },
+                        .None => (),
+                    }
+                    a.render()
+                    return true
+                }
+                if p.action is .SessionInfo && letter == "r" {
+                    let id: str = a.session_page_id.clone()
+                    for s in a.sessions.clone() {
+                        if s.id == id {
+                            a.close_slash()
+                            a.commands.push(TuiCommand.LoadSession { path: s.path.clone() })
+                            break
+                        }
+                    }
+                    a.render()
+                    return true
+                }
+            },
+            .Some(p) if p.kind is .Info && p.action is .SessionInfo && letter == "r" => {
+                let id: str = a.session_page_id.clone()
+                for s in a.sessions.clone() {
+                    if s.id == id {
+                        a.close_slash()
+                        a.commands.push(TuiCommand.LoadSession { path: s.path.clone() })
+                        break
+                    }
+                }
+                a.render()
+                return true
+            },
+            _ => (),
+        }
+    }
+    if page is .None {
+        // typing narrows the root: start again from its first item
+        a.menu.close()
+        return false
+    }
+    if key.name is .CtrlC {
+        a.close_slash()
+        a.render()
+        return true
+    }
+    a.render()
+    true
+}
+
+fn removable_page(action: PageAction) -> bool {
+    action is .Models || action is .CatalogExtensions || action is .CatalogSkills || action is .JobList || action is .TelegramOptions
+}
+
+fn App.file_key(mut a: App, key: kterm.Key) -> bool {
+    let cursor: u64 = a.editor.cursor
+    a.files.sync(a.editor.text.clone(), cursor)
+    if !a.files.open() || key.alt { return false }
+    if key.name is .Up || key.name is .Down {
+        a.files.step(if key.name is .Up { -1i64 } else { 1i64 })
+    } else if key.name is .Tab || key.name is .Enter {
+        match a.files.accept() {
+            .None => if key.name is .Tab { return true },
+            .Some(edit) => {
+                let text: str = a.editor.text.clone()
+                let next: str = "${text[0..edit.start]}${edit.text}${text[edit.end..text.len]}"
+                let cur: u64 = edit.start + edit.text.len
+                a.editor.set_text(next, cur)
+                let cursor2: u64 = a.editor.cursor
+                a.files.sync(a.editor.text.clone(), cursor2)
+            },
+        }
+    } else if key.name is .Escape {
+        a.files.dismiss()
+    } else {
+        return false
+    }
+    a.render()
+    true
+}
+
+fn App.slash_mouse(mut a: App, m: kterm.KeyMouse) {
+    match m.wheel {
+        .Up => {
+            let _ = a.slash_menu_key_at(.Up)
+            return
+        },
+        .Down => {
+            let _ = a.slash_menu_key_at(.Down)
+            return
+        },
+        .None => (),
+    }
+    // selection by row for page/root lists
+    match a.slash_item_at(m.y) {
+        .None => (),
+        .Some(index) => {
+            if m.r#move {
+                if index != a.menu.index {
+                    a.menu.select(index)
+                    a.render()
+                }
+                return
+            }
+            if !m.press || m.button != 0u64 { return }
+            a.menu.select(index)
+            let fake: kterm.Key = kterm.Key.simple(.Enter)
+            let _ = a.slash_menu_key(fake)
+        },
+    }
+}
+
+fn App.slash_menu_key_at(mut a: App, name: kterm.KeyName) -> bool {
+    a.slash_menu_key(kterm.Key.simple(name))
+}
+
+fn App.slash_item_at(mut a: App, y: u64) -> Option<u64> {
+    let .Some(top) = a.renderer.top() else { return .None }
+    let page_opt: Option<MenuPage> = a.menu.page.clone()
+    let items: Vec<MenuItem> = match page_opt.clone() {
+        .Some(p) => if p.kind is .List { p.items } else { return .None },
+        .None => a.filtered_root() ?? return .None,
+    }
+    let rows_count: u64 = a.region_view(.None).lines.len()
+    let has_place: u64 = if a.place != "" { 1u64 } else { 0u64 }
+    let end: u64 = top + rows_count - 1u64 - 1u64 - has_place
+    let shown: u64 = match page_opt { .Some(_) => 1u64 + 1u64, .None => 0u64 }
+    let my_rows: Vec<str> = a.slash_rows()
+    let menu_len: u64 = my_rows.len()
+    let start_row: i64 = end.to_i64() - menu_len.to_i64() + 1i64
+    let offset: i64 = if page_opt is .Some(_) { 1i64 } else { 0i64 }
+    let row: i64 = y.to_i64() - start_row - offset
+    let window_start: u64 = list_window(items.len(), a.menu.index)
+    if row < 0i64 || row.to_u64() >= std.num.min<u64>(MENU_ROWS, items.len()) { return .None }
+    let index: u64 = window_start + row.to_u64()
+    if index >= items.len() || items[index].header { return .None }
+    let _ = shown
+    .Some(index)
+}
+
+// ---- page dispatch ----
+
+fn App.models_view(a: App) -> ModelsView {
+    ModelsView {
+        model: a.model.clone(),
+        endpoint: a.endpoint.clone(),
+        served: a.served.clone(),
+        loading: a.models_loading,
+        saved: a.saved.clone(),
+        can_add: a.models_can_add,
+        fixed_base: a.fixed_base.clone(),
+        fixed_model: a.fixed_model.clone(),
+        can_default: a.can_default,
+    }
+}
+
+pub fn App.open_models_page(mut a: App) {
+    let view: ModelsView = a.models_view()
+    a.models_loading = true
+    let fixed: bool = a.fixed_base != "" || a.fixed_model != ""
+    let mut_view: ModelsView = ModelsView {
+        model: view.model,
+        endpoint: view.endpoint,
+        served: view.served,
+        loading: true,
+        saved: view.saved,
+        can_add: view.can_add,
+        fixed_base: view.fixed_base,
+        fixed_model: view.fixed_model,
+        can_default: view.can_default,
+    }
+    a.menu.open(models_page(mut_view, fixed))
+    a.render()
+}
+
+fn App.dispatch_pick(mut a: App, page: MenuPage, item: MenuItem) {
+    match page.action {
+        .Thinking => {
+            match a.thinking.choose_by_name(item.name.clone()) {
+                .Some(choice) => {
+                    a.marker.inform(choice.2.clone(), .None, a.now_ms)
+                    a.commands.push(TuiCommand.SetThinking { effort: choice.0, budget: choice.1 })
+                },
+                .None => a.marker.warn("no thinking profile ${item.name}"),
+            }
+            a.close_slash()
+        },
+        .Models => {
+            let key: str = match item.key { .Some(k) => k.clone(), .None => "" }
+            if key == "add" {
+                a.menu.open(label_page())
+            } else if key.starts_with("use|") {
+                match model_choice_of_key(a.models_view(), key) {
+                    .Some(entry) => {
+                        let host: str = if entry.base_url == "" { "" } else { host_of(entry.base_url.clone()) }
+                        let where_text: str = if entry.base_url == "" { "" } else { " at ${host}" }
+                        a.marker.inform("model: ${model_name(entry.model.clone())}${where_text} from the next request", .None, a.now_ms)
+                        a.model = entry.model.clone()
+                        a.no_model = false
+                        if entry.base_url != "" && entry.base_url != a.endpoint {
+                            a.endpoint = entry.base_url.clone()
+                            a.set_backend_stats(.None)
+                        }
+                        match entry.context_window { .Some(w) => a.context_window = w, .None => () }
+                        a.commands.push(TuiCommand.UseModel { entry })
+                        a.close_slash()
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .CatalogExtensions | .CatalogSkills => {
+            let kind: CatalogKind = if page.action is .CatalogSkills { .Skills } else { .Extensions }
+            let name: str = item.name.clone()
+            let mut_installed: bool = false
+            let mut_enabled: bool = false
+            for i in 0..a.catalog_choices.len() {
+                if a.catalog_choices[i].name == name {
+                    mut_installed = a.catalog_choices[i].installed
+                    mut_enabled = a.catalog_choices[i].enabled
+                    if mut_installed {
+                        a.catalog_choices[i].enabled = !mut_enabled
+                        mut_enabled = !mut_enabled
+                    } else {
+                        a.catalog_choices[i].installed = true
+                        a.catalog_choices[i].enabled = true
+                        mut_installed = true
+                        mut_enabled = true
+                    }
+                    break
+                }
+            }
+            let action_word: str = if mut_installed && item.current || (mut_installed && item.off) { if mut_enabled { "enable" } else { "disable" } } else { "install" }
+            let act: str = if item.off { "enable" } else if item.current { "disable" } else { "install" }
+            a.marker.inform("${if act == "install" { "installing" } else if act == "enable" { "switching on" } else { "switching off" }} ${name}…", .None, a.now_ms)
+            a.commands.push(TuiCommand.CatalogChange { kind, name: name.clone(), action: act })
+            let title: str = if kind is .Skills { "Skills" } else { "Extensions" }
+            let next: MenuPage = catalog_page(title, a.catalog_repo.clone(), a.catalog_choices.clone(), a.catalog_error.clone(), page.action)
+            a.menu.swap(page.title.clone(), next)
+            let _ = action_word
+        },
+        .Profile => {
+            let title: str = if item.description != "" { item.description.clone() } else { item.name.clone() }
+            let _ = title
+            a.marker.inform("switching to ${item.name}…", .None, a.now_ms)
+            a.commands.push(TuiCommand.ApplyProfile { name: item.name.clone() })
+            a.close_slash()
+        },
+        .Copy => {
+            let key: str = match item.key { .Some(k) => k.clone(), .None => "" }
+            let idx: u64 = std.num.parse_u64(key) ?? 0u64
+            let list: Vec<Snippet> = snippets(a.history_messages.clone())
+            if idx < list.len() {
+                let code: str = list[idx].code.clone()
+                let lines: u64 = code.split("\n").len()
+                let word: str = if lines == 1u64 { "line" } else { "lines" }
+                a.marker.inform("copied: ${lines} ${word}", .None, a.now_ms)
+                a.commands.push(TuiCommand.Copy { text: code })
+                a.close_slash()
+            }
+        },
+        .Sessions => {
+            let key: str = match item.key { .Some(k) => k.clone(), .None => "" }
+            if key == "all" {
+                a.open_all_sessions_page()
+            } else {
+                a.open_session_page(key)
+            }
+        },
+        .JobList => {
+            let key: str = match item.key { .Some(k) => k.clone(), .None => "" }
+            let id: u64 = std.num.parse_u64(key.replace("#", "")) ?? 0u64
+            // key is job-<id> in list rows; parse after dash
+            let id2: u64 = if item.name.starts_with("#") { std.num.parse_u64(item.name[1u64..item.name.len].clone()) ?? id } else { id }
+            a.job_window_id = id2
+            a.menu.open(job_window_page(a.clone_view_for_jobs(), id2))
+        },
+        .AddProviderServed => {
+            let key: str = match item.key { .Some(k) => k.clone(), .None => item.name.clone() }
+            let id: str = std.text.trim(key)
+            for s in a.add_served.clone() {
+                if s.id == id { a.keep_provider_model(s) }
+            }
+        },
+        .TelegramOptions => a.telegram_pick(item),
+        .Integrations => a.open_telegram_page(),
+        _ => (),
+    }
+}
+
+// used by jobs page builder (no cloning of App; helper takes needed fields)
+fn App.clone_view_for_jobs(a: App) -> Vec<JobRow> { a.job_rows.clone() }
+
+fn App.dispatch_remove(mut a: App, page: MenuPage, item: MenuItem) {
+    match page.action {
+        .Models => {
+            let key: str = match item.key { .Some(k) => k.clone(), .None => "" }
+            match model_choice_of_key(a.models_view(), key) {
+                .Some(entry) => {
+                    let host: str = if entry.base_url == "" { "" } else { host_of(entry.base_url.clone()) }
+                    a.commands.push(TuiCommand.RemoveModel { entry: entry.clone() })
+                    a.marker.inform("removed ${model_name(entry.model)} at ${host}", .None, a.now_ms)
+                    let next_saved: Vec<core.SavedModel> = []
+                    for m in a.saved.clone() {
+                        if !(m.base_url == entry.base_url && m.model == entry.model) { next_saved.push(m.clone()) }
+                    }
+                    a.saved = next_saved
+                    let view: ModelsView = a.models_view()
+                    let fixed: bool = a.fixed_base != "" || a.fixed_model != ""
+                    a.menu.swap(page.title.clone(), models_page(view, fixed))
+                },
+                .None => (),
+            }
+        },
+        .CatalogExtensions | .CatalogSkills => {
+            let kind: CatalogKind = if page.action is .CatalogSkills { .Skills } else { .Extensions }
+            let name: str = item.name.clone()
+            for i in 0..a.catalog_choices.len() {
+                if a.catalog_choices[i].name == name {
+                    a.catalog_choices[i].installed = false
+                    a.catalog_choices[i].enabled = false
+                }
+            }
+            a.commands.push(TuiCommand.CatalogChange { kind, name: name.clone(), action: "remove" })
+            a.marker.inform("${name} removed", .None, a.now_ms)
+            let title: str = if kind is .Skills { "Skills" } else { "Extensions" }
+            let next: MenuPage = catalog_page(title, a.catalog_repo.clone(), a.catalog_choices.clone(), a.catalog_error.clone(), page.action)
+            a.menu.swap(page.title.clone(), next)
+        },
+        .JobList => {
+            let name: str = item.name.clone()
+            if name.starts_with("#") {
+                let id: u64 = std.num.parse_u64(name[1u64..name.len].clone()) ?? 0u64
+                a.commands.push(TuiCommand.StopJob { id })
+                let mut_list: Vec<JobRow> = []
+                for j in a.job_rows.clone() {
+                    let mut_row: JobRow = j.clone()
+                    if mut_row.id == id {
+                        mut_row.state = "killed"
+                        a.jobs_running = if a.jobs_running > 0u64 { a.jobs_running - 1u64 } else { 0u64 }
+                    }
+                    mut_list.push(mut_row)
+                }
+                a.job_rows = mut_list
+                a.marker.inform("job #${id} stopped", .None, a.now_ms)
+                a.menu.swap(page.title.clone(), job_list_page(a.job_rows.clone()))
+            }
+        },
+        .TelegramOptions => {
+            if item.name == "disconnect" {
+                a.commands.push(TuiCommand.TelegramDisconnect)
+                a.marker.inform("Telegram: disconnected, the token is forgotten", .None, a.now_ms)
+                a.open_integrations_page()
+            }
+        },
+        _ => (),
+    }
+}
+
+fn App.dispatch_info_enter(mut a: App, page: MenuPage) {
+    match page.action {
+        .SessionInfo => a.open_session_tools_page(a.session_page_id.clone()),
+        .AllSessions => a.open_all_session_tools_page(),
+        .JobWindow => a.open_jobs_page(),
+        .TelegramSetup => {
+            let p: MenuPage = MenuPage.input("Telegram · 2/3 · the token", "token", "paste the token BotFather gave you · Enter", true, .TelegramToken)
+            a.menu.open(p)
+        },
+        .TelegramPair => (),
+        _ => {
+            let _ = a.menu.back()
+        },
+    }
+}
+
+fn App.dispatch_submit(mut a: App, page: MenuPage, typed: str) {
+    match page.action {
+        .AddProviderLabel => {
+            let label: str = std.text.trim(typed)
+            if label == "" { return }
+            a.add_label = label
+            a.menu.open(endpoint_page())
+        },
+        .AddProviderEndpoint => {
+            match endpoint_of(typed) {
+                .Some(base) => {
+                    a.add_base = base
+                    a.menu.open(key_page())
+                },
+                .None => (),
+            }
+        },
+        .AddProviderKey => {
+            a.add_key = std.text.trim(typed)
+            a.add_host = host_of(a.add_base.clone())
+            a.models_loading = true
+            a.menu.open(served_page(a.add_host.clone(), []))
+            a.commands.push(TuiCommand.DiscoverModels { base_url: a.add_base.clone(), api_key: a.add_key.clone() })
+        },
+        .AddProviderServed => {
+            let id: str = std.text.trim(typed)
+            if id == "" { return }
+            for s in a.add_served.clone() {
+                if s.id == id {
+                    a.keep_provider_model(s)
+                    return
+                }
+            }
+        },
+        .AddProviderModel => {
+            let id: str = std.text.trim(typed)
+            if id == "" { return }
+            let served: Served = Served { id: id.clone(), context_window: .None }
+            a.keep_provider_model(served)
+        },
+        .TelegramToken => {
+            let token: str = std.text.trim(typed)
+            if token == "" { return }
+            a.telegram_token_pending = true
+            a.commands.push(TuiCommand.TelegramToken { token })
+            a.marker.inform("asking Telegram…", .None, a.now_ms)
+        },
+        .InputGeneric => (),
+        _ => (),
+    }
+}
+
+fn App.keep_provider_model(mut a: App, served: Served) {
+    let label: str = a.add_label.clone()
+    let base_url: str = a.add_base.clone()
+    let api_key: str = a.add_key.clone()
+    let host: str = a.add_host.clone()
+    let entry: core.SavedModel = core.SavedModel {
+        model: served.id.clone(),
+        base_url: base_url.clone(),
+        api_key: api_key,
+        provider: .None,
+        context_window: served.context_window,
+        label: .Some(label),
+        created: 0i64,
+        rotated_at: .None,
+    }
+    a.close_slash()
+    a.no_model = false
+    a.model = entry.model.clone()
+    a.endpoint = base_url.clone()
+    a.set_backend_stats(.None)
+    match entry.context_window { .Some(w) => a.context_window = w, .None => () }
+    a.marker.inform("model: ${model_name(entry.model.clone())} at ${host}, saved", .None, a.now_ms)
+    a.commands.push(TuiCommand.UseModel { entry: entry.clone() })
+    a.commands.push(TuiCommand.SaveModel { entry: entry.clone() })
+    let mut_saved: Vec<core.SavedModel> = []
+    let mut_replaced: bool = false
+    for m in a.saved.clone() {
+        if m.base_url == entry.base_url && m.model == entry.model {
+            mut_saved.push(entry.clone())
+            mut_replaced = true
+        } else {
+            mut_saved.push(m.clone())
+        }
+    }
+    if !mut_replaced { mut_saved.push(entry) }
+    a.saved = mut_saved
+    a.render()
+}
+
+fn App.open_root_item(mut a: App, item: MenuItem) {
+    let name: str = item.name.clone()
+    match name.clone() {
+        "thinking" => {
+            let page: MenuPage = thinking_page(a.thinking.name.clone())
+            a.menu.open(page)
+        },
+        "models" => a.open_models_page(),
+        "extensions" => {
+            let page: MenuPage = catalog_page("Extensions", a.catalog_repo.clone(), a.catalog_choices.clone(), a.catalog_error.clone(), .CatalogExtensions)
+            a.menu.open(page)
+        },
+        "skills" => {
+            let page: MenuPage = catalog_page("Skills", a.catalog_repo.clone(), a.catalog_choices.clone(), a.catalog_error.clone(), .CatalogSkills)
+            a.menu.open(page)
+        },
+        "sessions" => a.open_sessions_page(),
+        "jobs" => a.open_jobs_page(),
+        "integrations" => a.open_integrations_page(),
+        "profile" => a.open_profiles_page(),
+        "copy" => {
+            let list: Vec<Snippet> = snippets(a.history_messages.clone())
+            let page: MenuPage = copy_page(list)
+            a.menu.open(page)
+        },
+        _ => {
+            a.close_slash()
+            if !a.run_command("/${name}") {
+                a.print_block(.System, "unknown command /${name}: try /help", .None, .None)
+            }
+        },
+    }
+    a.render()
+}
+
+fn App.open_profiles_page(mut a: App) {
+    let page: MenuPage = MenuPage.list("Profiles", .Profile)
+    page.empty = "reading…"
+    page.hint = "Enter switches to it: what is on, how much it thinks, what it asks"
+    page.stay = true
+    for p in a.profiles.clone() {
+        page.items.push(MenuItem { name: p.name.clone(), description: "${p.title} · ${p.description}", key: .None, removable: false, current: p.current, off: false, header: false })
+    }
+    a.menu.open(page)
+}
+
+fn App.open_sessions_page(mut a: App) {
+    let page: MenuPage = MenuPage.list("Sessions", .Sessions)
+    page.empty = "nothing said in this directory yet"
+    page.hint = "Enter: its numbers · the first row adds them all up"
+    if a.sessions.len() > 0u64 {
+        let mut_tools: u64 = 0u64
+        let mut_sent: u64 = 0u64
+        let mut_gen: u64 = 0u64
+        for s in a.sessions.clone() {
+            mut_sent += s.sent
+            mut_gen += s.generated
+            for m in s.messages.clone() { mut_tools += m.tool_calls.len() }
+        }
+        page.items.push(MenuItem { name: "all", description: "${a.sessions.len()} sessions · ${short_count(mut_sent + mut_gen)} tokens · ${mut_tools} tool calls", key: .Some("all"), removable: false, current: false, off: false, header: false })
+        for s in a.sessions.clone() {
+            let first_text: str = if s.first.len > 48u64 { "${s.first[0..47u64]}…" } else if s.first == "" { "(no prompt)" } else { s.first.clone() }
+            let word: str = if s.prompts == 1u64 { "prompt" } else { "prompts" }
+            let desc: str = "${first_text} · ${s.prompts} ${word} · ${short_count(s.sent + s.generated)} tok"
+            page.items.push(MenuItem { name: "${s.updated_ms}", description: desc, key: .Some(s.id.clone()), removable: false, current: s.id == a.session_id, off: false, header: false })
+        }
+    }
+    a.menu.open(page)
+}
+
+fn short_count(n: u64) -> str {
+    if n >= 1_000_000u64 { "${n / 1_000_000u64}.${(n % 1_000_000u64) / 100_000u64}M" }
+    else if n >= 1_000u64 { "${n / 1_000u64}.${(n % 1_000u64) / 100u64}k" }
+    else { "${n}" }
+}
+
+fn App.open_session_page(mut a: App, id: str) {
+    let .Some(row) = find_session_row(a.sessions.clone(), id.clone()) else { return }
+    a.session_page_id = id.clone()
+    let facts: SessionFacts = SessionFacts { path: row.path.clone(), id: row.id.clone(), created: row.updated_ms, messages: row.messages.clone(), context: row.context, window: a.context_window }
+    let lines: Vec<str> = session_lines(facts, a.print_width())
+    let page: MenuPage = MenuPage.info("Session · ${row.id}", lines, .SessionInfo)
+    page.hint = "Enter: per tool · R resumes it here · Esc to go back"
+    a.menu.open(page)
+}
+
+fn App.open_all_sessions_page(mut a: App) {
+    let mut_messages: Vec<core.Message> = []
+    let mut_sent: u64 = 0u64
+    let mut_gen: u64 = 0u64
+    for s in a.sessions.clone() {
+        mut_sent += s.sent
+        mut_gen += s.generated
+        for m in s.messages.clone() { mut_messages.push(m.clone()) }
+    }
+    let lines: Vec<str> = [
+        "${render.ANSI_BOLD}${ORANGE}Sessions · all here${render.ANSI_RESET}",
+        "  Sessions: ${a.sessions.len()}",
+        "  Messages: ${mut_messages.len()}",
+        "  Tokens: ${commas(mut_sent)} sent, ${commas(mut_gen)} generated",
+    ]
+    let page: MenuPage = MenuPage.info("Sessions · all here", lines, .AllSessions)
+    page.hint = "Enter: per tool · Esc to go back"
+    a.menu.open(page)
+}
+
+fn App.open_session_tools_page(mut a: App, id: str) {
+    let mut_lines: Vec<str> = ["  no tools were called"]
+    match find_session_row(a.sessions.clone(), id) {
+        .Some(row) => {
+            let mut_rows: Vec<(str, u64)> = []
+            for m in row.messages.clone() {
+                for tc in m.tool_calls {
+                    let mut_found: bool = false
+                    for i in 0..mut_rows.len() {
+                        if mut_rows[i].0 == tc.name { mut_rows[i].1 += 1u64; mut_found = true; break }
+                    }
+                    if !mut_found { mut_rows.push((tc.name.clone(), 1u64)) }
+                }
+            }
+            if mut_rows.len() > 0u64 {
+                mut_lines = ["${render.ANSI_BOLD}${ORANGE}Tools${render.ANSI_RESET}"]
+                for r in mut_rows { mut_lines.push("  ${r.0}: ${r.1}") }
+            }
+        },
+        .None => (),
+    }
+    let page: MenuPage = MenuPage.info("Tools", mut_lines, .None)
+    a.menu.open(page)
+}
+
+fn App.open_all_session_tools_page(mut a: App) {
+    let page: MenuPage = MenuPage.info("Tools · all sessions here", ["  no tools were called"], .None)
+    a.menu.open(page)
+}
+
+fn App.open_jobs_page(mut a: App) {
+    let page: MenuPage = job_list_page(a.job_rows.clone())
+    a.menu.open(page)
+}
+
+fn job_list_page(rows: Vec<JobRow>) -> MenuPage {
+    let page: MenuPage = MenuPage.list("Background jobs", .JobList)
+    page.empty = "No background jobs yet: the model starts one with bash background: true"
+    page.hint = "Enter opens its window · Del twice stops it"
+    page.stay = true
+    let i: u64 = rows.len()
+    while i > 0u64 {
+        i -= 1u64
+        let j: JobRow = rows[i].clone()
+        let mut_key: str = "job-"
+        std.text.push_u64(mut mut_key, j.id)
+        page.items.push(MenuItem { name: "#${j.id}", description: "${j.state} · ${j.command}", key: .Some(mut_key), removable: j.state == "running", current: j.state == "running", off: false, header: false })
+    }
+    page
+}
+
+fn job_window_page(rows: Vec<JobRow>, id: u64) -> MenuPage {
+    let mut_found: Option<JobRow> = .None
+    for j in rows { if j.id == id { mut_found = .Some(j.clone()); break } }
+    let lines: Vec<str> = match mut_found {
+        .None => ["  it is gone"],
+        .Some(j) => {
+            let mut_body: Vec<str> = []
+            let tail: Vec<str> = j.output
+            let start: u64 = if tail.len() > 12u64 { tail.len() - 12u64 } else { 0u64 }
+            for i in start..tail.len() { mut_body.push(tail[i].clone()) }
+            if mut_body.len() == 0u64 { mut_body.push("${render.ANSI_DIM}(nothing written yet)${render.ANSI_RESET}".clone()) }
+            let head: str = " #${j.id} · ${j.state} "
+            let mut_out: Vec<str> = ["${render.ANSI_DIM}╭─${render.ANSI_RESET}${render.ANSI_CREAM}${head}${render.ANSI_RESET}${render.ANSI_DIM}─╮${render.ANSI_RESET}".clone()]
+            for row in mut_body { mut_out.push("│ ${row} │") }
+            mut_out.push("${render.ANSI_DIM}╰─${j.log}─╯${render.ANSI_RESET}".clone())
+            mut_out
+        },
+    }
+    let page: MenuPage = MenuPage.info("$ ${id}", lines, .JobWindow)
+    page.hint = "Enter back to the jobs · Esc closes"
+    page
+}
+
+fn find_session_row(rows: Vec<SessionRow>, id: str) -> Option<SessionRow> {
+    for r in rows { if r.id == id { return .Some(r.clone()) } }
+    .None
+}
+
+fn App.open_integrations_page(mut a: App) {
+    let page: MenuPage = MenuPage.list("Integrations", .Integrations)
+    page.empty = "reading…"
+    page.stay = true
+    let desc: str = if !a.telegram_paired { "Not set up: talk to your agents from Telegram" }
+        else if a.telegram_on { "@bot with your chat" }
+        else { "Set up, not paired yet" }
+    page.items.push(MenuItem { name: "telegram", description: desc, key: .None, removable: false, current: a.telegram_paired && a.telegram_on, off: a.telegram_paired && !a.telegram_on, header: false })
+    a.menu.open(page)
+}
+
+fn App.open_telegram_page(mut a: App) {
+    if !a.telegram_paired {
+        let page: MenuPage = MenuPage.info("Telegram · 1/3 · create the bot", [
+            "  In Telegram, talk to @BotFather and send /newbot.",
+            "  Pick a name, then a username ending in “bot”.",
+            "  BotFather answers with a token: copy it.",
+            "",
+            "  ${render.ANSI_DIM}Your replies and prompts will go through Telegram's servers.${render.ANSI_RESET}".clone(),
+        ], .TelegramSetup)
+        page.hint = "Enter to continue · Esc to go back"
+        a.menu.open(page)
+    } else {
+        a.open_telegram_options()
+    }
+}
+
+fn App.open_telegram_options(mut a: App) {
+    let page: MenuPage = MenuPage.list("Telegram · options", .TelegramOptions)
+    page.stay = true
+    page.hint = "the bot answers while kinoko serve runs"
+    page.items.push(MenuItem { name: "on", description: "The bot runs (while kinoko serve does)", key: .None, removable: false, current: a.telegram_on, off: !a.telegram_on, header: false })
+    page.items.push(MenuItem { name: "notify", description: "Tell me when a run ends", key: .None, removable: false, current: a.telegram_notify, off: !a.telegram_notify, header: false })
+    page.items.push(MenuItem { name: "prompts", description: "Take prompts and commands from the chat", key: .None, removable: false, current: a.telegram_prompts, off: !a.telegram_prompts, header: false })
+    page.items.push(MenuItem { name: "approvals", description: "Ask approvals there too", key: .None, removable: false, current: a.telegram_approvals, off: !a.telegram_approvals, header: false })
+    page.items.push(MenuItem { name: "disconnect", description: "Forget the token and the chat (Del twice)", key: .Some("disconnect"), removable: true, current: false, off: false, header: false })
+    a.menu.open(page)
+}
+
+fn App.telegram_pick(mut a: App, item: MenuItem) {
+    if item.name == "disconnect" { return }
+    let mut_on: bool = a.telegram_on
+    let mut_notify: bool = a.telegram_notify
+    let mut_prompts: bool = a.telegram_prompts
+    let mut_approvals: bool = a.telegram_approvals
+    if item.name == "on" { mut_on = !mut_on; a.telegram_on = mut_on }
+    else if item.name == "notify" { mut_notify = !mut_notify; a.telegram_notify = mut_notify }
+    else if item.name == "prompts" { mut_prompts = !mut_prompts; a.telegram_prompts = mut_prompts }
+    else if item.name == "approvals" { mut_approvals = !mut_approvals; a.telegram_approvals = mut_approvals }
+    else { return }
+    a.commands.push(TuiCommand.TelegramToggle { key: item.name.clone(), on: true })
+    a.open_telegram_options()
+}
+
+// ---- slash commands ----
+
+pub fn App.command(mut a: App, input: str) -> bool {
+    let ok: bool = a.run_command(input)
+    a.render()
+    ok
+}
+
+fn split_command(input: str) -> (str, str) {
+    let body: str = if input.starts_with("/") { input[1u64..input.len].clone() } else { input.clone() }
+    let cut: Option<u64> = std.text.find_sub_in(body, 0u64, body.len, " ")
+    match cut {
+        .Some(at) => (body[0..at].clone(), std.text.trim(body[at + 1u64..body.len].clone())),
+        .None => (body, ""),
+    }
+}
+
+pub fn App.run_command(mut a: App, input: str) -> bool {
+    let parts: (str, str) = split_command(input.clone())
+    let name: str = parts.0
+    let args: str = parts.1
+    if name == "help" {
+        let text: str = help_text(a.print_width())
+        a.print_block(.System, text, .None, .None)
+        return true
+    }
+    if name == "model" {
+        let text: str = "model: ${model_name(a.model.clone())}  context: ${a.context_window} tokens"
+        a.print_block(.System, text, .None, .None)
+        return true
+    }
+    if name == "compact" {
+        if a.history_messages.len() < 2u64 {
+            a.marker.warn("nothing to compact yet")
+        } else {
+            a.commands.push(TuiCommand.CompactNow)
+        }
+        return true
+    }
+    if name == "fork" {
+        if a.session_id == "" && a.session_path == "" {
+            a.print_block(.System, "fork: no session to fork", .None, .None)
+        } else {
+            a.commands.push(TuiCommand.Fork)
+        }
+        return true
+    }
+    if name == "clear" {
+        a.clear_screen()
+        return true
+    }
+    if name == "new" {
+        a.commands.push(TuiCommand.NewSession {})
+        return true
+    }
+    if name == "quit" {
+        a.quit_app()
+        return true
+    }
+    if name == "shell" {
+        a.handle_shell(args)
+        return true
+    }
+    // extension commands
+    let mut_found: bool = false
+    for ec in a.ext_commands.clone() {
+        if ec.name == name { mut_found = true; break }
+    }
+    if mut_found {
+        let suffix: str = if args == "" { "" } else { " ${args}" }
+        a.print_block(.System, "${render.ANSI_DIM}/${name}${suffix}…${render.ANSI_RESET}", .None, .None)
+        a.commands.push(TuiCommand.RunExtensionCommand { name, args })
+        return true
+    }
+    false
+}
+
+pub fn App.feed_bytes(mut a: App, view: [u8]) needs { render.FenceHooks } {
+    let keys: Vec<kterm.Key> = a.input.push_bytes(view)
+    for i in 0..keys.len() {
+        a.handle_key(copy_key(keys[i]))
+    }
+}

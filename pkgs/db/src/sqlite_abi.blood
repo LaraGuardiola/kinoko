@@ -1,0 +1,219 @@
+/// Pure-Blood SQLite handle bridge over `pkg/bsqlite`'s public C ABI for the encrypted layer.
+namespace kinoko_db
+
+pub fn abi_map_rc(rc: i32) -> sql.Error {
+    if rc == bsqlite.ABI_BUSY || rc == bsqlite.ABI_FILE_BUSY { return sql.Error.Busy }
+    if rc == bsqlite.ABI_CONSTRAINT { return sql.Error.Constraint }
+    if rc == bsqlite.ABI_MISMATCH { return sql.Error.Decode }
+    if rc == bsqlite.ABI_MISUSE { return sql.Error.Usage }
+    if rc == bsqlite.ABI_UNSUPPORTED { return sql.Error.Usage }
+    if rc == bsqlite.ABI_TX { return sql.Error.Transaction }
+    if rc == bsqlite.ABI_SQL { return sql.Error.Syntax { at: 0u64 } }
+    if rc == bsqlite.ABI_NOTFOUND { return sql.Error.NotFound }
+    if rc == bsqlite.ABI_IO || rc == bsqlite.ABI_PIPE { return sql.Error.Connection }
+    sql.Error.Internal
+}
+
+pub fn abi_open_image(image: [u8]) -> u64 needs { std.sys.Fs } fails { sql.Error } {
+    let handle: u64 = 0u64
+    let rc = bsqlite.c_bs_open_image(image, bsqlite.ABI_WRITER, mut handle)
+    if rc != bsqlite.ABI_OK { fail abi_map_rc(rc) }
+    if handle == 0u64 { fail sql.Error.Connection }
+    handle
+}
+
+pub fn abi_close(handle: u64) needs { std.sys.Fs } {
+    let _ = bsqlite.c_bs_close(handle)
+}
+
+pub fn abi_exec_script(handle: u64, script: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let rc = bsqlite.c_bs_exec(handle, script)
+    if rc != bsqlite.ABI_OK { fail abi_map_rc(rc) }
+}
+
+pub fn abi_export_image(handle: u64) -> Vec<u8> needs { std.sys.Fs } fails { sql.Error } {
+    let empty: [u8; 0] = []
+    let needed: u64 = 0u64
+    let rc = bsqlite.c_bs_export_db(handle, mut empty, mut needed)
+    if rc != bsqlite.ABI_OK { fail abi_map_rc(rc) }
+    if needed == 0u64 { return Vec.new<u8>() }
+    if needed > 16_777_216u64 { fail sql.Error.Internal }
+    let out: Vec<u8> = Vec.filled(needed, 0u8)
+    let slice = Vec.slice_mut<u8>(mut out, 0u64, needed)
+    let got: u64 = 0u64
+    let rc2 = bsqlite.c_bs_export_db(handle, mut slice, mut got)
+    if rc2 != bsqlite.ABI_OK { fail abi_map_rc(rc2) }
+    if got != needed { fail sql.Error.Internal }
+    out
+}
+
+priv fn read_column_bytes(stmt: u64, col: u32, name: bool) -> Vec<u8> fails { sql.Error } {
+    let empty: [u8; 0] = []
+    let needed: u64 = 0u64
+    let rc = if name {
+        bsqlite.c_bs_column_name(stmt, col, mut empty, mut needed)
+    } else {
+        bsqlite.c_bs_column_text(stmt, col, mut empty, mut needed)
+    }
+    if rc != bsqlite.ABI_OK { fail abi_map_rc(rc) }
+    if needed == 0u64 { return Vec.new<u8>() }
+    let out: Vec<u8> = Vec.filled(needed, 0u8)
+    let slice = Vec.slice_mut<u8>(mut out, 0u64, needed)
+    let got: u64 = 0u64
+    let rc2 = if name {
+        bsqlite.c_bs_column_name(stmt, col, mut slice, mut got)
+    } else {
+        bsqlite.c_bs_column_text(stmt, col, mut slice, mut got)
+    }
+    if rc2 != bsqlite.ABI_OK { fail abi_map_rc(rc2) }
+    if got != needed { fail sql.Error.Decode }
+    out
+}
+
+priv fn read_column_blob(stmt: u64, col: u32) -> Vec<u8> fails { sql.Error } {
+    let empty: [u8; 0] = []
+    let needed: u64 = 0u64
+    let rc = bsqlite.c_bs_column_blob(stmt, col, mut empty, mut needed)
+    if rc != bsqlite.ABI_OK { fail abi_map_rc(rc) }
+    if needed == 0u64 { return Vec.new<u8>() }
+    let out: Vec<u8> = Vec.filled(needed, 0u8)
+    let slice = Vec.slice_mut<u8>(mut out, 0u64, needed)
+    let got: u64 = 0u64
+    let rc2 = bsqlite.c_bs_column_blob(stmt, col, mut slice, mut got)
+    if rc2 != bsqlite.ABI_OK { fail abi_map_rc(rc2) }
+    if got != needed { fail sql.Error.Decode }
+    out
+}
+
+priv fn read_column_count(stmt: u64) -> u32 fails { sql.Error } {
+    let n: u32 = 0u32
+    let rc = bsqlite.c_bs_column_count(stmt, mut n)
+    if rc != bsqlite.ABI_OK { fail abi_map_rc(rc) }
+    n
+}
+
+priv fn read_columns(stmt: u64) -> Vec<str> fails { sql.Error } {
+    let n: u32 = read_column_count(stmt)?
+    let cols: Vec<str> = Vec.with_capacity<str>(n.to_u64())
+    for c in 0u32..n {
+        let raw: Vec<u8> = read_column_bytes(stmt, c, true)?
+        let s: str = try { std.bytes.to_str(raw.view_of())? } catch { _ => fail sql.Error.Decode }
+        cols.push(move s)
+    }
+    cols
+}
+
+priv fn read_record(stmt: u64, ncols: u32) -> sql.Record fails { sql.Error } {
+    let vals: Vec<sql.Val> = Vec.with_capacity<sql.Val>(ncols.to_u64())
+    for c in 0u32..ncols {
+        let kind: u32 = 0u32
+        let rc = bsqlite.c_bs_column_type(stmt, c, mut kind)
+        if rc != bsqlite.ABI_OK { fail abi_map_rc(rc) }
+        if kind == bsqlite.ABI_NULL {
+            vals.push(sql.Val.Null)
+        } else if kind == bsqlite.ABI_INTEGER {
+            let v: i64 = 0i64
+            let rc2 = bsqlite.c_bs_column_int64(stmt, c, mut v)
+            if rc2 != bsqlite.ABI_OK { fail abi_map_rc(rc2) }
+            vals.push(sql.Val.Int(v))
+        } else if kind == bsqlite.ABI_FLOAT {
+            let v: f64 = 0.0
+            let rc2 = bsqlite.c_bs_column_double(stmt, c, mut v)
+            if rc2 != bsqlite.ABI_OK { fail abi_map_rc(rc2) }
+            vals.push(sql.Val.Real(v))
+        } else if kind == bsqlite.ABI_TEXT {
+            let raw: Vec<u8> = read_column_bytes(stmt, c, false)?
+            let s: str = try { std.bytes.to_str(raw.view_of())? } catch { _ => fail sql.Error.Decode }
+            vals.push(sql.Val.Text(move s))
+        } else if kind == bsqlite.ABI_BLOB {
+            let raw: Vec<u8> = read_column_blob(stmt, c)?
+            vals.push(sql.Val.Bytes(move raw))
+        } else {
+            fail sql.Error.Decode
+        }
+    }
+    sql.Record { vals: move vals }
+}
+
+priv fn finalize_stmt(stmt: u64) needs { std.sys.Fs } fails { sql.Error } {
+    let rc = bsqlite.c_bs_finalize(stmt)
+    if rc != bsqlite.ABI_OK { fail abi_map_rc(rc) }
+}
+
+priv fn bind_params(stmt: u64, params: [sql.Val]) fails { sql.Error } {
+    for i in 0u64..params.len() {
+        let idx: u32 = (i + 1u64).to_u32()
+        let v: sql.Val = params[i]
+        let rc = match v {
+            sql.Val.Null => bsqlite.c_bs_bind_null(stmt, idx),
+            sql.Val.Bool(b) => bsqlite.c_bs_bind_int64(stmt, idx, if b { 1i64 } else { 0i64 }),
+            sql.Val.Int(n) => bsqlite.c_bs_bind_int64(stmt, idx, n),
+            sql.Val.Real(f) => bsqlite.c_bs_bind_double(stmt, idx, f),
+            sql.Val.Text(s) => bsqlite.c_bs_bind_text(stmt, idx, s),
+            sql.Val.Bytes(b) => bsqlite.c_bs_bind_blob(stmt, idx, b.view_of()),
+            sql.Val.Ext { .. } => return fail sql.Error.Usage,
+        }
+        if rc != bsqlite.ABI_OK { fail abi_map_rc(rc) }
+    }
+}
+
+pub fn abi_run(handle: u64, query: str, params: [sql.Val], kind: sql.BatchKind) -> sql.BatchOut needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let stmt: u64 = 0u64
+    let prc = bsqlite.c_bs_prepare(handle, query, mut stmt)
+    if prc != bsqlite.ABI_OK { fail abi_map_rc(prc) }
+    let pcount: u32 = 0u32
+    let crc = bsqlite.c_bs_bind_parameter_count(stmt, mut pcount)
+    if crc != bsqlite.ABI_OK {
+        let _ = bsqlite.c_bs_finalize(stmt)
+        fail abi_map_rc(crc)
+    }
+    if pcount.to_u64() != params.len() {
+        let _ = bsqlite.c_bs_finalize(stmt)
+        fail sql.Error.Usage
+    }
+    if (try bind_params(stmt, params)) is .Err(e) {
+        let _ = bsqlite.c_bs_finalize(stmt)
+        fail e
+    }
+    let collect: bool = !(kind is .Exec)
+    let columns: Vec<str> = Vec.new<str>()
+    let items: Vec<sql.Record> = Vec.new<sql.Record>()
+    let ncols: u32 = 0u32
+    let described: bool = false
+    loop {
+        let rc = bsqlite.c_bs_step(stmt)
+        if rc == bsqlite.ABI_ROW {
+            if collect {
+                let n: u32 = if described { ncols } else { read_column_count(stmt)? }
+                if !described {
+                    ncols = n
+                    described = true
+                    // Column names are fetched once before rows are appended.
+                    let names: Vec<str> = read_columns(stmt)?
+                    for nm in move names { columns.push(move nm) }
+                }
+                items.push(read_record(stmt, ncols)?)
+            }
+            continue
+        }
+        if rc == bsqlite.ABI_DONE { break }
+        let _ = bsqlite.c_bs_finalize(stmt)
+        fail abi_map_rc(rc)
+    }
+    if collect && !described {
+        let names: Vec<str> = read_columns(stmt)?
+        for nm in move names { columns.push(move nm) }
+    }
+    try { finalize_stmt(stmt)? } catch { e => fail e }
+    if kind is .Exec {
+        let changes: i64 = 0i64
+        let chrc = bsqlite.c_bs_changes(handle, mut changes)
+        if chrc != bsqlite.ABI_OK { fail abi_map_rc(chrc) }
+        return .Exec { changes }
+    }
+    .Rows { rows: sql.Rows { columns, items } }
+}
+
+pub fn abi_exec(handle: u64, sql_text: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let _ = abi_run(handle, sql_text, [], .Exec)?
+}

@@ -1,0 +1,164 @@
+// Phone uploads: safe names, base64 saving into a private directory, image pass-through and
+// prompt notes, mirroring src/serve/uploads.ts and the size wording in bridge-files.ts.
+namespace integrations.uploads
+
+pub struct Upload {
+    pub name: str,
+    pub mime: Option<str> = .None,
+    pub data: str,
+}
+
+pub struct SavedFile {
+    pub path: str,
+    pub size: u64,
+}
+
+pub struct SavedUploads {
+    pub saved: Vec<SavedFile>,
+    pub images: Vec<core.Image>,
+}
+
+priv const IMAGE_MAX: u64 = 3_750_000
+
+priv fn allowed_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' || b == ' '
+}
+
+/// The last path part with characters outside `[A-Za-z0-9_.\- ]` replaced by `_`, trimmed;
+/// empty when nothing ordinary remains.
+pub fn safe_component(name: str) -> str {
+    let n: u64 = name.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if name.byte(i) == '/' || name.byte(i) == '\\' { start = i + 1 }
+    }
+    let out: str = ""
+    for c: u32 in name[start..n].chars() {
+        if c < 128u32 && allowed_byte(c.to_u8()) {
+            std.text.push_scalar(mut out, c)
+        } else {
+            out.push("_")
+        }
+    }
+    std.text.trim(out)
+}
+
+/// A name safe to save under, never empty (`file` when nothing remains).
+pub fn safe_name(name: str) -> str {
+    let clean: str = safe_component(name)
+    if clean.len() == 0 { "file" } else { clean }
+}
+
+/// Well-formed uploads: only entries with nonempty data.
+pub fn uploads_of(files: Vec<Upload>) -> Vec<Upload> {
+    let out: Vec<Upload> = Vec.with_capacity(files.len())
+    for f in files {
+        if f.data.len() > 0 { out.push(f.clone()) }
+    }
+    out
+}
+
+priv fn pad2(mut s: str, n: u64) {
+    if n < 10 { s.push("0") }
+    s.push("${n}")
+}
+
+/// `YYYYMMDD-HHMMSS` in UTC from Unix milliseconds (Kinoko's ISO stamp without punctuation).
+pub fn stamp(now_ms: u64) -> str {
+    let ts = std.time.Timestamp { ns: (now_ms * 1_000_000u64).to_i64() }
+    let dt = std.time.utc(ts)
+    let out: str = ""
+    out.push("${dt.date.year.to_u64()}")
+    pad2(mut out, dt.date.month.to_u64())
+    pad2(mut out, dt.date.day.to_u64())
+    out.push("-")
+    pad2(mut out, dt.time.hour.to_u64())
+    pad2(mut out, dt.time.minute.to_u64())
+    pad2(mut out, dt.time.second.to_u64())
+    out
+}
+
+/// Creates `dir` and any missing parents, the leaf with mode 700 when it makes it.
+pub fn ensure_private_dir(dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    let parent: str = std.path.parent(dir) ?? ""
+    if parent.len() > 0 && !std.sys.Fs.exists(parent)? {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    try {
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .Exists => (),
+            _ => fail std.sys.io(kind, dir),
+        },
+    }
+}
+
+priv fn is_image_mime(mime: str) -> bool {
+    mime == "image/png" || mime == "image/jpeg" || mime == "image/gif" || mime == "image/webp"
+}
+
+/// Saves uploads under `dir` as `<stamp>[-N]-<safe_name>`, returning each path and byte size
+/// plus small pictures re-encoded for the model.
+pub fn save_uploads(dir: str, files: Vec<Upload>, now_ms: u64) -> SavedUploads
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let saved: Vec<SavedFile> = Vec.new()
+    let images: Vec<core.Image> = Vec.new()
+    if files.len() == 0 { return SavedUploads { saved, images } }
+    ensure_private_dir(dir)?
+    let ts: str = stamp(now_ms)
+    let multi: bool = files.len() > 1
+    for i in 0..files.len() {
+        let file: Upload = files[i].clone()
+        let bytes: Vec<u8> = try {
+            std.enc.base64_decode_vec(std.bytes.of_str(file.data), std.enc.Base64.Standard)?
+        } catch {
+            std.Malformed { .. } => Vec.new(),
+        }
+        let suffix: str = if multi { "-${i + 1}" } else { "" }
+        let path: str = std.path.join(dir, "${ts}${suffix}-${safe_name(file.name)}")
+        let size: u64 = bytes.len()
+        std.sys.Fs.write(path.clone(), bytes)?
+        saved.push(SavedFile { path: path.clone(), size })
+        if file.mime is .Some(m) && is_image_mime(m) && size <= IMAGE_MAX {
+            images.push(core.Image { mime: m.clone(), data: file.data.clone() })
+        }
+    }
+    SavedUploads { saved, images }
+}
+
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { "${bytes} B" }
+    else if bytes < 1024 * 1024 {
+        let kb: u64 = (bytes + 512) / 1024
+        "${kb} KB"
+    } else {
+        let tenths: u64 = (bytes * 10 + 524_288) / 1_048_576
+        "${tenths / 10}.${tenths % 10} MB"
+    }
+}
+
+/// Appends `[sent from the phone: <path> (<size>)]` lines after the message text.
+pub fn with_uploads(text: str, saved: Vec<SavedFile>) -> str {
+    let notes: Vec<str> = Vec.with_capacity(saved.len())
+    for s in saved {
+        notes.push("[sent from the phone: ${s.path} (${size_text(s.size)})]")
+    }
+    let joined: str = std.text.join(notes, "\n")
+    if joined.len() == 0 { return text.clone() }
+    let trimmed: str = std.text.trim(text)
+    if trimmed.len() == 0 { joined } else { "${trimmed}\n\n${joined}" }
+}
+
+/// The prompt note for a received file (same shape as bridge-files.ts).
+pub fn file_prompt(caption: Option<str>, path: str, size: u64) -> str {
+    let note: str = "[sent from Telegram: ${path} (${size_text(size)})]"
+    match caption {
+        .Some(c) => {
+            let trimmed: str = std.text.trim(c)
+            if trimmed.len() == 0 { note } else { "${trimmed}\n\n${note}" }
+        },
+        .None => note,
+    }
+}

@@ -1,0 +1,38 @@
+namespace ktools;
+
+test "eol: CRLF detection and endings" {
+    assert is_crlf("a\r\nb\r\n");
+    assert !is_crlf("a\nb\n");
+    assert !is_crlf("one line");
+    assert with_endings("x\ny\n", true) == "x\r\ny\r\n";
+    assert with_endings("x\r\ny\n", true) == "x\r\ny\r\n";
+    assert with_endings("x\ny", false) == "x\ny"
+}
+
+test "eol: read/edit/write preserve CRLF through run_tool" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        tracker_reset();
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ktools-eol")?;
+        defer { std.r#test.TempDir.close_quiet(move td) };
+        let dir: str = std.r#test.TempDir.path(td);
+        let win: str = std.r#test.TempDir.join(td, "win.ts")?;
+        std.sys.Fs.write_atomic(win, "const a = 1;\r\nconst b = 2;\r\nconst c = 3;\r\n")?;
+        scope {
+            let ctx: core.ToolContext = core.ToolContext { cwd: dir, cancel: std.tasks.scope_token(), background: false };
+            let r: core.ToolResult = run_tool("read", core.jsonx.parse(r#"{"path":"win.ts"}"#)?, ctx);
+            assert r.ok && !r.text.contains("\r") && r.text.contains("2: const b = 2;");
+            let eargs: std.json.Value = core.jsonx.parse(r#"{"path":"win.ts","edits":[{"old":"const a = 1;\nconst b = 2;","new":"const a = 10;\nconst b = 20;\nconst bb = 21;"}]}"#)?;
+            let e: core.ToolResult = run_tool("edit", eargs, ctx);
+            assert e.ok && e.text.starts_with("edited win.ts: 1 edit(s) applied");
+            assert !e.text.contains("\r");
+            assert e.diff is .Some(d) && d.contains("--- win.ts\n+++ win.ts") && d.contains("-const a = 1;") && d.contains("+const bb = 21;");
+            assert std.sys.Fs.read_text(win)? == "const a = 10;\r\nconst b = 20;\r\nconst bb = 21;\r\nconst c = 3;\r\n";
+            let w: core.ToolResult = run_tool("write", core.jsonx.parse(r#"{"path":"win.ts","content":"x\ny\n"}"#)?, ctx);
+            assert w.ok && w.text.starts_with("wrote 2 lines") && w.code is .Some("x\ny\n");
+            assert std.sys.Fs.read_text(win)? == "x\r\ny\r\n";
+            let wn: core.ToolResult = run_tool("write", core.jsonx.parse(r#"{"path":"new.ts","content":"fresh\n"}"#)?, ctx);
+            assert wn.ok;
+            assert std.sys.Fs.read_text(std.r#test.TempDir.join(td, "new.ts")?)? == "fresh\n";
+        }
+    }
+}

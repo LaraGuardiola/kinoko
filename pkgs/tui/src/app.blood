@@ -1,0 +1,1258 @@
+/// Kinoko's interactive TUI: state, rendering loop state and the agent event flow.
+namespace tui
+
+pub struct ExtCommand {
+    pub name: str
+    pub description: str
+}
+
+pub struct ProfileRow {
+    pub name: str
+    pub title: str
+    pub description: str
+    pub current: bool = false
+}
+
+pub struct SessionRow {
+    pub id: str
+    pub path: str
+    pub updated_ms: i64
+    pub first: str
+    pub prompts: u64
+    pub sent: u64
+    pub generated: u64
+    pub messages: Vec<core.Message>
+    pub context: u64 = 0u64
+}
+
+pub struct JobRow {
+    pub id: u64
+    pub command: str
+    pub state: str
+    pub started_ms: u64
+    pub ended_ms: Option<u64> = .None
+    pub output: Vec<str> = []
+    pub log: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum CatalogKind { Extensions, Skills }
+
+pub struct TuiOptions {
+    pub cwd: str = "."
+    pub home: str = ""
+    pub model: str = ""
+    pub endpoint: str = ""
+    pub context_window: u64 = 128_000u64
+    pub thinking_label: str = ""
+    pub thinking_name: Option<str> = .None
+    pub budgets: bool = false
+    pub no_model: bool = false
+    pub history: Vec<str> = []
+    pub session_id: str = ""
+    pub session_path: str = ""
+    pub place: str = ""
+    pub version: str = "0.7.1"
+    pub profile: str = ""
+    pub tagline: str = ""
+    pub face: str = ""
+    pub context: Vec<str> = []
+    pub skills: Vec<str> = []
+    pub extensions: Vec<str> = []
+    pub integrations: str = ""
+    pub viewport_rows: Option<u64> = .None
+    pub viewport_cols: Option<u64> = .None
+    pub can_add_model: bool = false
+    pub fixed_base: str = ""
+    pub fixed_model: str = ""
+    pub can_default: bool = false
+    pub resumed: bool = false
+    pub link_hub: bool = true
+    pub saved: Vec<core.SavedModel> = []
+}
+
+pub enum TuiCommand {
+    Prompt { text: str, images: Vec<core.Image> }
+    Steer { text: str, images: Vec<core.Image> }
+    FollowUp { text: str, images: Vec<core.Image> }
+    Abort
+    UnqueueLast
+    UnqueueAll
+    SendNow
+    Approve { id: str, allow: bool, remember: bool }
+    CompactNow
+    SetThinking { effort: Option<str>, budget: Option<i64> }
+    Fork
+    NewSession { }
+    LoadSession { path: str }
+    HandOver { command: str }
+    Copy { text: str }
+    RefreshPlace
+    RefreshSide
+    UseModel { entry: core.SavedModel }
+    SaveModel { entry: core.SavedModel }
+    RemoveModel { entry: core.SavedModel }
+    DefaultModel { entry: core.SavedModel }
+    DiscoverModels { base_url: str, api_key: str }
+    CatalogChange { kind: CatalogKind, name: str, action: str }
+    ApplyProfile { name: str }
+    ExtensionKey { key: str }
+    ExtensionInterrupt
+    RunExtensionCommand { name: str, args: str }
+    SaveHistory { text: str }
+    PasteImage
+    StopJob { id: u64 }
+    TelegramToken { token: str }
+    TelegramToggle { key: str, on: bool }
+    TelegramDisconnect
+    RequestFiles { dir: str }
+    Quit
+}
+
+struct HeldPrint {
+    kind: BlockKind
+    text: str
+    gap: Option<bool>
+    key: Option<str>
+    tool: Option<ToolView>
+}
+
+struct TranscriptBlock {
+    kind: BlockKind
+    text: str
+    gap: bool
+    key: Option<str>
+    tool: Option<ToolView>
+}
+
+struct PendingCall {
+    id: Option<str>
+    index: Option<u64>
+    name: str
+    args: str
+}
+
+pub struct App {
+    pub cwd: str
+    pub home: str
+    pub model: str
+    pub endpoint: str
+    pub context_window: u64
+    pub no_model: bool
+    pub thinking: ThinkingLevel
+    pub editor: kterm.Editor
+    pub input: kterm.Input
+    pub renderer: kterm.Renderer
+    pub marker: Marker
+    pub menu: Menu
+    pub files: FilePicker
+    pub side: SidePanel
+    pub viewport_rows: Option<u64>
+    pub viewport_cols: Option<u64>
+    pub now_ms: u64
+    pub place: str
+    pub session_id: str
+    pub session_path: str
+    pub ext_status: str
+    pub backend: Option<BackendStats>
+    pub jobs_running: u64
+    pub job_rows: Vec<JobRow>
+    pub ext_commands: Vec<ExtCommand>
+    pub profiles: Vec<ProfileRow>
+    pub sessions: Vec<SessionRow>
+    pub history_messages: Vec<core.Message>
+    pub images: kterm.ImageRegistry
+    // run state
+    pub running: bool
+    pub awaiting_first: bool
+    pub thinking_seen: bool
+    pub retrying: bool
+    pub written: bool
+    pub open_block: Option<OpenBlock>
+    pub tool: Option<ToolView>
+    pub calls: Vec<PendingCall>
+    pub queued: Vec<QueuedView>
+    pub approval: Option<ApprovalView>
+    pub compacting: Option<CompactProgress>
+    pub expanded: Vec<str>
+    pub tokens: Tokens
+    pub cost: f64
+    pub glow: RuleGlowState
+    // scrollback
+    pub printed_any: bool
+    pub held: bool
+    pub held_prints: Vec<HeldPrint>
+    pub transcript: Vec<TranscriptBlock>
+    pub redrawing: bool
+    // terminal reports
+    pub window_px: Option<u64>
+    pub cell_px: Option<u64>
+    pub sixel: bool
+    // models page state
+    pub saved: Vec<core.SavedModel>
+    pub served: Vec<ServedGroup>
+    pub models_loading: bool
+    pub models_can_add: bool
+    pub fixed_base: str
+    pub fixed_model: str
+    pub can_default: bool
+    pub add_label: str
+    pub add_base: str
+    pub add_key: str
+    pub add_host: str
+    pub add_reachable: bool
+    pub add_served: Vec<Served>
+    // catalogs / pages
+    pub catalog_choices: Vec<CatalogEntry>
+    pub catalog_repo: str
+    pub catalog_error: str
+    pub session_page_id: str
+    pub job_window_id: u64
+    pub telegram_on: bool
+    pub telegram_notify: bool
+    pub telegram_prompts: bool
+    pub telegram_approvals: bool
+    pub telegram_paired: bool
+    pub telegram_token_pending: bool
+    pub startup_panel_text: str
+    pub startup_gap: bool
+    pub startup_stale: bool
+    // outputs and effects
+    pub writes: Vec<str>
+    pub commands: Vec<TuiCommand>
+    pub quit: bool
+    pub last_mouse_menu: bool
+    pub files_requested: str
+}
+
+fn default_editor(history: Vec<str>) -> kterm.Editor {
+    kterm.Editor.from_options(kterm.EditorOptions { history: history.clone(), max_history: 200u64 })
+}
+
+pub fn App.new(move opts: TuiOptions) -> App {
+    let app: App = App {
+        cwd: opts.cwd,
+        home: opts.home,
+        model: opts.model,
+        endpoint: opts.endpoint,
+        context_window: opts.context_window,
+        no_model: opts.no_model,
+        thinking: ThinkingLevel.new(opts.thinking_label, opts.thinking_name, opts.budgets),
+        editor: default_editor(opts.history),
+        input: kterm.Input.new(),
+        renderer: kterm.Renderer.with_size(opts.viewport_cols ?? 80u64, (opts.viewport_rows ?? 23u64) + 1u64),
+        marker: Marker.new(),
+        menu: Menu.new(),
+        files: FilePicker.new(),
+        side: SidePanel.new(),
+        viewport_rows: opts.viewport_rows,
+        viewport_cols: opts.viewport_cols,
+        now_ms: 0u64,
+        place: opts.place,
+        session_id: opts.session_id,
+        session_path: opts.session_path,
+        ext_status: "",
+        backend: .None,
+        jobs_running: 0u64,
+        job_rows: [],
+        ext_commands: [],
+        profiles: [],
+        sessions: [],
+        history_messages: [],
+        images: kterm.ImageRegistry.new(),
+        running: false,
+        awaiting_first: false,
+        thinking_seen: false,
+        retrying: false,
+        written: false,
+        open_block: .None,
+        tool: .None,
+        calls: [],
+        queued: [],
+        approval: .None,
+        compacting: .None,
+        expanded: [],
+        tokens: Tokens {},
+        cost: 0.0,
+        glow: RuleGlowState.new(),
+        printed_any: false,
+        held: false,
+        held_prints: [],
+        transcript: [],
+        redrawing: false,
+        window_px: .None,
+        cell_px: .None,
+        sixel: false,
+        saved: opts.saved.clone(),
+        served: [],
+        models_loading: false,
+        models_can_add: opts.can_add_model,
+        fixed_base: opts.fixed_base,
+        fixed_model: opts.fixed_model,
+        can_default: opts.can_default,
+        add_label: "",
+        add_base: "",
+        add_key: "",
+        add_host: "",
+        add_reachable: false,
+        add_served: [],
+        catalog_choices: [],
+        catalog_repo: "",
+        catalog_error: "",
+        session_page_id: "",
+        job_window_id: 0u64,
+        telegram_on: false,
+        telegram_notify: true,
+        telegram_prompts: true,
+        telegram_approvals: true,
+        telegram_paired: false,
+        telegram_token_pending: false,
+        startup_panel_text: "",
+        startup_gap: false,
+        startup_stale: false,
+        writes: [],
+        commands: [],
+        quit: false,
+        last_mouse_menu: false,
+        files_requested: "",
+    }
+    let startup: StartupParts = StartupParts {
+        version: opts.version.clone(),
+        profile: opts.profile.clone(),
+        tagline: opts.tagline.clone(),
+        face: opts.face.clone(),
+        context: opts.context.clone(),
+        skills: opts.skills.clone(),
+        extensions: opts.extensions.clone(),
+        integrations: opts.integrations.clone(),
+    }
+    app.startup_panel_text = startup_panel(startup)
+    app
+}
+
+pub fn App.take_writes(mut a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..a.writes.len() { out.push(a.writes[i].clone()) }
+    a.writes = []
+    out
+}
+
+pub fn App.all_writes(a: App) -> str { std.text.join(a.writes.clone(), "") }
+
+pub fn App.take_commands(mut a: App) -> Vec<TuiCommand> {
+    let out: Vec<TuiCommand> = []
+    for i in 0..a.commands.len() { out.push(a.commands[i].clone()) }
+    a.commands = []
+    out
+}
+
+pub fn App.editor_text(a: App) -> str { a.editor.text.clone() }
+
+pub fn App.marker_text(mut a: App) -> str { a.marker.current_text(a.now_ms) }
+
+pub fn App.print_width(a: App) -> u64 {
+    let cols: u64 = match a.viewport_cols { .Some(c) => c, .None => 80u64 }
+    match a.side.column(.Some(cols)) {
+        .Some(col) => if cols > col.width + 4u64 { cols - col.width - 4u64 } else { 1u64 },
+        .None => if cols > 2u64 { cols - 2u64 } else { 1u64 },
+    }
+}
+
+pub fn App.side_on(a: App) -> bool {
+    match a.viewport_cols {
+        .Some(cols) => a.side.visible(.Some(cols)),
+        .None => false,
+    }
+}
+
+pub fn App.status_line(a: App) -> str {
+    let model_name_text: str = if a.no_model { "no model yet" } else { a.model.clone() }
+    format_status_line(a.running, model_name_text, a.tokens, a.context_window, a.cost, a.backend)
+}
+
+pub fn App.sync_renderer(mut a: App) {
+    let state: kterm.RenderState = a.render_state()
+    a.renderer.update(state)
+}
+
+pub fn App.render_state(mut a: App) -> kterm.RenderState {
+    let cols: Option<u64> = a.viewport_cols
+    let col_opt: Option<SideColumn> = match cols { .Some(_) => a.side.column(cols), .None => .None }
+    let tail_cols: Option<u64> = match col_opt {
+        .Some(c) => match cols { .Some(v) => .Some(if v > c.width + 2u64 { v - c.width - 2u64 } else { 1u64 }), .None => .None },
+        .None => cols,
+    }
+    let reg: Region = a.region_view(tail_cols)
+    match col_opt {
+        .None => kterm.RenderState { lines: reg.lines, row: reg.row, col: reg.col, side: .None },
+        .Some(c) => {
+            let vcols: u64 = match cols { .Some(v) => v, .None => 80u64 };
+            let side_col: u64 = if vcols > c.width { vcols - c.width } else { 1u64 };
+            let height: u64 = match a.viewport_rows { .Some(r) => r + 1u64, .None => 24u64 };
+            let rows: Vec<str> = a.side.rows_for(c.width, height);
+            let text_cols: u64 = if tail_cols is .Some(tc) { if tc > 2u64 { tc - 2u64 } else { 1u64 } } else { 1u64 };
+            let spec: kterm.SideSpec = kterm.SideSpec { col: side_col, upper: reg.upper, rows, key: c.key, text: text_cols }
+            kterm.RenderState { lines: reg.lines, row: reg.row, col: reg.col, side: .Some(spec) }
+        },
+    }
+}
+
+pub fn App.region_view(mut a: App, tail_cols: Option<u64>) -> Region {
+    let cols: u64 = match a.viewport_cols { .Some(c) => c, .None => 80u64 }
+    let editor_width: u64 = if cols > 3u64 { cols - 3u64 } else { 1u64 }
+    let view: kterm.EditorView = a.editor.view_wrapped(editor_width)
+    let (marker_text, marker_tone) = match a.compacting {
+        .Some(progress) => (compacting_note(progress, a.now_ms), MarkerTone.Info),
+        .None => (a.marker.peek_text(a.now_ms), a.marker.peek_tone(a.now_ms)),
+    }
+    let mut_tools: Vec<ToolLine> = []
+    match a.tool {
+        .Some(t) => mut_tools.push(ToolLine { name: t.name.clone(), args: t.args.clone(), live: true }),
+        .None => (),
+    }
+    let last_call: i64 = a.calls.len().to_i64() - 1i64
+    for i in 0..a.calls.len() {
+        let c: PendingCall = a.calls[i].clone()
+        let live: bool = a.tool is .None && if a.written { i == 0u64 } else { i.to_i64() == last_call }
+        mut_tools.push(ToolLine { name: c.name.clone(), args: c.args.clone(), live })
+    }
+    let pulse: Option<f64> = if a.tool is .Some(_) || a.calls.len() > 0u64 { .Some(pulse_level(a.now_ms)) } else { .None }
+    let approval_rows_list: Vec<str> = match a.approval {
+        .Some(v) => approval_rows(v.clone()),
+        .None => [],
+    }
+    let jobs: str = if a.jobs_running > 0u64 {
+        "⚙ ${a.jobs_running} ${if a.jobs_running == 1u64 { "shell" } else { "shells" }}"
+    } else { "" }
+    let input: RegionInput = RegionInput {
+        open: a.open_block.clone(),
+        tools: mut_tools,
+        tool_gap: a.printed_any,
+        pulse,
+        marker: marker_text,
+        marker_alert: a.compacting is .None && marker_tone is .Alert,
+        marker_cream: a.compacting is .Some(_) || marker_tone is .Info,
+        queued: a.queued.clone(),
+        approval: approval_rows_list,
+        has_approval: a.approval is .Some(_),
+        editor_lines: view.lines,
+        editor_row: view.row,
+        editor_col: view.col,
+        status: a.status_line(),
+        place: a.place.clone(),
+        thinking: a.thinking.label.clone(),
+        jobs,
+        extension: a.ext_status.clone(),
+        rule_glow: a.glow.frame(a.now_ms),
+        menu: a.slash_rows(),
+        tail_cols,
+        viewport_rows: a.viewport_rows,
+        viewport_cols: a.viewport_cols,
+    }
+    live_region(input)
+}
+
+pub fn App.render(mut a: App) {
+    if a.held { return }
+    let state: kterm.RenderState = a.render_state()
+    a.renderer.update(state)
+    if a.now_ms == 0u64 {
+        a.writes.push(a.renderer.flush())
+    } else {
+        match a.renderer.frame(a.now_ms) {
+            .Some(bytes) => a.writes.push(bytes),
+            .None => (),
+        }
+    }
+    let showing: bool = a.slash_showing()
+    if showing != a.last_mouse_menu {
+        a.last_mouse_menu = showing
+        a.writes.push("\u{1b}[?1003h\u{1b}[?1006h")
+    }
+}
+
+pub fn App.set_now(mut a: App, now_ms: u64) {
+    a.now_ms = now_ms
+}
+
+pub fn App.tick(mut a: App, now_ms: u64) {
+    a.now_ms = now_ms
+    a.render()
+}
+
+pub fn App.resize(mut a: App, cols: u64, rows: u64) {
+    a.viewport_cols = .Some(cols)
+    let r: u64 = if rows > 1u64 { rows - 1u64 } else { 1u64 }
+    a.viewport_rows = .Some(if r > 2u64 { r } else { 2u64 })
+    a.side.resized()
+    a.renderer.columns = cols
+    a.renderer.rows = rows
+    let state: kterm.RenderState = a.render_state()
+    a.renderer.update(state)
+    a.writes.push(a.renderer.flush())
+}
+
+pub fn App.set_place(mut a: App, place: str) {
+    a.place = place.clone()
+    a.render()
+}
+
+pub fn App.set_backend_stats(mut a: App, stats: Option<BackendStats>) {
+    let same: bool = match (stats, a.backend) {
+        (.None, .None) => true,
+        (.Some(s), .Some(b)) => match (s.tok_s, b.tok_s) {
+            (.Some(x), .Some(y)) => x == y && s.live == b.live,
+            (.None, .None) => s.live == b.live,
+            _ => false,
+        },
+        _ => false,
+    }
+    if same { return }
+    a.backend = stats
+    a.render()
+}
+
+pub fn App.extension_status(mut a: App, text: str) {
+    if a.ext_status == text { return }
+    a.ext_status = text.clone()
+    a.render()
+}
+
+pub fn App.intro(mut a: App, text: str, gap: bool) {
+    a.startup_panel_text = text.clone()
+    a.startup_gap = gap
+    a.startup_stale = false
+    print_block(mut a, .System, format_block(.System, text, .Some(a.print_width())), .Some(gap), .Some("capabilities"))
+}
+
+pub fn App.print_block(mut a: App, kind: BlockKind, text: str, gap: Option<bool>, key: Option<str>) {
+    a.print_block_ex(kind, text, gap, key, .None)
+}
+
+pub fn App.print_block_ex(mut a: App, kind: BlockKind, text: str, gap: Option<bool>, key: Option<str>, tool: Option<ToolView>) {
+    if text == "" { return }
+    let spaced: bool = match gap { .Some(g) => g, .None => a.printed_any }
+    if !a.redrawing {
+        a.transcript.push(TranscriptBlock { kind, text: text.clone(), gap: spaced, key: key.clone(), tool: tool.clone() })
+    }
+    if a.held {
+        a.held_prints.push(HeldPrint { kind, text: text.clone(), gap, key: key.clone(), tool: tool.clone() })
+        return
+    }
+    a.print_block_now(kind, text, gap, key)
+}
+
+pub fn App.print_block_now(mut a: App, kind: BlockKind, text: str, gap: Option<bool>, key: Option<str>) {
+    let spaced: bool = match gap { .Some(g) => g, .None => a.printed_any }
+    let mut_body: str = ""
+    if spaced { mut_body.push("\n") }
+    mut_body.push(text)
+    a.sync_renderer()
+    let out: str = a.renderer.print_above(mut_body, key, kterm.SourceKind.None)
+    if out != "" { a.writes.push(out) }
+    a.printed_any = true
+}
+
+pub fn App.print_image_now(mut a: App, image: core.Image, gap: Option<bool>) {
+    let target: kterm.ImageTarget = a.image_target()
+    let prepared: kterm.PreparedImage = try { kterm.prepare_image(image, target)? } catch {
+        kterm.PngError.Malformed => return,
+        kterm.PngError.Unsupported => return,
+    }
+    let spaced: bool = match gap { .Some(g) => g, .None => a.printed_any }
+    a.sync_renderer()
+    match prepared {
+        .Sixel { escape, rows } => {
+            let out: str = a.renderer.print_image(escape, rows, spaced)
+            if out != "" { a.writes.push(out) }
+        },
+        .Blocks { lines, .. } => {
+            let body: str = std.text.join(lines, "\n")
+            let out: str = a.renderer.print_above(if spaced { "\n${body}".clone() } else { body }, .None, .None)
+            if out != "" { a.writes.push(out) }
+        },
+        .Kitty { escape, rows } => {
+            let out: str = a.renderer.print_image(escape, rows, spaced)
+            if out != "" { a.writes.push(out) }
+        },
+        .Iterm { escape, rows } => {
+            let out: str = a.renderer.print_image(escape, rows, spaced)
+            if out != "" { a.writes.push(out) }
+        },
+    }
+    a.printed_any = true
+}
+
+fn App.image_target(a: App) -> kterm.ImageTarget {
+    let cols: u64 = match a.viewport_cols { .Some(c) => c, .None => 80u64 }
+    let rows: u64 = match a.viewport_rows { .Some(r) => r + 1u64, .None => 24u64 }
+    let cell_width: u64 = match a.cell_px {
+        .Some(w) => w,
+        .None => match a.window_px {
+            .Some(px) => if px / cols > 4u64 { px / cols } else { 4u64 },
+            .None => 10u64,
+        },
+    }
+    let cell_height: u64 = match a.cell_px {
+        .Some(h) => h,
+        .None => match a.window_px {
+            .Some(px) => if px / rows > 6u64 { px / rows } else { 6u64 },
+            .None => 20u64,
+        },
+    }
+    kterm.ImageTarget {
+        cols: a.print_width() + 2u64,
+        sixel: a.sixel,
+        cell_width,
+        cell_height,
+        kitty: false,
+        iterm: false,
+    }
+}
+
+pub fn App.append_stream(mut a: App, kind: BlockKind, delta: str) needs { render.FenceHooks } {
+    match a.open_block {
+        .Some(open) if open.kind != kind => a.close_block(),
+        _ => (),
+    }
+    let whitespace: bool = std.text.trim(delta) == ""
+    if a.open_block is .None && whitespace { return }
+    if a.open_block is .None {
+        a.open_block = .Some(OpenBlock { kind, text: "", gap: a.printed_any })
+    }
+    match a.open_block.clone() {
+        .Some(open0) => {
+            let open_mut: OpenBlock = open0
+            open_mut.text.push(delta)
+            a.open_block = .Some(open_mut)
+        },
+        .None => (),
+    }
+    a.spill_open()
+}
+
+pub fn App.spill_open(mut a: App) needs { render.FenceHooks } {
+    let .Some(open) = a.open_block.clone() else { return }
+    let cols: Option<u64> = match a.viewport_cols {
+        .Some(c) => match a.side.column(.Some(c)) {
+            .Some(col) => .Some(if c > col.width + 2u64 { c - col.width - 2u64 } else { 1u64 }),
+            .None => .Some(c),
+        },
+        .None => .None,
+    }
+    match split_stable(open.text.clone(), cols, STREAM_ROWS) {
+        .None => (),
+        .Some(split) => {
+            let chunk: str = format_block_ext(open.kind, split.commit.clone(), .Some(a.print_width()))
+            let gap: bool = open.gap
+            a.open_block = .Some(OpenBlock { kind: open.kind, text: split.rest.clone(), gap: split.gap })
+            if chunk != "" { a.print_block(open.kind, chunk, .Some(gap), .None) }
+        },
+    }
+}
+
+pub fn App.close_block(mut a: App) needs { render.FenceHooks } {
+    let .Some(open) = a.open_block.clone() else { return }
+    a.open_block = .None
+    let text: str = format_block_ext(open.kind, open.text.clone(), .Some(a.print_width()))
+    if text != "" { a.print_block(open.kind, text, .Some(open.gap), .None) }
+}
+
+pub fn App.echo_user(mut a: App, text: str) needs { render.FenceHooks } {
+    a.close_block()
+    if text.starts_with("[kinoko] ") {
+        let rest_text: str = text[9u64..text.len].clone()
+        let first: str = rest_text.split("\n")[0].clone()
+        let note: str = "⚙ ${first}"
+        let formatted: str = format_block(.System, note, .Some(a.print_width()))
+        a.print_block(.System, formatted, .None, .None)
+        a.history_messages.push(core.Message { id: "user-note", role: .User, content: text.clone() })
+    } else {
+        a.print_block(.User, format_block(.User, text.clone(), .None), .None, .None)
+        a.history_messages.push(core.Message { id: "user-echo", role: .User, content: text.clone() })
+    }
+    a.render()
+}
+
+pub fn App.run_started(mut a: App) {
+    if !a.running { a.awaiting_first = true }
+    a.running = true
+}
+
+pub fn App.take_back(mut a: App, texts: Vec<str>) {
+    if texts.len() == 0u64 { return }
+    let current: str = std.text.trim(a.editor.text.clone())
+    let back: str = std.text.join(texts, "\n")
+    let next: str = if current == "" { back } else { "${back}\n${current}" }
+    a.editor.set_text(next, next.len)
+    a.render()
+}
+
+pub fn App.tool_lines(a: App) -> Vec<ToolLine> {
+    let mut_list: Vec<ToolLine> = []
+    match a.tool {
+        .Some(t) => mut_list.push(ToolLine { name: t.name.clone(), args: t.args.clone(), live: true }),
+        .None => (),
+    }
+    let last: u64 = if a.calls.len() > 0u64 { a.calls.len() - 1u64 } else { 0u64 }
+    for i in 0..a.calls.len() {
+        let c: PendingCall = a.calls[i].clone()
+        let live: bool = a.tool is .None && if a.written { i == 0u64 } else { i == last }
+        mut_list.push(ToolLine { name: c.name.clone(), args: c.args.clone(), live })
+    }
+    mut_list
+}
+
+fn App.full_for(a: App, id: str) -> bool {
+    a.expanded.contains(id.clone())
+}
+
+pub fn App.toggle_tool(mut a: App, id: str) {
+    if a.full_for(id.clone()) {
+        let next: Vec<str> = []
+        for x in a.expanded.clone() { if x != id { next.push(x.clone()) } }
+        a.expanded = move next
+    } else {
+        a.expanded.push(id.clone())
+    }
+    a.redraw_transcript()
+}
+
+fn App.redraw_transcript(mut a: App) {
+    a.sync_renderer()
+    a.writes.push(a.renderer.clear())
+    a.printed_any = false
+    a.redrawing = true
+    let entries: Vec<TranscriptBlock> = a.transcript.clone()
+    for e in entries {
+        let text: str = match e.tool {
+            .Some(tool) => {
+                let full: bool = match tool.id { .Some(id) => a.full_for(id.clone()), .None => false }
+                tool_block(tool, full, a.print_width() + 2u64)
+            },
+            .None => e.text.clone(),
+        }
+        a.print_block_now(e.kind, text, .Some(e.gap), e.key.clone())
+    }
+    a.redrawing = false
+    a.render()
+}
+
+fn App.refresh_side(mut a: App) {
+    if a.menu.page is .Some(_) || a.running || true {
+        a.commands.push(TuiCommand.RefreshSide)
+    }
+}
+
+pub fn App.set_side_changes(mut a: App, changes: Option<Vec<FileChange>>, head: Option<str>) {
+    a.side.changes = changes.clone()
+    a.side.head = head.clone()
+    a.render()
+}
+
+pub fn App.count_messages(mut a: App, messages: Vec<core.Message>) {
+    // last usage is context; totals sum all
+    let i: u64 = messages.len()
+    while i > 0u64 {
+        i -= 1u64
+        match messages[i].usage {
+            .Some(u) => { a.tokens.context = u.input + u.output; break }
+            .None => (),
+        }
+    }
+    for m in messages {
+        match m.usage {
+            .Some(u) => {
+                a.tokens.input += u.input
+                a.tokens.cache_read += u.cache_read ?? 0u64
+                a.tokens.output += u.output
+            },
+            .None => (),
+        }
+    }
+}
+
+pub fn App.replay(mut a: App, messages: Vec<core.Message>, note: str) needs { render.FenceHooks } {
+    if note != "" { a.print_block(.System, note.clone(), .None, .None) }
+    let blocks: Vec<ReplayBlock> = replay_blocks(messages.clone(), a.print_width() + 2u64, a.expanded.clone())
+    let mut_img_count: u64 = 0u64
+    for b in blocks {
+        a.print_block_ex(b.kind, b.text.clone(), .None, b.key.clone(), b.tool.clone())
+        if b.images.len() > 0u64 {
+            for img in b.images {
+                a.print_image_now(img, .None)
+                mut_img_count += 1u64
+            }
+        }
+    }
+    for m in messages.clone() { mut_img_count += m.images.len() }
+    a.images.start_after(mut_img_count)
+    a.side.history(messages.clone())
+    a.count_messages(messages.clone())
+    a.history_messages = messages.clone()
+    a.render()
+}
+
+pub fn App.no_model_hint(mut a: App) {
+    if a.no_model {
+        let hint: str = "No model set up yet. Open /models and pick \"+ add provider\":\n  a local server (llama.cpp, Ollama, LM Studio: its URL, no key), or an API (its URL and key).\nkinoko lists what it serves; the one you pick is kept for the next start."
+        a.print_block(.System, hint, .None, .None)
+    }
+    a.render()
+}
+
+pub fn App.check_model(mut a: App, served: Vec<str>) {
+    if a.no_model || served.len() == 0u64 { return }
+    let host: str = if a.endpoint == "" { "the engine" } else { host_of(a.endpoint.clone()) }
+    match mismatch_note(a.model.clone(), served, host) {
+        .None => (),
+        .Some(note) => {
+            let block: str = "${render.ANSI_CREAM}${format_block(.System, note, .Some(a.print_width()))}${render.ANSI_RESET}"
+            a.print_block(.System, block, .None, .None)
+            a.render()
+        },
+    }
+}
+
+pub fn App.on_event(mut a: App, e: core.AgentEvent) needs { render.FenceHooks } {
+    match e {
+        .RunStart { prompt } => {
+            if !a.running {
+                a.running = true
+                a.awaiting_first = true
+                a.marker.clear()
+                a.echo_user(prompt)
+            }
+        },
+        .MessageDelta { delta } => {
+            a.awaiting_first = false
+            a.glow.stop(a.now_ms)
+            a.append_stream(.Assistant, delta)
+        },
+        .ThinkingDelta { delta } => {
+            a.awaiting_first = false
+            a.glow.stop(a.now_ms)
+            a.thinking_seen = true
+            a.append_stream(.Thinking, delta)
+        },
+        .RequestStart { .. } => {
+            a.calls = []
+            a.written = false
+            if a.awaiting_first {
+                a.glow.start(a.now_ms)
+                a.render()
+            }
+        },
+        .ToolPending { name, args, index } => {
+            a.awaiting_first = false
+            a.glow.stop(a.now_ms)
+            a.close_block()
+            let summary: str = match args {
+                .Some(m) => summary_from_pending(name.clone(), m.clone()),
+                .None => "",
+            }
+            let mut_same: bool = false
+            let want_index: Option<u64> = index
+            for i in 0..a.calls.len() {
+                if a.calls[i].index == want_index && want_index is .Some(_) {
+                    a.calls[i].name = name.clone()
+                    if summary != "" { a.calls[i].args = summary.clone() }
+                    mut_same = true
+                    break
+                }
+            }
+            if !mut_same {
+                a.calls.push(PendingCall { id: .None, index: want_index, name: name.clone(), args: summary.clone() })
+            }
+            a.render()
+        },
+        .ToolStart { call } => {
+            a.close_block()
+            let mut_removed: bool = false
+            let mut_new: Vec<PendingCall> = []
+            for i in 0..a.calls.len() {
+                if !mut_removed && a.calls[i].id is .Some(id) && id == call.id { mut_removed = true; continue }
+                mut_new.push(a.calls[i].clone())
+            }
+            if !mut_removed && mut_new.len() > 0u64 { mut_new = mut_new.slice(1u64, mut_new.len()) }
+            a.calls = mut_new
+            a.side.tool_call(call.clone())
+            a.tool = .Some(ToolView {
+                id: .Some(call.id.clone()),
+                name: call.name.clone(),
+                args: tool_summary(call.name.clone(), call.args.clone(), true),
+                output: "",
+                aborted: false,
+                diff: .None,
+                code: .None,
+                images: [],
+            })
+            a.render()
+        },
+        .Gate { .. } => (),
+        .ToolOutput { output, diff, code, images, .. } => {
+            match a.tool.clone() {
+                .Some(t0) => {
+                    let mut_t: ToolView = t0
+                    mut_t.output = output.clone()
+                    mut_t.aborted = output == ABORTED
+                    match diff { .Some(d) => mut_t.diff = .Some(d.clone()), .None => () }
+                    match code { .Some(c) => mut_t.code = .Some(c.clone()), .None => () }
+                    if images.len() > 0u64 { mut_t.images = images.clone() }
+                    a.tool = .Some(mut_t)
+                },
+                .None => (),
+            }
+        },
+        .ToolEnd { .. } => {
+            a.print_tool()
+            a.commands.push(TuiCommand.RefreshPlace)
+            a.refresh_side()
+        },
+        .MessageEnd { message } => {
+            a.finish_message(message)
+        },
+        .Appended { .. } => (),
+        .Guard { .. } => (),
+        .QueueChange { steer, follow_up } => {
+            let mut_q: Vec<QueuedView> = []
+            for s in steer { mut_q.push(QueuedView { kind: .Steer, text: s.clone() }) }
+            for f in follow_up { mut_q.push(QueuedView { kind: .FollowUp, text: f.clone() }) }
+            a.queued = mut_q
+            a.render()
+        },
+        .Delivered { text } => {
+            a.echo_user(text)
+        },
+        .Compacting { phase, done, total } => {
+            let prev_total: Option<u64> = match a.compacting {
+                .Some(p) => p.total,
+                .None => .None,
+            }
+            let mut_phase: CompactPhase = if phase is .Writing { .Writing } else { .Reading }
+            a.compacting = .Some(CompactProgress { phase: mut_phase, done, total: match total { .Some(v) => .Some(v), .None => prev_total } })
+            a.render()
+        },
+        .Compacted { keep } => {
+            a.compacting = .None
+            if keep >= 0i64 {
+                let k: u64 = keep.to_u64()
+                let word: str = if k == 1u64 { "message" } else { "messages" }
+                a.marker.inform("compacted · ${k} ${word} kept as they were", .Some(10_000u64), a.now_ms)
+            }
+            a.render()
+        },
+        .Retry { attempt, of, in_ms, error } => {
+            a.close_block()
+            a.calls = []
+            a.thinking_seen = false
+            a.awaiting_first = false
+            a.glow.stop(a.now_ms)
+            let secs: u64 = (in_ms.to_f64() / 1000.0).to_u64()
+            a.marker.warn("${error} · retry ${attempt}/${of} in ${secs}s")
+            a.retrying = true
+            a.render()
+        },
+        .FirstToken { .. } => {
+            if a.retrying { a.marker.clear() }
+            a.retrying = false
+            a.awaiting_first = false
+            a.glow.stop(a.now_ms)
+            a.render()
+        },
+        .ApprovalRequest { id, call, reason } => {
+            a.approval = .Some(ApprovalView { id: id.clone(), call: call.clone(), reason: reason.clone() })
+            a.render()
+        },
+        .ApprovalEnd { id, allow, by } => {
+            match a.approval {
+                .Some(v) if v.id == id => a.approval = .None,
+                _ => (),
+            }
+            let note: str = answered_note(allow, by)
+            if note != "" { a.marker.inform(note, .None, a.now_ms) }
+            a.render()
+        },
+        .Jobs { running } => {
+            a.jobs_running = running
+            a.render()
+        },
+        .Model { model } => {
+            a.model = model.clone()
+            a.render()
+        },
+        .Prefill { .. } => (),
+        .RunEnd { reason, dropped, detail } => {
+            let mut_dropped: Option<Vec<str>> = .None
+            match dropped {
+                .Some(list) => mut_dropped = .Some(list.clone()),
+                .None => (),
+            }
+            a.finish_run(reason, mut_dropped, detail)
+        },
+    }
+}
+
+fn pending_arg(args: Map<str, str>, key: str) -> str {
+    match args.lookup(key) {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+}
+
+fn summary_from_pending(name: str, args: Map<str, str>) -> str {
+    let mut_main: str = ""
+    if name == "read" || name == "write" || name == "edit" { mut_main = pending_arg(args.clone(), "path") }
+    else if name == "bash" {
+        let c: str = pending_arg(args.clone(), "command")
+        let cc: str = pending_arg(args.clone(), "cmd")
+        mut_main = if c != "" { c } else { cc }
+    } else if name == "search" {
+        let a: str = pending_arg(args.clone(), "pattern")
+        let b: str = pending_arg(args.clone(), "path")
+        if a != "" && b != "" { mut_main = "${a} in ${b}" } else { mut_main = if a != "" { a } else { b } }
+    } else if name == "web_search" { mut_main = pending_arg(args.clone(), "query") }
+    else if name == "web_fetch" { mut_main = pending_arg(args.clone(), "url") }
+    one_line(mut_main, 100u64)
+}
+
+fn App.finish_message(mut a: App, message: core.Message) needs { render.FenceHooks } {
+    match message.usage {
+        .Some(u) => {
+            a.tokens.context = u.input + u.output
+            a.tokens.input += u.input
+            a.tokens.cache_read += u.cache_read ?? 0u64
+            a.tokens.output += u.output
+            a.cost += u.cost ?? 0.0
+        },
+        .None => (),
+    }
+    a.close_block()
+    if message.role is .Assistant {
+        a.written = true
+        let mut_calls: Vec<PendingCall> = []
+        for tc in message.tool_calls {
+            mut_calls.push(PendingCall { id: .Some(tc.id.clone()), index: .None, name: tc.name.clone(), args: tool_summary(tc.name.clone(), tc.args.clone(), true) })
+        }
+        a.calls = mut_calls
+    }
+    let thinking: str = match message.thinking { .Some(t) => t.clone(), .None => "" }
+    if !a.thinking_seen && std.text.trim(thinking.clone()) != "" {
+        a.print_block(.Thinking, format_block(.Thinking, thinking, .None), .None, .None)
+    }
+    a.thinking_seen = false
+    a.history_messages.push(message.clone())
+    a.render()
+}
+
+fn App.print_tool(mut a: App) needs { render.FenceHooks } {
+    let .Some(tool) = a.tool.clone() else { return }
+    a.close_block()
+    a.tool = .None
+    if tool.name == TODO_TOOL && !tool.aborted && !tool_failed(tool.output.clone()) && a.side_on() { return }
+    let key: Option<str> = match tool.id { .Some(id) => .Some("tool:${id}".clone()), .None => .None }
+    let full: bool = match tool.id { .Some(id) => a.full_for(id.clone()), .None => false }
+    let block: str = tool_block(tool.clone(), full, a.print_width() + 2u64)
+    a.print_block_ex(.Tool, block, .None, key, .Some(tool.clone()))
+    if tool.images.len() > 0u64 {
+        for img in tool.images { a.print_image_now(img.clone(), .None) }
+    }
+}
+
+fn App.finish_run(mut a: App, reason: core.RunReason, dropped: Option<Vec<str>>, detail: Option<str>) needs { render.FenceHooks } {
+    a.commands.push(TuiCommand.RefreshPlace)
+    a.refresh_side()
+    a.running = false
+    a.awaiting_first = false
+    a.glow.stop(a.now_ms)
+    a.calls = []
+    a.queued = []
+    a.close_block()
+    a.thinking_seen = false
+    match dropped {
+        .Some(list) => if list.len() > 0u64 {
+            a.take_back(list.clone())
+            a.marker.alert("Interrupted — your queued messages are back in the editor")
+        } else {
+            a.apply_run_reason(reason, detail)
+        },
+        .None => a.apply_run_reason(reason, detail),
+    }
+    a.render()
+}
+
+fn App.apply_run_reason(mut a: App, reason: core.RunReason, detail: Option<str>) {
+    if reason is .Aborted {
+        a.marker.alert("Interrupted")
+    } else if reason is .Error {
+        let why: str = match detail { .Some(d) => d, .None => "unknown error" }
+        let block: str = error_block(why.clone(), a.print_width())
+        a.print_block(.Tool, block, .None, .None)
+        a.marker.warn("Stopped — error")
+    } else if reason is .Limit {
+        let d: str = match detail { .Some(v) => v, .None => "limit" }
+        a.marker.warn("Stopped — ${d}")
+    }
+}
+
+pub fn App.set_messages(mut a: App, messages: Vec<core.Message>) {
+    a.history_messages = messages.clone()
+}
+
+pub fn App.set_extension_commands(mut a: App, list: Vec<ExtCommand>) { a.ext_commands = list.clone() }
+pub fn App.set_profiles(mut a: App, list: Vec<ProfileRow>) { a.profiles = list.clone() }
+pub fn App.set_sessions(mut a: App, list: Vec<SessionRow>) { a.sessions = list.clone() }
+pub fn App.set_jobs(mut a: App, list: Vec<JobRow>, running: u64) { a.job_rows = list.clone(); a.jobs_running = running; a.render() }
+pub fn App.set_saved_models(mut a: App, list: Vec<core.SavedModel>) { a.saved = list.clone() }
+pub fn App.set_served(mut a: App, list: Vec<ServedGroup>) { a.served = list.clone() }
+pub fn App.set_model_in_use(mut a: App, model: str, endpoint: str, context_window: Option<u64>) {
+    a.model = model.clone()
+    a.no_model = false
+    if endpoint != "" && endpoint != a.endpoint {
+        a.endpoint = endpoint.clone()
+        a.set_backend_stats(.None)
+    }
+    match context_window { .Some(w) => a.context_window = w, .None => () }
+    a.render()
+}
+
+pub fn App.set_catalog(mut a: App, kind: CatalogKind, repo: str, entries: Vec<CatalogEntry>, error: str) {
+    a.catalog_repo = repo.clone()
+    a.catalog_choices = entries.clone()
+    a.catalog_error = error.clone()
+    match a.menu.page {
+        .Some(page) if page.action is .CatalogExtensions || page.action is .CatalogSkills => {
+            let title: str = if kind is .Skills { "Skills" } else { "Extensions" }
+            let action: PageAction = if kind is .Skills { .CatalogSkills } else { .CatalogExtensions }
+            let next: MenuPage = catalog_page(title, a.catalog_repo.clone(), a.catalog_choices.clone(), a.catalog_error.clone(), action)
+            a.menu.swap(page.title.clone(), next)
+        },
+        _ => (),
+    }
+    a.render()
+}
+
+pub fn App.set_discovered_models(mut a: App, base_url: str, served: Vec<Served>, reachable: bool) {
+    a.add_base = base_url.clone()
+    a.add_host = host_of(base_url)
+    a.add_reachable = reachable
+    a.add_served = served.clone()
+    let host: str = a.add_host.clone()
+    match a.menu.page {
+        .Some(page) if page.action is .AddProviderServed => {
+            let next: MenuPage = if served.len() > 0u64 { served_page(host, served) } else { name_page(host, true) }
+            a.menu.refresh(page.title.clone(), next)
+        },
+        _ => (),
+    }
+    a.render()
+}
+
+pub fn App.set_extension_answer(mut a: App, name: str, answer: str) {
+    a.print_block(.System, answer, .None, .None)
+    a.render()
+}
+
+pub fn App.finish_shell(mut a: App, code: i32) {
+    a.writes.push(a.renderer.resume())
+    a.held = false
+    let held: Vec<HeldPrint> = std.mem.take(mut a.held_prints)
+    for h in held { a.print_block_now(h.kind, h.text, h.gap, h.key) }
+    a.last_mouse_menu = false
+    a.writes.push("\u{1b}[?1003h\u{1b}[?1006h")
+    if code != 0i32 {
+        a.marker.warn("the shell exited with ${code}")
+    }
+    a.render()
+}
+
+pub fn App.finish_sql(a: App) -> i32 { 0i32 }
+
+pub fn App.locate(mut a: App) {
+    a.writes.push(a.renderer.request_position())
+}
+
+pub fn App.set_session_info(mut a: App, id: str, path: str) {
+    a.session_id = id.clone()
+    a.session_path = path.clone()
+}
+
+pub fn App.set_startup_panel(mut a: App, text: str) {
+    a.startup_panel_text = text.clone()
+    a.startup_stale = true
+}
+
+pub fn App.capabilities_refresh(mut a: App, fresh: str) {
+    match a.menu.page {
+        .Some(_) => {
+            a.startup_stale = true
+            return
+        },
+        .None => (),
+    }
+    let text: str = with_capabilities(a.startup_panel_text.clone(), fresh.clone())
+    if text == a.startup_panel_text { return }
+    a.startup_panel_text = text.clone()
+    let printed: str = format_block(.System, text.clone(), .Some(a.print_width()))
+    let body: str = if a.startup_gap { "\n${printed}" } else { printed }
+    a.sync_renderer()
+    match a.renderer.rewrite("capabilities", body, kterm.SourceKind.None) {
+        .Some(out) => a.writes.push(out),
+        .None => a.startup_stale = true,
+    }
+    a.render()
+}
+
+pub fn App.on_fork_note(mut a: App, note: str) {
+    a.print_block(.System, note, .None, .None)
+    a.render()
+}
+
+pub fn App.on_profile_note(mut a: App, name: str, note: str) {
+    for i in 0..a.profiles.len() {
+        let mut_p: ProfileRow = a.profiles[i].clone()
+        mut_p.current = mut_p.name == name
+        a.profiles[i] = mut_p
+    }
+    if note != "" { a.marker.inform(note, .None, a.now_ms) }
+    a.render()
+}
+
+pub fn App.on_compact_result(mut a: App, ok: bool) {
+    if !ok { a.marker.warn("nothing to compact yet") }
+    a.render()
+}
+
+pub fn App.on_session_started(mut a: App, info: HostSession) {
+    a.session_id = info.session_id.clone()
+    a.session_path = info.session_path.clone()
+    a.running = false
+    a.tokens = Tokens {}
+    a.cost = 0.0
+    a.queued = []
+    a.expanded = []
+    a.history_messages = []
+    a.glow.reset()
+    a.clear_screen()
+    if info.intro != "" { a.intro(info.intro, false) }
+    a.marker.inform("new session: the model starts with no history", .None, a.now_ms)
+    a.render()
+}
+
+pub fn App.on_session_resumed(mut a: App, info: HostSession) needs { render.FenceHooks } {
+    a.session_id = info.session_id.clone()
+    a.session_path = info.session_path.clone()
+    a.running = false
+    a.tokens = Tokens {}
+    a.cost = 0.0
+    a.queued = []
+    a.expanded = []
+    a.glow.reset()
+    a.clear_screen()
+    if info.intro != "" { a.intro(info.intro, false) }
+    if info.session_id != "" {
+        a.replay(info.messages.clone(), "resumed session ${info.session_id}")
+    }
+    a.marker.inform("resumed: the model has that conversation again", .None, a.now_ms)
+    a.render()
+}

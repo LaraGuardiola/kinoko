@@ -1,0 +1,227 @@
+namespace integrations.certs
+
+const NOW_NS: i64 = 1_791_799_200i64 * 1_000_000_000i64
+
+priv fn test_now() -> std.time.Timestamp {
+    std.time.Timestamp { ns: NOW_NS }
+}
+
+test "new identity produces a valid chain, leaf SAN and 20-year validity" {
+    provide { std.sys.Random.Live } {
+        let id: Identity = new_identity("kinoko", "localhost", test_now())?
+        assert id.fingerprint.len() == 43u64
+        assert id.cert_pem.starts_with("-----BEGIN CERTIFICATE-----")
+        assert id.key_pem.starts_with("-----BEGIN PRIVATE KEY-----")
+        assert id.root_pem.starts_with("-----BEGIN CERTIFICATE-----")
+        let leaf: Vec<u8> = match leaf_der(id.clone()) { .Some(d) => d, .None => { assert false; return } }
+        let cert = tls.Cert.parse(leaf.view_of())?
+        assert cert.not_before <= test_now().ns / 1_000_000_000i64
+        assert cert.not_after > test_now().ns / 1_000_000_000i64
+        // at least ~19.9 years (20 years plus leap days)
+        assert cert.not_after - cert.not_before >= 631_000_000i64
+        // Reload as a TLS server identity and construct TlsServer (consumes the linear key).
+        let server: tls.TlsServer = tls_server(id.clone(), ["localhost"], ["http/1.1"])?
+        server.close()
+    }
+}
+
+test "fingerprint is base64url SHA-256 of the leaf DER and chain verifies against root" {
+    provide { std.sys.Random.Live } {
+        let id: Identity = new_identity("kinoko", "localhost", test_now())?
+        let leaf: Vec<u8> = match leaf_der(id.clone()) { .Some(d) => d, .None => { assert false; return } }
+        let digest: [u8; 32] = std.crypto.sha256(leaf.view_of())
+        assert fingerprint_of_der(leaf.view_of()) == std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
+        let root_bytes: [u8] = id.root_pem
+        let store: tls.TrustStore = tls.TrustStore.from_pem(root_bytes)?
+        assert store.len() == 1u64
+        let name = tls.ServerName.parse("localhost")?
+        let spans: Vec<std.bytes.Span> = [std.bytes.Span { off: 0, len: leaf.len().to_u32() }]
+        let v = tls.verify_server_chain(store, leaf.view_of(), spans, name, test_now())?
+        assert v.chain_len == 1u8
+        // another host is refused
+        let other = tls.ServerName.parse("example.test")?
+        let spans2: Vec<std.bytes.Span> = [std.bytes.Span { off: 0, len: leaf.len().to_u32() }]
+        let refused: bool = try { let _ = tls.verify_server_chain(store, leaf.view_of(), spans2, other, test_now())?; false } catch { tls.CertRejected { .. } => true }
+        assert refused
+    }
+}
+
+test "identity is saved once as 0700/0600 and reloaded with the same fingerprint" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-tls")?
+        defer td.close_quiet()
+        let dir: str = td.join("tls")?
+        let made: Identity = identity_in(dir.clone(), "kinoko", "localhost", test_now())?
+        let dir_st = std.sys.Fs.lstat(dir.clone())?
+        assert (dir_st.mode & 0o777u16) == 0o700u16
+        let key_st = std.sys.Fs.lstat(std.path.join(dir.clone(), "key.pem"))?
+        assert (key_st.mode & 0o777u16) == 0o600u16
+        let cert_st = std.sys.Fs.lstat(std.path.join(dir.clone(), "cert.pem"))?
+        assert (cert_st.mode & 0o777u16) == 0o600u16
+        let again: Identity = identity_in(dir.clone(), "other", "localhost", test_now())?
+        assert again.fingerprint == made.fingerprint
+        assert again.cert_pem == made.cert_pem
+        assert again.key_pem == made.key_pem
+        assert again.root_pem == made.root_pem
+        let loaded: Option<Identity> = load_identity(dir, "localhost")
+        match loaded {
+            .Some(v) => assert v.fingerprint == made.fingerprint,
+            .None => assert false,
+        }
+    }
+}
+
+priv layer HelloApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", 0u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        http.Response.text(200u16, "tls-ok")
+    }
+}
+
+@timeout(ms: 8000)
+test "BoundServer.run_tls serves HTTP/1.1 over TLS 1.3 to ClientFetch trusting our root" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Test,
+        http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: true }),
+        http.Ticker.None,
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.Exchange.FromApp,
+        HelloApp,
+    } {
+        let id: Identity = new_identity("kinoko", "127.0.0.1", test_now())?
+        let root_bytes: [u8] = id.root_pem
+        std.sys.TlsRoots.Test.set_pem(root_bytes)
+        let bound = http.BoundServer.bind(http.ServerConfig { port: 0u16 })?
+        let srv: http.BoundServer = bound.0
+        let handle: http.ServerHandle = bound.1
+        let port: u16 = srv.port()
+        let h_cli: http.ServerHandle = handle.share()
+        defer h_cli.release()
+        defer handle.release()
+        let server_res: Result<tls.TlsServer, tls.ServerConfigError> = try {
+            Result.Ok(tls_server(id.clone(), [], ["http/1.1"])?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let (served, got): (bool, bool) = match server_res {
+            .Err(_) => {
+                srv.close()
+                (false, false)
+            },
+            .Ok(server) => scope {
+                let client = fork {
+                    let got_res: Result<bool, http.ClientError> = try {
+                        let req: http.ClientRequest = http.ClientRequest.get("https://127.0.0.1:$port/")
+                            .with_timeout(http.ClientTimeout { connect_ms: 3000u64, headers_ms: 3000u64, total_ms: 5000u64, idle_ms: 3000u64 })
+                        let resp: http.ClientResponse = http.Client.execute(req)?
+                        let body: str = resp.text()?
+                        Result.Ok(resp.status == 200u16 && body == "tls-ok")
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    let got: bool = match got_res { .Ok(v) => v, .Err(_) => false }
+                    h_cli.shutdown()
+                    got
+                }
+                let served_res: Result<bool, str> = try {
+                    let _ = srv.run_tls(move server)?
+                    Result.Ok(true)
+                } catch {
+                    std.sys.IoError { .. } => Result.Err("io"),
+                    err => Result.Err(std.text.show(err)),
+                }
+                let served: bool = match served_res { .Ok(v) => v, .Err(_) => false }
+                let got: bool = client.join_ok()
+                (served, got)
+            },
+        }
+        assert served
+        assert got
+    }
+}
+
+test "self_signed produces a valid P-256 CA certificate and DER fingerprint" {
+    provide { std.sys.Random.Live } {
+        let made: SelfSigned = self_signed("kinoko", test_now())?
+        assert made.cert.starts_with("-----BEGIN CERTIFICATE-----")
+        assert made.key.starts_with("-----BEGIN PRIVATE KEY-----")
+        assert made.der.len() > 0u64
+        assert made.fingerprint == fingerprint_of_der(made.der.view_of())
+        let cert = tls.Cert.parse(made.der.view_of())?
+        assert cert.ca
+        assert cert.not_before <= test_now().ns / 1_000_000_000i64
+        assert cert.not_after >= cert.not_before + 631_000_000i64
+        // issuer and subject Name bytes are the same for a self-signed certificate
+        let der: [u8] = made.der
+        let i0: u64 = cert.issuer.off.to_u64()
+        let i1: u64 = i0 + cert.issuer.len.to_u64()
+        let s0: u64 = cert.subject.off.to_u64()
+        let s1: u64 = s0 + cert.subject.len.to_u64()
+        assert std.bytes.eq(der[i0..i1], der[s0..s1])
+        let hex: str = fingerprint_hex(made.fingerprint.clone())
+        let digest: [u8; 32] = std.crypto.sha256(made.der.view_of())
+        let expected: str = ""
+        for i in 0..32u64 {
+            if i > 0 { expected.push(":") }
+            std.text.push_hex_u64_upper(mut expected, digest[i].to_u64(), 2u64)
+        }
+        assert hex == expected
+    }
+}
+
+test "lan_addresses_from keeps private IPv4 on physical NICs and drops virtuals/public/IPv6" {
+    let found: Vec<str> = lan_addresses_from([
+        ("lo", ["127.0.0.1", "fe80::1"]),
+        ("wlo1", ["192.168.1.42", "fe80::1"]),
+        ("eno1", ["10.0.0.7"]),
+        ("docker0", ["172.17.0.1"]),
+        ("tailscale0", ["100.64.0.7"]),
+        ("enp5", ["8.8.8.8"]),
+    ])
+    assert found.len() == 2u64
+    assert found[0] == "192.168.1.42"
+    assert found[1] == "10.0.0.7"
+}
+
+test "IP SAN certificates verify for their IP and TlsServer accepts IP names with fallback" {
+    provide { std.sys.Random.Live } {
+        let id: Identity = new_identity("kinoko", "192.168.1.42", test_now())?
+        let leaf: Vec<u8> = match leaf_der(id.clone()) { .Some(d) => d, .None => { assert false; return } }
+        let root_bytes: [u8] = id.root_pem
+        let store: tls.TrustStore = tls.TrustStore.from_pem(root_bytes)?
+        let ip_name = tls.ServerName.parse("192.168.1.42")?
+        let spans: Vec<std.bytes.Span> = [std.bytes.Span { off: 0, len: leaf.len().to_u32() }]
+        let v = tls.verify_server_chain(store, leaf.view_of(), spans, ip_name, test_now())?
+        assert v.chain_len == 1u8
+        // IP literals may be passed in names; they are dropped from SNI names but still configure.
+        let server: tls.TlsServer = tls_server(id.clone(), ["192.168.1.42"], ["http/1.1"])?
+        server.close()
+        let lan: tls.TlsServer = lan_tls_server(id.clone())?
+        lan.close()
+        let http_srv: tls.TlsServer = http_tls_server(id)?
+        http_srv.close()
+    }
+}
+
+test "DNS identity tls_server adds its host to SNI names" {
+    provide { std.sys.Random.Live } {
+        let id: Identity = new_identity("kinoko", "localhost", test_now())?
+        // no explicit names still starts; id.host is used for DNS SNI matching
+        let server: tls.TlsServer = tls_server(id.clone(), [], ["http/1.1"])?
+        server.close()
+        let hex: str = fingerprint_hex(id.fingerprint)
+        assert hex.contains(":")
+    }
+}

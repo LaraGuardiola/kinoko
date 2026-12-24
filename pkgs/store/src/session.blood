@@ -1,0 +1,848 @@
+/// Append-only JSONL session persistence under ~/.kinoko/sessions/<project-hash>/<id>.jsonl,
+/// with a memory backend and DB backend routing matching src/session.ts.
+namespace store.session;
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SessionStoreMode {
+    Auto,
+    Db,
+    Jsonl,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SessionBackend {
+    Jsonl,
+    Db,
+    Memory,
+}
+
+@derive(std.Eq, std.Show)
+pub enum SessionError {
+    BadId { id: str },
+    BadMessage { reason: str },
+    NotASession { path: str },
+    SessionNotFound { id: str },
+    MissingMessage { id: str },
+    AlreadyExists { path: str },
+    DbUnavailable { detail: str },
+}
+
+pub struct SessionScope {
+    pub home: str
+    pub cwd: str
+    pub model: str
+}
+
+pub struct SessionDbOptions {
+    pub has_db: bool = false
+    pub native_db: bool = false
+    pub db_path: Option<str> = .None
+    pub db_mode: Option<str> = .None
+    pub env_db: bool = false
+    pub db_passphrase: Option<str> = .None
+}
+
+pub struct SessionRouteOptions {
+    pub store: SessionStoreMode = .Auto
+    pub ephemeral: bool = false
+    pub db: SessionDbOptions = SessionDbOptions {}
+}
+
+pub struct StoredMessage {
+    pub id: str
+    pub parent_id: Option<str>
+    pub message: core.Message
+    pub at: Option<i64>
+}
+
+pub struct CompactionRecord {
+    pub summary: str
+    pub keep_from: str
+}
+
+pub struct Session {
+    pub path: str
+    pub meta: core.SessionMeta
+    pub backend: SessionBackend
+    pub head: Option<str>
+    pub db_path: Option<str> = .None
+    pub db_home: str = ""
+    pub db_mode: str = "private-pq"
+    pub db_passphrase: Option<str> = .None
+    priv log: Vec<StoredMessage>
+    priv by_id: Map<str, u64>
+    priv compactions: Vec<CompactionRecord>
+    priv model_state: Option<core.SessionModel>
+    priv compaction_count: u64
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id.len == 0u64 || id == "." || id == ".." { return false }
+    for i in 0..id.len {
+        let c: u8 = id.byte(i)
+        if c == '/' || c == '\\' || c == 0u8 { return false }
+    }
+    true
+}
+
+priv fn non_empty(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => if s.len > 0u64 { .Some(s.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+@overflow(wrap)
+priv fn fnv1a(text: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..text.len {
+        h = h ^ text.byte(i).to_u64()
+        h = h * 1099511628211u64
+    }
+    h
+}
+
+/// Lowercase base36, matching BigInt(hash).toString(36) used by Kinoko's session folders.
+priv fn base36(n: u64) -> str {
+    if n == 0u64 { return "0" }
+    let digits: Vec<u8> = Vec.new<u8>()
+    let x: u64 = n
+    while x > 0u64 {
+        let d: u64 = x % 36u64
+        let b: u8 = if d < 10u64 { 48u8 + d.to_u8() } else { 87u8 + d.to_u8() }
+        digits.push(b)
+        x = x / 36u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(digits.len())
+    let i: u64 = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        if digits.get_cloned(i) is .Some(b) { out.push_byte(b) }
+    }
+    out.to_str() ?? "0"
+}
+
+pub fn project_hash(cwd: str) -> str {
+    base36(fnv1a(cwd))
+}
+
+pub fn session_dir(cwd: str, home: str) -> str {
+    let sessions: str = store.home.sessions_dir(home)
+    std.path.join(sessions, project_hash(cwd))
+}
+
+priv fn json_line(v: std.json.Value) -> str {
+    "${core.jsonx.stringify(v)}\n"
+}
+
+priv fn chmod_path(path: str, mode: u32) -> () needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match fd_opt {
+        .Some(fd) => {
+            let _: bool = try {
+                std.sys.set_file_mode(fd, mode)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            std.sys.Fs.close_quiet(move fd)
+        },
+        .None => {},
+    }
+}
+
+priv fn private_dir(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+    chmod_path(path, 448u32)
+}
+
+priv fn private_file(path: str) -> () needs { std.sys.Fs } {
+    chmod_path(path, 384u32)
+}
+
+priv fn new_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let u: std.Uuid = std.Uuid.v4()?
+    u.text()
+}
+
+priv fn meta_to_json(m: core.SessionMeta) -> std.json.Value {
+    let b: std.json.ObjectBuilder = core.jsonx.builder()
+    b.push("id", core.jsonx.str_value(m.id))
+    b.push("created", core.jsonx.i64_value(m.created))
+    b.push("cwd", core.jsonx.str_value(m.cwd))
+    b.push("model", core.jsonx.str_value(m.model))
+    b.finish()
+}
+
+priv fn meta_from_json(v: std.json.Value) -> Option<core.SessionMeta> {
+    let .Some(id) = core.jsonx.object_get_str(v, "id") else { return .None }
+    let .Some(cwd) = core.jsonx.object_get_str(v, "cwd") else { return .None }
+    let .Some(model) = core.jsonx.object_get_str(v, "model") else { return .None }
+    let created: i64 = core.jsonx.object_get_i64(v, "created") ?? 0i64
+    .Some(core.SessionMeta { id, created, cwd, model })
+}
+
+priv fn session_record(meta: core.SessionMeta) -> std.json.Value {
+    let b: std.json.ObjectBuilder = core.jsonx.builder()
+    b.push("type", core.jsonx.str_value("session"))
+    b.push("meta", meta_to_json(meta))
+    b.finish()
+}
+
+priv fn message_record(msg: StoredMessage) -> std.json.Value {
+    let b: std.json.ObjectBuilder = core.jsonx.builder()
+    b.push("type", core.jsonx.str_value("message"))
+    b.push("message", core.message_to_json(msg.message))
+    if msg.at is .Some(at) { b.push("at", core.jsonx.i64_value(at)) }
+    b.finish()
+}
+
+priv fn head_record(id: str) -> std.json.Value {
+    let b: std.json.ObjectBuilder = core.jsonx.builder()
+    b.push("type", core.jsonx.str_value("head"))
+    b.push("id", core.jsonx.str_value(id))
+    b.finish()
+}
+
+priv fn compaction_record(summary: str, keep_from: str) -> std.json.Value {
+    let b: std.json.ObjectBuilder = core.jsonx.builder()
+    b.push("type", core.jsonx.str_value("compaction"))
+    b.push("summary", core.jsonx.str_value(summary))
+    b.push("keepFrom", core.jsonx.str_value(keep_from))
+    b.finish()
+}
+
+priv fn model_record(m: core.SessionModel) -> std.json.Value {
+    let b: std.json.ObjectBuilder = core.jsonx.builder()
+    b.push("type", core.jsonx.str_value("model"))
+    b.push("model", core.jsonx.str_value(m.model))
+    b.push("baseUrl", core.jsonx.str_value(m.base_url))
+    if m.context_window is .Some(cw) { b.push("contextWindow", core.jsonx.u64_value(cw)) }
+    b.finish()
+}
+
+priv fn stored_message_from_record(record: std.json.Value) -> Option<StoredMessage> {
+    let .Some(msg_json) = core.jsonx.object_get(record, "message") else { return .None }
+    let .Some(message) = core.message_from_json(msg_json) else { return .None }
+    if message.id.len == 0u64 { return .None }
+    let parent_id: Option<str> = non_empty(message.parent_id)
+    let at: Option<i64> = core.jsonx.object_get_i64(record, "at")
+    .Some(StoredMessage { id: message.id.clone(), parent_id, message, at })
+}
+
+priv fn absorb_message(mut s: Session, move msg: StoredMessage) {
+    let id: str = msg.id.clone()
+    let idx: u64 = s.log.len()
+    s.by_id.insert(move id.clone(), idx)
+    s.log.push(msg)
+    s.head = .Some(id)
+}
+
+priv fn absorb_record(mut s: Session, record: std.json.Value) {
+    let .Some(kind) = core.jsonx.object_get_str(record, "type") else { return }
+    if kind == "message" {
+        if stored_message_from_record(record) is .Some(msg) {
+            absorb_message(mut s, move msg)
+        }
+    } else if kind == "head" {
+        if core.jsonx.object_get_str(record, "id") is .Some(id) {
+            s.head = .Some(id)
+        }
+    } else if kind == "compaction" {
+        let summary: Option<str> = core.jsonx.object_get_str(record, "summary")
+        let keep_from: Option<str> = core.jsonx.object_get_str(record, "keepFrom")
+        if summary is .Some(sm) && keep_from is .Some(kf) {
+            s.compactions.push(CompactionRecord { summary: sm, keep_from: kf })
+            s.compaction_count += 1u64
+        }
+    } else if kind == "model" {
+        if core.jsonx.object_get_str(record, "model") is .Some(m) {
+            if core.jsonx.object_get_str(record, "baseUrl") is .Some(base) {
+                let cw: Option<u64> = core.jsonx.object_get_u64(record, "contextWindow")
+                s.model_state = .Some(core.SessionModel { model: m, base_url: base, context_window: cw })
+            }
+        }
+    }
+}
+
+priv fn empty_session(path: str, meta: core.SessionMeta, backend: SessionBackend) -> Session {
+    Session {
+        path: path.clone(),
+        meta: meta.clone(),
+        backend,
+        head: .None,
+        log: Vec.new<StoredMessage>(),
+        by_id: Map.new<str, u64>(),
+        compactions: Vec.new<CompactionRecord>(),
+        model_state: .None,
+        compaction_count: 0u64,
+    }
+}
+
+pub fn Session.create(loc: SessionScope, id: str, created: i64) -> Session
+    needs { std.sys.Fs } fails { std.sys.IoError, SessionError }
+{
+    if !valid_id(id) { fail SessionError.BadId { id: id.clone() } }
+    let dir: str = session_dir(loc.cwd, loc.home)
+    private_dir(std.path.parent(dir) ?? store.home.sessions_dir(loc.home))?
+    private_dir(dir)?
+    let path: str = std.path.join(dir, "${id}.jsonl")
+    let meta: core.SessionMeta = core.SessionMeta { id: id.clone(), created, cwd: loc.cwd.clone(), model: loc.model.clone() }
+    let line: str = json_line(session_record(meta))
+    store.config.append_private_text(path, line)?
+    private_file(path)
+    empty_session(path, meta, .Jsonl)
+}
+
+/// Ephemeral in-memory session (no file touched).
+pub fn Session.create_memory(loc: SessionScope, id: str, created: i64) -> Session fails { SessionError } {
+    if !valid_id(id) { fail SessionError.BadId { id: id.clone() } }
+    let meta: core.SessionMeta = core.SessionMeta { id: id.clone(), created, cwd: loc.cwd.clone(), model: loc.model.clone() }
+    empty_session("memory://${id}", meta, .Memory)
+}
+
+/// Convenience: UUID v4 id and wall-clock millisecond timestamp.
+pub fn Session.create_now(loc: SessionScope) -> Session
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno, SessionError }
+{
+    let id: str = new_id()?
+    let ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    Session.create(loc, id, ms)?
+}
+
+pub fn Session.load(path: str) -> Session
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SessionError }
+{
+    let text: str = std.sys.Fs.read_text(path)?
+    let records: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for line in text.split("\n") {
+        if line.trim().len == 0u64 { continue }
+        if core.jsonx.parse_opt(line) is .Some(v) { records.push(v) }
+    }
+    let .Some(first) = records.get_cloned(0u64) else { fail SessionError.NotASession { path: path.clone() } }
+    if core.jsonx.object_get_str(first, "type") is .Some(kind) && kind == "session" {
+        if core.jsonx.object_get(first, "meta") is .Some(meta_val) {
+            if meta_from_json(meta_val) is .Some(meta) {
+                let s: Session = empty_session(path, meta, .Jsonl)
+                for i in 1..records.len() {
+                    if records.get_view(i) is .Some(rec) { absorb_record(mut s, rec) }
+                }
+                private_dir(std.path.parent(path) ?? ".")?
+                private_file(path)
+                return s
+            }
+        }
+    }
+    fail SessionError.NotASession { path: path.clone() }
+}
+
+pub fn Session.resume(home: str, cwd: str, id_or_path: str) -> Session
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SessionError }
+{
+    let is_file: bool = id_or_path.ends_with(".jsonl") || (try { std.sys.Fs.exists(id_or_path)? } catch { std.sys.IoError { .. } => false })
+    if is_file {
+        return Session.load(id_or_path)?
+    }
+    if find_session(home, cwd, id_or_path) is .Some(found) {
+        return Session.load(found)?
+    }
+    fail SessionError.SessionNotFound { id: id_or_path.clone() }
+}
+
+pub fn Session.open(loc: SessionScope, id: str, created: i64) -> Session
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SessionError }
+{
+    if find_session(loc.home, loc.cwd, id) is .Some(found) {
+        Session.load(found)?
+    } else {
+        Session.create(loc, id, created)?
+    }
+}
+
+pub fn find_session(home: str, cwd: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    let dir: str = session_dir(cwd, home)
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let trimmed: str = id.trim()
+    if trimmed.len == 0u64 { return .None }
+    let want: str = if trimmed.ends_with(".jsonl") { trimmed[0u64..trimmed.len - 6u64].clone() } else { trimmed.clone() }
+    if want.len == 0u64 { return .None }
+    let exact: Option<str> = .None
+    let prefixed: Option<str> = .None
+    let prefix_matches: u64 = 0u64
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".jsonl") { continue }
+        if name == "${want}.jsonl" {
+            exact = .Some(std.path.join(dir, name))
+        } else if name.starts_with(want) {
+            prefixed = .Some(std.path.join(dir, name))
+            prefix_matches += 1u64
+        }
+    }
+    if exact is .Some(p) { return .Some(p) }
+    if prefix_matches == 1u64 { return prefixed }
+    .None
+}
+
+pub fn latest_session(home: str, cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let dir: str = session_dir(cwd, home)
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let best: Option<(str, i64)> = .None
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".jsonl") { continue }
+        let path: str = std.path.join(dir, name)
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let ns: i64 = st.modified.ns
+        let better: bool = match best {
+            .Some((_, best_ns)) => ns > best_ns,
+            .None => true,
+        }
+        if better { best = .Some((path, ns)) }
+    }
+    match best {
+        .Some((path, _)) => .Some(path),
+        .None => .None,
+    }
+}
+
+pub fn Session.id(s: Session) -> str {
+    s.meta.id.clone()
+}
+
+pub fn Session.path(s: Session) -> str {
+    s.path.clone()
+}
+
+pub fn Session.message_count(s: Session) -> u64 {
+    s.log.len()
+}
+
+pub fn Session.is_empty(s: Session) -> bool {
+    s.log.len() == 0u64
+}
+
+pub fn Session.history(s: Session) -> Vec<core.Message> {
+    let out: Vec<core.Message> = Vec.with_capacity(s.log.len())
+    for msg in s.log {
+        out.push(msg.message.clone())
+    }
+    out
+}
+
+pub fn Session.stored_history(s: Session) -> Vec<StoredMessage> {
+    let out: Vec<StoredMessage> = Vec.with_capacity(s.log.len())
+    for msg in s.log {
+        out.push(StoredMessage {
+            id: msg.id.clone(),
+            parent_id: msg.parent_id.clone(),
+            message: msg.message.clone(),
+            at: msg.at,
+        })
+    }
+    out
+}
+
+pub fn Session.compactions(s: Session) -> u64 {
+    s.compaction_count
+}
+
+pub fn Session.compaction_records(s: Session) -> Vec<CompactionRecord> {
+    let out: Vec<CompactionRecord> = Vec.with_capacity(s.compactions.len())
+    for c in s.compactions {
+        out.push(CompactionRecord { summary: c.summary.clone(), keep_from: c.keep_from.clone() })
+    }
+    out
+}
+
+pub fn Session.model(s: Session) -> Option<core.SessionModel> {
+    match s.model_state {
+        .Some(m) => .Some(core.SessionModel {
+            model: m.model.clone(),
+            base_url: m.base_url.clone(),
+            context_window: m.context_window,
+        }),
+        .None => .None,
+    }
+}
+
+priv fn parent_missing(msg: core.Message) -> bool {
+    match msg.parent_id {
+        .None => true,
+        .Some(p) => p.len == 0u64,
+    }
+}
+
+priv fn with_tail_parent(s: Session, message: core.Message) -> core.Message {
+    let stored: core.Message = message.clone()
+    if parent_missing(stored) {
+        stored.parent_id = .None
+        if s.log.len() > 0u64 {
+            if s.log.get_cloned(s.log.len() - 1u64) is .Some(last) {
+                stored.parent_id = .Some(last.id.clone())
+            }
+        }
+    }
+    stored
+}
+
+/// Appends a finalized message, giving it a parentId from the log tail when absent.
+pub fn Session.append(mut s: Session, message: core.Message, at: Option<i64>) -> core.Message
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SessionError }
+{
+    if message.id.len == 0u64 {
+        fail SessionError.BadMessage { reason: "message id must not be empty" }
+    }
+    let stored: core.Message = with_tail_parent(s, message)
+    if s.backend is .Db && s.db_mode != "ephemeral" {
+        let res: Result<core.Message, SessionError> = db_open_append(mut s, stored.clone(), at)
+        match res {
+            .Ok(v) => return v,
+            .Err(e) => fail e,
+        }
+    }
+    let msg: StoredMessage = StoredMessage {
+        id: stored.id.clone(),
+        parent_id: non_empty(stored.parent_id),
+        message: stored.clone(),
+        at,
+    }
+    match s.backend {
+        .Memory => {},
+        .Db => {},
+        .Jsonl => {
+            let rec: std.json.Value = message_record(StoredMessage {
+                id: msg.id.clone(),
+                parent_id: msg.parent_id.clone(),
+                message: msg.message.clone(),
+                at: msg.at,
+            })
+            store.config.append_private_text(s.path, json_line(rec))?
+        },
+    }
+    absorb_message(mut s, move msg)
+    stored
+}
+
+/// Alias for `append`.
+pub fn Session.append_message(mut s: Session, message: core.Message, at: Option<i64>) -> core.Message
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SessionError }
+{
+    Session.append(mut s, message, at)?
+}
+
+/// Records a compaction: the summary joins the log, `keep_from` marks the verbatim tail.
+pub fn Session.mark_compaction(mut s: Session, summary: core.Message, keep_from: str) -> core.Message
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SessionError }
+{
+    if summary.id.len == 0u64 {
+        fail SessionError.BadMessage { reason: "summary id must not be empty" }
+    }
+    let stored: core.Message = with_tail_parent(s, summary)
+    if s.backend is .Db && s.db_mode != "ephemeral" {
+        let res: Result<core.Message, SessionError> = db_open_mark_compaction(mut s, stored.clone(), keep_from.clone())
+        match res {
+            .Ok(v) => return v,
+            .Err(e) => fail e,
+        }
+    }
+    let id: str = stored.id.clone()
+    let msg: StoredMessage = StoredMessage {
+        id: id.clone(),
+        parent_id: non_empty(stored.parent_id),
+        message: stored.clone(),
+        at: .None,
+    }
+    match s.backend {
+        .Memory => {},
+        .Db => {},
+        .Jsonl => {
+            let line1: str = json_line(message_record(StoredMessage {
+                id: msg.id.clone(),
+                parent_id: msg.parent_id.clone(),
+                message: msg.message.clone(),
+                at: .None,
+            }))
+            let line2: str = json_line(compaction_record(id, keep_from))
+            store.config.append_private_text(s.path, "${line1}${line2}")?
+        },
+    }
+    absorb_message(mut s, move msg)
+    s.compactions.push(CompactionRecord { summary: id, keep_from: keep_from.clone() })
+    s.compaction_count += 1u64
+    stored
+}
+
+/// Alias for `mark_compaction`.
+pub fn Session.append_compaction(mut s: Session, summary: core.Message, keep_from: str) -> core.Message
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SessionError }
+{
+    Session.mark_compaction(mut s, summary, keep_from)?
+}
+
+/// Moves the head pointer: the branch that `active_branch` walks changes, nothing else.
+pub fn Session.set_head(mut s: Session, id: str) -> ()
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SessionError }
+{
+    s.head = .Some(id.clone())
+    if s.backend is .Db && s.db_mode != "ephemeral" {
+        let res: Result<(), SessionError> = db_open_set_head(mut s, id.clone())
+        match res {
+            .Ok(_) => return (),
+            .Err(e) => fail e,
+        }
+    }
+    match s.backend {
+        .Memory => {},
+        .Db => {},
+        .Jsonl => {
+            let line: str = json_line(head_record(id))
+            store.config.append_private_text(s.path, line)?
+        },
+    }
+}
+
+/// Records a model switch; the last one is what a resume starts with.
+pub fn Session.set_model(mut s: Session, model: core.SessionModel) -> ()
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SessionError }
+{
+    if s.backend is .Db && s.db_mode != "ephemeral" {
+        let res: Result<(), SessionError> = db_open_set_model(mut s, model.clone())
+        match res {
+            .Ok(_) => return (),
+            .Err(e) => fail e,
+        }
+    }
+    match s.backend {
+        .Memory => {},
+        .Db => {},
+        .Jsonl => {
+            let rec: std.json.Value = model_record(model)
+            store.config.append_private_text(s.path, json_line(rec))?
+        },
+    }
+    s.model_state = .Some(core.SessionModel {
+        model: model.model.clone(),
+        base_url: model.base_url.clone(),
+        context_window: model.context_window,
+    })
+}
+
+/// Alias for `set_model`.
+pub fn Session.append_model(mut s: Session, model: core.SessionModel) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SessionError } {
+    Session.set_model(mut s, model)?
+}
+
+/// Delete an empty session from its backing store (JSONL file or memory).
+pub fn Session.delete_if_empty(mut s: Session) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SessionError } {
+    if !Session.is_empty(s) { return false }
+    match s.backend {
+        .Memory => true,
+        .Db => {
+            if s.db_mode == "ephemeral" { true }
+            else {
+                let res: Result<bool, SessionError> = db_open_delete_empty(mut s)
+                match res {
+                    .Ok(v) => v,
+                    .Err(e) => fail e,
+                }
+            }
+        },
+        .Jsonl => {
+            if std.sys.Fs.exists(s.path)? { std.sys.Fs.remove(s.path)? }
+            let folder: str = std.path.parent(s.path) ?? "."
+            let entries: Option<Vec<std.sys.DirEntry>> = try {
+                .Some(std.sys.Fs.list(folder)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if entries is .Some(list) {
+                if list.len() == 0u64 {
+                    let _: bool = try {
+                        std.sys.Fs.remove_tree(folder)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                }
+            }
+            true
+        },
+    }
+}
+
+pub fn Session.delete_if_empty_sync(mut s: Session) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SessionError } {
+    Session.delete_if_empty(mut s)?
+}
+
+/// Close an owned DB handle (no-op for JSONL, memory, or externally supplied DB handles).
+pub fn Session.close(s: Session) -> () {
+    let _ = s.backend
+}
+
+priv fn index_of_message(v: Vec<core.Message>, id: str) -> Option<u64> {
+    for i in 0..v.len() {
+        if v.get_view(i) is .Some(m) {
+            if m.id == id { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn clean_tail_message(v: core.Message) -> core.Message {
+    let m: core.Message = v.clone()
+    m.replay = .None
+    m.usage = .None
+    m
+}
+
+/// Root-first messages from head back to root along parentId links.
+pub fn Session.active_branch(s: Session) -> Vec<core.Message> {
+    let out: Vec<core.Message> = Vec.new<core.Message>()
+    let cursor: Option<str> = match s.head {
+        .Some(h) => .Some(h.clone()),
+        .None => .None,
+    }
+    loop {
+        let .Some(id) = cursor else { break }
+        let .Some(idx) = s.by_id.lookup(id) else { break }
+        let .Some(msg) = s.log.get_cloned(idx) else { break }
+        let parent: Option<str> = msg.message.parent_id.clone()
+        out.push(msg.message.clone())
+        cursor = parent
+    }
+    out.reverse()
+    out
+}
+
+/// What the model should see: compactions replayed along the active branch.
+pub fn Session.view(s: Session) -> Vec<core.Message> {
+    let branch: Vec<core.Message> = Session.active_branch(s)
+    if s.compaction_count == 0u64 { return branch }
+    let view: Vec<core.Message> = Vec.new<core.Message>()
+    for msg in branch {
+        let keep_from: Option<str> = find_keep_from(s.compactions, msg.id)
+        if keep_from is .Some(kf) && index_of_message(view, kf) is .Some(from) {
+            let tail: Vec<core.Message> = Vec.new<core.Message>()
+            for i in from..view.len() {
+                if view.get_cloned(i) is .Some(old) { tail.push(clean_tail_message(old)) }
+            }
+            view.clear()
+            view.push(msg.clone())
+            for t in tail { view.push(t.clone()) }
+        } else {
+            view.push(msg.clone())
+        }
+    }
+    view
+}
+
+priv fn find_keep_from(records: Vec<CompactionRecord>, summary_id: str) -> Option<str> {
+    let out: Option<str> = .None
+    for c in records {
+        if c.summary == summary_id { out = .Some(c.keep_from.clone()) }
+    }
+    out
+}
+
+/// Copies the whole log into a new session file (atomic rewrite), with the chosen head.
+pub fn Session.fork(s: Session, loc: SessionScope, new_id: str, from_id: Option<str>, created: i64) -> Session
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SessionError }
+{
+    if !valid_id(new_id) { fail SessionError.BadId { id: new_id.clone() } }
+    let target_head: Option<str> = match from_id {
+        .Some(id) => {
+            if s.by_id.lookup(id) is .None { fail SessionError.MissingMessage { id: id.clone() } }
+            .Some(id.clone())
+        },
+        .None => match s.head { .Some(h) => .Some(h.clone()), .None => .None },
+    }
+    let dir: str = session_dir(loc.cwd, loc.home)
+    private_dir(std.path.parent(dir) ?? store.home.sessions_dir(loc.home))?
+    private_dir(dir)?
+    let path: str = std.path.join(dir, "${new_id}.jsonl")
+    if std.sys.Fs.exists(path)? { fail SessionError.AlreadyExists { path: path.clone() } }
+    let meta: core.SessionMeta = core.SessionMeta { id: new_id.clone(), created, cwd: loc.cwd.clone(), model: s.meta.model.clone() }
+    let out: str = ""
+    out.push(json_line(session_record(meta)))
+    for msg in s.log {
+        out.push(json_line(message_record(StoredMessage {
+            id: msg.id.clone(),
+            parent_id: msg.parent_id.clone(),
+            message: msg.message.clone(),
+            at: msg.at,
+        })))
+    }
+    for c in s.compactions {
+        out.push(json_line(compaction_record(c.summary, c.keep_from)))
+    }
+    if s.model_state is .Some(m) {
+        out.push(json_line(model_record(core.SessionModel {
+            model: m.model.clone(),
+            base_url: m.base_url.clone(),
+            context_window: m.context_window,
+        })))
+    }
+    if target_head is .Some(h) {
+        out.push(json_line(head_record(h)))
+    }
+    store.config.write_atomic_private_text(path, out)?
+    Session.load(path)?
+}
+
+/// Backend selection mirroring src/session.ts shouldUseDb/acquireDb routing.
+pub fn route_backend(opts: SessionRouteOptions) -> SessionBackend {
+    if opts.ephemeral {
+        if opts.db.has_db || (opts.store != .Jsonl && opts.db.native_db) {
+            return .Db
+        }
+        return .Memory
+    }
+    if opts.store == .Jsonl { return .Jsonl }
+    if opts.db.has_db { return .Db }
+    if opts.store == .Db { return .Db }
+    if !opts.db.native_db { return .Jsonl }
+    if opts.db.env_db || opts.db.db_path is .Some(_) || opts.db.db_mode is .Some(_) {
+        return .Db
+    }
+    .Jsonl
+}
+
+/// Create a session on the routed backend; DB mode needs the DB adapter hook.
+pub fn Session.create_routed(loc: SessionScope, id: str, created: i64, opts: SessionRouteOptions) -> Session
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SessionError }
+{
+    let backend: SessionBackend = route_backend(opts)
+    match backend {
+        .Jsonl => Session.create(loc, id, created)?,
+        .Memory => Session.create_memory(loc, id, created)?,
+        .Db => Session.create_db_route(loc, id, created, opts)?,
+    }
+}
+
+pub fn Session.open_routed(loc: SessionScope, id: str, created: i64, opts: SessionRouteOptions) -> Session
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, SessionError }
+{
+    let backend: SessionBackend = route_backend(opts)
+    match backend {
+        .Jsonl => Session.open(loc, id, created)?,
+        .Memory => Session.create_memory(loc, id, created)?,
+        .Db => Session.open_db_route(loc, id, created, opts)?,
+    }
+}

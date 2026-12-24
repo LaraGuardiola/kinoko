@@ -1,0 +1,252 @@
+// Paired-device tokens and one-use pairing codes, mirroring src/serve/devices.ts:
+// all secrets are random (std.sys.Random), only SHA-256 hashes of codes/tokens are stored,
+// comparisons are constant-time (std.crypto.ct_eq), and the JSON store is mode 0600.
+namespace integrations.devices
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Device {
+    pub id: str,
+    pub name: str,
+    pub hash: str,
+    pub created: u64,
+    @std.Json(omit_empty: true) pub seen: Option<u64> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct Pending {
+    pub hash: str,
+    pub expires: u64,
+}
+
+@derive(std.Json, std.Eq)
+pub struct Store {
+    pub devices: Vec<Device> = [],
+    pub pairing: Vec<Pending> = [],
+}
+
+@derive(std.Eq)
+pub struct Paired {
+    pub device: Device,
+    pub token: str,
+}
+
+pub const PAIRING_MS: u64 = 10 * 60_000
+pub const PAIR_FAILURE_MAX: u64 = 10
+pub const PAIR_FAILURE_WINDOW_MS: u64 = 60_000
+pub const PAIR_LIMIT_MESSAGE: str = "too many attempts: wait a minute"
+pub const PAIR_BAD_CODE_MESSAGE: str = "that pairing code is wrong, used or expired: run `kinoko serve pair` for a new one"
+
+/// The pairing-endpoint failure window the hub keeps: ten wrong codes in a minute from one hub,
+/// then 429 until they age out. Success does not add to it.
+pub struct PairLimiter {
+    pub failures: Vec<u64>,
+}
+
+pub fn PairLimiter.new() -> PairLimiter {
+    PairLimiter { failures: Vec.new() }
+}
+
+pub fn PairLimiter.prune(mut l: PairLimiter, now_ms: u64) {
+    let kept: Vec<u64> = Vec.with_capacity(l.failures.len())
+    for t in l.failures {
+        if now_ms < t + PAIR_FAILURE_WINDOW_MS { kept.push(t) }
+    }
+    l.failures = kept
+}
+
+pub fn PairLimiter.allows(mut l: PairLimiter, now_ms: u64) -> bool {
+    l.prune(now_ms)
+    l.failures.len() < PAIR_FAILURE_MAX
+}
+
+pub fn PairLimiter.record_failure(mut l: PairLimiter, now_ms: u64) {
+    l.prune(now_ms)
+    l.failures.push(now_ms)
+}
+
+pub fn sha256_hex(value: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(value)
+    std.enc.hex_str(digest)
+}
+
+pub fn same_hash(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    ab.len() == bb.len() && std.crypto.ct_eq(ab, bb)
+}
+
+/// 24 random bytes base64url-unpadded: unguessable and QR-sized.
+pub fn secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes: Vec<u8> = std.sys.Random.bytes(24)?
+    std.enc.base64_str(bytes.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+/// An 8-character device id from 4 random bytes (Kinoko used randomUUID().slice(0, 8)).
+pub fn device_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes: Vec<u8> = std.sys.Random.bytes(4)?
+    std.enc.hex_str(bytes.view_of())
+}
+
+pub struct Devices {
+    pub file: str,
+}
+
+pub fn Devices.new(move file: str) -> Devices {
+    Devices { file }
+}
+
+priv fn empty_store() -> Store {
+    Store { devices: Vec.new(), pairing: Vec.new() }
+}
+
+pub fn Devices.load(d: Devices) -> Store needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(d.file) ?? ""
+    if text.len() == 0 { return empty_store() }
+    std.json.decode<Store>(text) ?? empty_store()
+}
+
+pub fn Devices.save(d: Devices, store: Store) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let encoded: str = std.json.encode<Store>(store)
+    let body: str = encoded
+    body.push("\n")
+    let f: std.sys.AtomicFile = std.sys.AtomicFile.create(d.file, 384u32)?
+    let bytes: [u8] = body
+    let wrote: Result<(), std.sys.IoError> = try {
+        let _ = f.write_all(bytes)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    match wrote {
+        .Ok(_) => (),
+        .Err(err) => {
+            f.abort()
+            fail err
+        },
+    }
+    f.commit()?
+}
+
+/// A fresh one-use pairing code, good for ten minutes from `now_ms`.
+pub fn Devices.code(d: Devices, now_ms: u64) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let store: Store = d.load()
+    let code: str = secret()?
+    let kept: Vec<Pending> = Vec.with_capacity(store.pairing.len() + 1)
+    for p in store.pairing {
+        if p.expires > now_ms { kept.push(p.clone()) }
+    }
+    kept.push(Pending { hash: sha256_hex(code), expires: now_ms + PAIRING_MS })
+    d.save(Store { devices: store.devices, pairing: kept })?
+    code
+}
+
+/// Trades a valid unexpired code for a device and token; None when wrong, used or old.
+pub fn Devices.pair(d: Devices, code: str, name: str, now_ms: u64) -> Option<Paired>
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let store: Store = d.load()
+    let h: str = sha256_hex(code)
+    let found: Option<u64> = .None
+    for i in 0..store.pairing.len() {
+        let p: Pending = store.pairing[i].clone()
+        if p.expires > now_ms && same_hash(p.hash, h) {
+            found = .Some(i)
+            break
+        }
+    }
+    let idx: u64 = match found {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let token: str = "${secret()?}${secret()?}"
+    let id: str = device_id()?
+    let device: Device = Device {
+        id,
+        name: cap_name(name),
+        hash: sha256_hex(token),
+        created: now_ms,
+        seen: .None,
+    }
+    let pairing: Vec<Pending> = Vec.with_capacity(store.pairing.len())
+    for i in 0..store.pairing.len() {
+        let p: Pending = store.pairing[i].clone()
+        if i != idx && p.expires > now_ms { pairing.push(p) }
+    }
+    let devices: Vec<Device> = store.devices.clone()
+    devices.push(device.clone())
+    d.save(Store { devices, pairing })?
+    .Some(Paired { device, token })
+}
+
+pub fn Devices.take_paired(d: Devices, code: str, name: str, now_ms: u64) -> Result<Paired, str>
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    match d.pair(code, name, now_ms)? {
+        .Some(p) => .Ok(p),
+        .None => .Err(PAIR_BAD_CODE_MESSAGE.clone()),
+    }
+}
+
+/// The hub's /v1/pair step: refuses once `limiter` has ten failures in the last minute, and
+/// records a failure for a wrong/used/expired code.
+pub fn Devices.pair_limited(d: Devices, code: str, name: str, now_ms: u64, mut limiter: PairLimiter) -> Result<Option<Paired>, str>
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    if !limiter.allows(now_ms) { return .Err(PAIR_LIMIT_MESSAGE.clone()) }
+    match d.pair(code, name, now_ms)? {
+        .Some(p) => .Ok(.Some(p)),
+        .None => {
+            limiter.record_failure(now_ms)
+            .Ok(.None)
+        },
+    }
+}
+
+priv fn cap_name(name: str) -> str {
+    let trimmed: str = std.text.trim(name)
+    let capped: str = ""
+    let count: u64 = 0u64
+    for c: u32 in trimmed.chars() {
+        if count >= 60u64 { break }
+        std.text.push_scalar(mut capped, c)
+        count += 1u64
+    }
+    if capped.len() == 0 { "device" } else { capped }
+}
+
+/// The device a token belongs to, updating `seen` at most once a minute.
+pub fn Devices.check(d: Devices, token: str, now_ms: u64) -> Option<Device>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if token.len() == 0 { return .None }
+    let store: Store = d.load()
+    let h: str = sha256_hex(token)
+    for i in 0..store.devices.len() {
+        if same_hash(store.devices[i].hash, h) {
+            let seen = store.devices[i].seen
+            let stale: bool = match seen {
+                .None => true,
+                .Some(t) => now_ms > t + 60_000,
+            }
+            if stale {
+                let devices: Vec<Device> = store.devices.clone()
+                devices[i].seen = .Some(now_ms)
+                d.save(Store { devices, pairing: store.pairing })?
+            }
+            return .Some(store.devices[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn Devices.list(d: Devices) -> Vec<Device> needs { std.sys.Fs } {
+    d.load().devices
+}
+
+pub fn Devices.revoke(d: Devices, which: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let Store { devices, pairing } = d.load()
+    let before: u64 = devices.len()
+    let kept: Vec<Device> = Vec.with_capacity(before)
+    for dev in move devices {
+        if dev.id != which && dev.name != which { kept.push(dev) }
+    }
+    if kept.len() == before { return false }
+    d.save(Store { devices: kept, pairing })? 
+    true
+}

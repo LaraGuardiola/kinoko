@@ -1,0 +1,67 @@
+namespace kterm;
+
+const PNG_B64: str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFUlEQVR4nAXBAQEAAACAEP9PF0JQGR7vBPykAXTzAAAAAElFTkSuQmCC";
+
+priv fn test_png_bytes() -> Vec<u8> {
+    let out: Vec<u8> = try { std.enc.base64_decode_vec(PNG_B64, std.enc.Base64.Standard)? } catch {
+        std.Malformed { .. } => [],
+    }
+    out
+}
+
+test "decodePng reads our resized RGBA pixels" {
+    let bytes: Vec<u8> = test_png_bytes()
+    let png: PngImage = decode_png(bytes.view_of())?
+    assert png.width == 2u64 && png.height == 2u64
+    let want: Vec<u8> = [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255]
+    assert png.data.len() == 16u64
+    for i in 0..16u64 { assert png.data[i] == want[i] }
+}
+
+test "half blocks: two pixels per character, colours as foreground and background" {
+    let png: PngImage = decode_png(test_png_bytes().view_of())?
+    let lines: Vec<str> = half_blocks(png.width, png.height, png.data)
+    assert lines.len() == 1u64
+    assert lines[0].contains("\u{1b}[38;2;255;0;0m\u{1b}[48;2;0;0;255m▀")
+    assert lines[0].contains("\u{1b}[38;2;0;255;0m\u{1b}[48;2;255;255;0m▀")
+    assert lines[0].ends_with("\u{1b}[0m")
+}
+
+test "sixel: raster size, percentage colours, carriage returns between colours in a band, ST" {
+    let png: PngImage = decode_png(test_png_bytes().view_of())?
+    let out: str = sixel(png.width, png.height, png.data)
+    assert out.starts_with("\u{1b}P0;1q\"1;1;2;2")
+    assert out.contains(";2;100;0;0")
+    assert out.contains(";2;0;100;0")
+    assert out.contains(";2;0;0;100")
+    assert out.contains(";2;100;100;0")
+    let body_start: u64 = std.text.find(out, "2;2") ?? 0u64
+    let body: str = out[body_start + 3u64..out.len - 2u64].clone()
+    assert body.split("$").len() == 4u64
+    assert out.ends_with("\u{1b}\\")
+    let solid: Vec<u8> = Vec.filled<u8>(10u64 * 4u64, 0u8)
+    for i in 0..10u64 {
+        solid[i * 4u64] = 255u8
+        solid[i * 4u64 + 3u64] = 255u8
+    }
+    assert sixel(10u64, 1u64, solid).contains("!10@")
+    let tall: Vec<u8> = Vec.filled<u8>(2u64 * 12u64 * 4u64, 0u8)
+    for i in 0..24u64 {
+        tall[i * 4u64 + 1u64] = 128u8
+        tall[i * 4u64 + 2u64] = 255u8
+        tall[i * 4u64 + 3u64] = 255u8
+    }
+    assert sixel(2u64, 12u64, tall).contains("-")
+}
+
+test "prepareImage: Sixel escape sized in rows, half blocks, kitty and iterm protocols" {
+    let img: core.Image = core.Image { mime: "image/png", data: PNG_B64 }
+    let blocks: PreparedImage = prepare_image(img, ImageTarget { cols: 60u64, sixel: false, cell_width: 8u64, cell_height: 16u64 })?
+    assert blocks.kind() is .Blocks && blocks.rows() == 1u64
+    let six: PreparedImage = prepare_image(core.Image { mime: "image/png", data: PNG_B64 }, ImageTarget { cols: 60u64, sixel: true, cell_width: 16u64, cell_height: 16u64 })?
+    assert six.kind() is .Sixel && six.rows() == 1u64 && six.escape().starts_with("\u{1b}P0;1q\"1;1;2;2")
+    let kit: PreparedImage = prepare_image(core.Image { mime: "image/png", data: PNG_B64 }, ImageTarget { cols: 60u64, sixel: false, cell_width: 8u64, cell_height: 16u64, kitty: true })?
+    assert kit.kind() is .Kitty && kit.escape().starts_with("\u{1b}_Ga=T,f=100,")
+    let it: PreparedImage = prepare_image(core.Image { mime: "image/png", data: PNG_B64 }, ImageTarget { cols: 60u64, sixel: false, cell_width: 8u64, cell_height: 16u64, iterm: true })?
+    assert it.kind() is .Iterm && it.escape().starts_with("\u{1b}]1337;File=inline=1;")
+}

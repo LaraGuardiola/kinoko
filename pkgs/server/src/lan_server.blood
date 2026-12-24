@@ -1,0 +1,95 @@
+/// LAN HTTPS server: the same hub over TLS 1.3 on `--lan-port`, with the hub certificate pinned.
+namespace server
+
+pub fn lan_server_task(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    lan_port: u16,
+) -> () needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net,
+    std.sys.Random, std.sys.Poll, std.tasks.Tasks, http.Client,
+} fails { std.sys.IoError } {
+    let cfg: HubConfig = hub_config(state)
+    let now: u64 = now_ms()
+    let tls_dir: str = std.path.join(std.path.join(cfg.home, ".kinoko"), "tls")
+    let id_res: Result<integrations.certs.Identity, str> = try {
+        Result.Ok(integrations.certs.identity_in(tls_dir, "kinoko", cfg.lan_host, std.time.Timestamp { ns: now.to_i64() * 1_000_000i64 })?)
+    } catch {
+        _ => Result.Err("tls identity error"),
+    }
+    let id: integrations.certs.Identity = match id_res {
+        .Ok(v) => v,
+        .Err(_) => return (),
+    }
+    let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig {
+        addr: http.ANY_ADDR,
+        port: lan_port,
+        max_conns: 128u64,
+        tick_ms: Option.Some(50u64),
+        drain_ms: 500u64,
+    })?
+    let server_res: Result<tls.TlsServer, str> = try {
+        Result.Ok(integrations.certs.lan_tls_server(id)?)
+    } catch {
+        _ => Result.Err("tls server config error"),
+    }
+    let server: tls.TlsServer = match server_res {
+        .Ok(v) => v,
+        .Err(_) => {
+            srv.close()
+            handle.release()
+            return ()
+        },
+    }
+    let h_ctrl: http.ServerHandle = handle.share()
+    provide {
+        http.SseHub.None,
+        http.Ticker.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        HubRoutes(
+            state,
+            cfg.devices_file.clone(),
+            cfg.sessions_dir.clone(),
+            cfg.uploads_dir.clone(),
+            cfg.version.clone(),
+            cfg.lab_root.clone(),
+            cfg.speech_config.clone(),
+            cfg.speech_voices.clone(),
+            cfg.lan_urls.clone(),
+            cfg.lan_fingerprint.clone(),
+            true,
+        ),
+    } {
+        scope {
+            let watcher = fork {
+                loop {
+                    if hub_is_stopped(state) { break }
+                    let slept: bool = try {
+                        std.tasks.sleep(std.time.millis(50i64))?
+                        true
+                    } catch {
+                        std.tasks.Cancelled { .. } => false,
+                    }
+                    if !slept { break }
+                }
+                h_ctrl.shutdown()
+            }
+            let _ = try {
+                srv.run_tls(server)?
+                ""
+            } catch {
+                std.sys.IoError { .. } => "lan io error",
+                http.RouteConflict.Duplicate { .. }
+                | http.RouteConflict.AmbiguousParam { .. }
+                | http.RouteConflict.AmbiguousAffix { .. }
+                | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. }
+                | http.RouteConflict.BacktrackLimitExceeded { .. } => "lan route conflict",
+            }
+            h_ctrl.shutdown()
+            std.tasks.Task.join_ok<()>(move watcher)
+        }
+    }
+    h_ctrl.release()
+    handle.release()
+}

@@ -1,0 +1,115 @@
+namespace ktools;
+
+const SEARCH_DEFAULT_MAX_TOKENS: u64 = 2000u64;
+
+fn valid_regex(pattern: str) -> bool {
+    fallback_matcher(pattern) is .Some(_)
+}
+
+fn glob_of(raw: str) -> str {
+    if raw.len == 0u64 || raw.contains("/") || raw.starts_with("**") { raw.clone() } else { "**/${raw}" }
+}
+
+pub fn search_description() -> str {
+    "Search file contents (mode content), list files (mode files), or extract a fast AST symbol map of functions/classes/interfaces/types (mode symbols, pattern '*' for all). Smart-case, .gitignore-aware, token-budgeted."
+}
+
+pub fn search_schema() -> std.json.Value {
+    schema(r#"{"type":"object","properties":{"pattern":{"type":"string","description":"regex pattern (in files mode a glob; in symbols mode '*' or symbol regex)"},"mode":{"type":"string","enum":["content","files","symbols"]},"path":{"type":"string","description":"dir/file to search (default: cwd)"},"glob":{"type":"string","description":"only match files against this glob"},"context":{"type":"number","description":"N context lines around each match"},"max_tokens":{"type":"number","description":"output budget in estimated tokens (default 2000)"},"hidden":{"type":"boolean","description":"include dotfiles"},"no_ignore":{"type":"boolean","description":"do not respect .gitignore"}},"required":["pattern"]}"#)
+}
+
+pub fn search_tool_with_backend(args: std.json.Value, ctx: core.ToolContext, force_fallback: bool) -> core.ToolResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let pattern_opt: Option<str> = core.jsonx.object_get_str(args, "pattern");
+    let pattern: str = match pattern_opt {
+        .Some(v) => v,
+        .None => return core.ToolResult { text: "ERROR: search: pattern must be a non-empty string", ok: false },
+    };
+    if pattern.len == 0u64 {
+        return core.ToolResult { text: "ERROR: search: pattern must be a non-empty string", ok: false }
+    };
+    let mode_raw: str = core.jsonx.object_get_str(args, "mode") ?? "";
+    let mode: str = if mode_raw == "files" { "files" } else if mode_raw == "symbols" { "symbols" } else { "content" };
+    if (mode == "content" || (mode == "symbols" && pattern != "*")) && !valid_regex(pattern) {
+        return core.ToolResult { text: "ERROR: search: invalid regex pattern ${std.json.encode(pattern)}", ok: false }
+    };
+    let raw_path: str = match core.jsonx.object_get_str(args, "path") {
+        .Some(v) => if v.len > 0u64 { v } else { "." }, 
+        .None => ".",
+    };
+    let abs_path: str = resolve_path(ctx.cwd, raw_path);
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some { value: std.sys.Fs.stat(abs_path)? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    };
+    if st_opt is .None {
+        return core.ToolResult { text: "ERROR: search: path not found: ${raw_path}", ok: false }
+    };
+    let dir_stat: std.sys.Stat = match st_opt { .Some(v) => v, .None => return core.ToolResult { text: "ERROR: search: path not found: ${raw_path}", ok: false } };
+    if !(dir_stat.kind is std.sys.FileKind.Dir) {
+        return core.ToolResult { text: "ERROR: search: not a directory: ${raw_path} (search walks a directory tree)", ok: false }
+    };
+    if mode == "symbols" {
+        // JS symbols mode uses kino:code; Blood has no AST symbol index yet.
+        return core.ToolResult { text: "ERROR: search mode \"symbols\" requires Kino runtime (kino:code)", ok: false }
+    };
+    let raw_glob: str = match core.jsonx.object_get_str(args, "glob") {
+        .Some(v) => v,
+        .None => if mode == "files" { pattern.clone() } else { "" },
+    };
+    let glob: str = glob_of(raw_glob);
+    let context: u64 = number_arg_positive(args, "context", 0u64);
+    let max_tokens_raw: u64 = number_arg_positive(args, "max_tokens", SEARCH_DEFAULT_MAX_TOKENS);
+    let max_tokens: u64 = if max_tokens_raw < 64u64 { 64u64 } else { max_tokens_raw };
+    let query: SearchQuery = SearchQuery {
+        pattern: pattern.clone(),
+        mode: mode.clone(),
+        path: abs_path.clone(),
+        glob,
+        context,
+        hidden: bool_arg(args, "hidden"),
+        no_ignore: bool_arg(args, "no_ignore"),
+        max_tokens,
+        cwd: abs_path.clone(),
+        cancel: Option.Some(ctx.cancel),
+    };
+    let use_rg: bool = !force_fallback && rg_exe() is .Some(_);
+    if mode == "files" {
+        let st: FilesState = files_state_new(max_tokens);
+        let aborted: bool = false;
+        if use_rg {
+            let exe: str = match rg_exe() { .Some(v) => v, .None => "" };
+            aborted = rg_files(exe, query, mut st)
+        } else {
+            aborted = fallback_files(query, mut st)
+        };
+        if aborted || query_cancelled(query) {
+            return core.ToolResult { text: "Aborted by user", ok: false }
+        };
+        let text: str = finish_files(mut st, query);
+        let ok: bool = st.error.len == 0u64;
+        return core.ToolResult { text, ok }
+    };
+    let st: ContentState = content_state_new(max_tokens);
+    let matcher_opt: Option<regex.Matcher> = fallback_matcher(pattern);
+    let aborted: bool = false;
+    if use_rg {
+        let exe: str = match rg_exe() { .Some(v) => v, .None => "" };
+        aborted = rg_content(exe, query, mut st)
+    } else {
+        match matcher_opt {
+            .Some(matcher) => { aborted = fallback_content(query, mut st, matcher) },
+            .None => { st.error = "invalid regex pattern: ${pattern}" },
+        }
+    };
+    if aborted || query_cancelled(query) {
+        return core.ToolResult { text: "Aborted by user", ok: false }
+    };
+    let text: str = finish_content(mut st, query);
+    let ok: bool = st.error.len == 0u64;
+    core.ToolResult { text, ok }
+}
+
+pub fn search_tool(args: std.json.Value, ctx: core.ToolContext) -> core.ToolResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    search_tool_with_backend(args, ctx, false)
+}

@@ -1,0 +1,45 @@
+namespace kinoko_db
+
+test "rekey_pq rotates identity, re-encrypts and rejects old identity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("kinoko-rekey")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.r#test.TempDir.path(dir)
+        let path = std.path.join(home, "kinoko.kdb")
+        provide { Open(path, DbOpenOptions { mode: .PrivatePq, home: home.clone() }) } {
+            apply_schema(1_700_000_000_000)?
+            let _ = create_session(CreateSessionInput { id: "rk1", cwd: "/w", model: "m", created_at: 1i64 })?
+            let _ = append_message("rk1", MessageInput { id: "rm1", content: "survive rekey" }, .None, 2i64)?
+        }
+        let old_identity = load_or_create_pq_identity(home)?
+        let new_identity = rekey_pq(path, home, .None)?
+        assert new_identity.algorithm == "X25519-ML-KEM-768"
+        assert new_identity.public_key.view_of() != old_identity.public_key.view_of()
+        assert new_identity.secret_key.view_of() != old_identity.secret_key.view_of()
+        // New identity opens and all data survived full re-encryption.
+        provide { Open(path, DbOpenOptions { mode: .PrivatePq, home: home.clone() }) } {
+            assert get_session("rk1")?.is_some()
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM messages WHERE content = 'survive rekey'", [])? == 1i64
+        }
+        // Old identity no longer decrypts the rekeyed container.
+        let old_rejected: Result<(), sql.Error> = try {
+            provide { Open(path, DbOpenOptions { mode: .PrivatePq, home: home.clone(), identity: .Some(old_identity.clone()) }) } {
+                apply_schema(0)?
+            }
+        }
+        assert old_rejected.is_err()
+        // Rekey with a cipher switch re-encrypts under ChaCha20-Poly1305.
+        let chacha_identity = rekey_pq(path, home, .Some(.Chacha20Poly1305))?
+        assert chacha_identity.public_key.view_of() != new_identity.public_key.view_of()
+        provide { Open(path, DbOpenOptions { mode: .PrivatePq, home: home.clone(), cipher: .Chacha20Poly1305 }) } {
+            let s = stats(path)?
+            assert s.cipher == "ChaCha20-Poly1305"
+            assert s.key_mode == "X25519-ML-KEM-768"
+            assert get_session("rk1")?.is_some()
+        }
+        let wrong_cipher: Result<(), sql.Error> = try {
+            provide { Open(path, DbOpenOptions { mode: .PrivatePq, home: home.clone(), cipher: .Aes256Gcm }) } { apply_schema(0)? }
+        }
+        assert wrong_cipher.is_err()
+    }
+}

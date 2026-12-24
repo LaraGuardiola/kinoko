@@ -1,0 +1,243 @@
+/// Compaction: replaces the head of the history with a summary and keeps the tail verbatim
+/// (compact.ts). Aborting leaves history untouched.
+namespace agent
+
+pub const RESERVE: u64 = 16_384
+pub const TAIL_TOKENS: u64 = 20_000
+pub const SUMMARY_HEADING: str = "<compacted_summary>"
+pub const IMAGE_TOKENS: u64 = 1_600
+
+pub struct CompactOptions {
+    pub provider_options: core.ProviderOptions,
+    pub model: str,
+    pub system: str,
+    pub cancel: std.tasks.CancelToken,
+    pub tail_tokens: Option<u64> = .None,
+}
+
+@derive(Copy)
+pub struct CompactProgress {
+    pub phase: core.CompactPhase,
+    pub done: u64,
+    pub total: Option<u64> = .None,
+}
+
+pub fn is_summary(m: core.Message) -> bool {
+    m.role is core.Role.User && m.content.starts_with(SUMMARY_HEADING)
+}
+
+pub fn message_tokens(m: core.Message) -> u64 {
+    let images: u64 = m.images.len() * IMAGE_TOKENS
+    let calls: str = if m.tool_calls.len() > 0u64 {
+        let arr: std.json.Value = core.jsonx.array()
+        for c in m.tool_calls { let _ = core.jsonx.push_item(mut arr, core.tool_call_to_json(c)) }
+        core.jsonx.stringify(arr)
+    } else {
+        ""
+    }
+    images + ktools.estimate_tokens("${core.role_name(m.role)}\n${m.content}${calls}")
+}
+
+pub fn history_tokens(messages: Vec<core.Message>) -> u64 {
+    let newest: Option<core.Message> = Option.None
+    for m in messages {
+        if m.role is core.Role.Assistant { newest = .Some(m.clone()) }
+    }
+    let thinking: str = ""
+    if newest is .Some(n) {
+        if n.stop is .Some(core.StopReason.Length) {
+            thinking = n.thinking ?? ""
+        }
+    }
+    let sum: u64 = 0u64
+    for m in messages { sum += message_tokens(m) }
+    sum + ktools.estimate_tokens(thinking)
+}
+
+/// What the next request will carry, using the newest reply's usage as the base.
+pub fn context_tokens(messages: Vec<core.Message>) -> u64 {
+    let idx: Option<u64> = Option.None
+    for i in 0..messages.len() {
+        if messages.get_cloned(i) is .Some(m) && m.usage is .Some(_) { idx = .Some(i) }
+    }
+    let .Some(at) = idx else { return history_tokens(messages) }
+    let usage: core.Usage = match messages.get_cloned(at) {
+        .Some(m) => match m.usage { .Some(u) => u.clone(), .None => core.Usage {} },
+        .None => core.Usage {},
+    }
+    let rest: Vec<core.Message> = Vec.new<core.Message>()
+    for i in at + 1u64..messages.len() {
+        if messages.get_cloned(i) is .Some(m) { rest.push(m.clone()) }
+    }
+    usage.input + usage.output + history_tokens(rest)
+}
+
+pub fn should_compact(messages: Vec<core.Message>, context_window: u64) -> bool {
+    if messages.len() == 0u64 { return false }
+    let have: i64 = context_tokens(messages).to_i64()
+    have > context_window.to_i64() - RESERVE.to_i64()
+}
+
+pub fn is_context_overflow(message: str) -> bool {
+    let lower: str = std.text.lower(message)
+    lower.contains("context length")
+        || lower.contains("context_length")
+        || lower.contains("context window")
+        || lower.contains("maximum context")
+        || lower.contains("too many tokens")
+        || lower.contains("prompt is too long")
+        || lower.contains("reduce the length")
+}
+
+priv fn split_index(messages: Vec<core.Message>, tail_tokens: u64) -> Option<u64> {
+    if messages.len() < 2u64 { return .None }
+    let used: u64 = 0u64
+    let index: u64 = messages.len()
+    while index > 0u64 {
+        let m: core.Message = match messages.get_cloned(index - 1u64) {
+            .Some(v) => v.clone(),
+            .None => break,
+        }
+        let next: u64 = used + message_tokens(m)
+        if index < messages.len() && next > tail_tokens { break }
+        used = next
+        index -= 1u64
+    }
+    if index == 0u64 { return .None }
+    while index < messages.len() {
+        match messages.get_view(index) {
+            .Some(m) => if m.role is core.Role.Tool { index += 1u64; continue },
+            .None => (),
+        }
+        break
+    }
+    if index < messages.len() { .Some(index) } else { .None }
+}
+
+priv fn apply_edits_none(m: core.Message) -> core.Message {
+    let out: core.Message = m.clone()
+    out.replay = .None
+    out.usage = .None
+    out
+}
+
+priv fn transcript(messages: Vec<core.Message>) -> str {
+    let out: str = ""
+    for i in 0..messages.len() {
+        if messages.get_cloned(i) is .Some(m) {
+            out.push("${core.role_name(m.role)}: ${m.content}")
+            if m.tool_calls.len() > 0u64 {
+                for c in m.tool_calls {
+                    out.push("\n  tool_call ${c.name} ${core.jsonx.stringify(c.args)}")
+                }
+            }
+            if i + 1u64 < messages.len() { out.push("\n") }
+        }
+    }
+    out
+}
+
+priv fn summarize_prompt(to_summarize: Vec<core.Message>, previous: Option<core.Message>) -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    parts.push("Compact the following coding-agent transcript into notes a colleague could pick up cold.")
+    parts.push("Use exactly these sections, one line each, no preamble:")
+    parts.push("Objective / Decisions / Work State / Next Step / Relevant Files.")
+    parts.push("Keep file paths, commands and decisions verbatim. Drop chatter, and drop anything already done.")
+    match previous {
+        .Some(prev) => {
+            parts.push("A previous summary is included below. Merge it: keep what is still true, drop what the transcript supersedes.")
+            parts.push("<previous_summary>")
+            parts.push(prev.content.clone())
+            parts.push("</previous_summary>")
+        },
+        .None => (),
+    }
+    parts.push("<transcript>")
+    parts.push(transcript(to_summarize))
+    parts.push("</transcript>")
+    std.text.join(parts, "\n")
+}
+
+pub fn compact_history(
+    messages: Vec<core.Message>,
+    opts: CompactOptions,
+    on_progress: |CompactProgress| -> (),
+) -> Option<core.CompactResult> needs { Provider, std.sys.Random, std.tasks.Tasks } {
+    if std.tasks.CancelToken.is_cancelled(opts.cancel) || messages.len() == 0u64 { return .None }
+    let tail_tokens: u64 = opts.tail_tokens ?? TAIL_TOKENS
+    let .Some(split) = split_index(messages, tail_tokens) else { return .None }
+    let previous: Option<core.Message> = match messages.get_cloned(0u64) {
+        .Some(first) => if is_summary(first) { .Some(first) } else { .None },
+        .None => .None,
+    }
+    let to_summarize: Vec<core.Message> = Vec.new<core.Message>()
+    let from: u64 = if previous is .Some(_) { 1u64 } else { 0u64 }
+    for i in from..split {
+        if messages.get_cloned(i) is .Some(m) { to_summarize.push(m.clone()) }
+    }
+    if to_summarize.len() == 0u64 { return .None }
+
+    on_progress(CompactProgress {
+        phase: core.CompactPhase.Reading,
+        done: 0u64,
+        total: .Some(history_tokens(to_summarize)),
+    })
+    let ask: core.Message = core.Message {
+        id: "compact",
+        role: core.Role.User,
+        content: summarize_prompt(to_summarize, previous),
+    }
+    let req: core.ProviderRequest = core.ProviderRequest {
+        model: opts.model.clone(),
+        system: opts.system.clone(),
+        messages: [ask],
+        tools: [],
+        effort: .Some("off"),
+        budget: .None,
+        cancel: opts.cancel,
+    }
+    let out: str = ""
+    let failed: bool = false
+    let aborted_done: bool = false
+    let _res: core.StreamResult = Provider.stream(opts.provider_options, req, |ev: core.StreamEvent| -> bool {
+        if std.tasks.CancelToken.is_cancelled(opts.cancel) { failed = true; return false }
+        match ev {
+            .Progress { done, total } => on_progress(CompactProgress {
+                phase: core.CompactPhase.Reading,
+                done,
+                total: .Some(total),
+            }),
+            .Text { delta } => {
+                out.push(delta)
+                on_progress(CompactProgress {
+                    phase: core.CompactPhase.Writing,
+                    done: ktools.estimate_tokens(out),
+                    total: .None,
+                })
+            },
+            .Error { .. } => { failed = true; return false },
+            .Done { stop, .. } => if stop is core.StopReason.Aborted { aborted_done = true; return false },
+            _ => (),
+        }
+        true
+    })
+    if failed || aborted_done || out.len() == 0u64 || std.tasks.CancelToken.is_cancelled(opts.cancel) { return .None }
+
+    let tail: Vec<core.Message> = Vec.new<core.Message>()
+    for i in split..messages.len() {
+        if messages.get_cloned(i) is .Some(m) { tail.push(apply_edits_none(m)) }
+    }
+    let summary: core.Message = core.Message {
+        id: new_id(),
+        role: core.Role.User,
+        content: "${SUMMARY_HEADING}\n${out.trim()}\n</compacted_summary>",
+    }
+    let keep_from: str = match tail.get_cloned(0u64) {
+        .Some(t) => t.id.clone(),
+        .None => "",
+    }
+    let view: Vec<core.Message> = Vec.new<core.Message>()
+    view.push(summary.clone())
+    for t in tail { view.push(t.clone()) }
+    .Some(core.CompactResult { view, summary, keep_from })
+}

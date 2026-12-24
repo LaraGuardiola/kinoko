@@ -1,0 +1,517 @@
+namespace sse
+
+priv fn lv_http_json(status: u16, body: str) -> str {
+    "HTTP/1.1 $status OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn lv_demo_request(move cancel: std.tasks.CancelToken) -> core.ProviderRequest {
+    core.ProviderRequest {
+        model: "demo",
+        system: "sys",
+        messages: [core.Message { id: "u1", role: core.Role.User, content: "hi" }],
+        tools: [],
+        cancel: cancel,
+    }
+}
+
+priv fn lv_demo_options(base: str) -> core.ProviderOptions {
+    core.ProviderOptions {
+        base_url: base.clone(),
+        api_key: "test-key",
+        reasoning_effort: Option.Some("high"),
+        max_output_tokens: Option.Some(128u64),
+        thinking_budget: Option.None,
+        thinking_replay: core.ThinkingReplay.Turn,
+    }
+}
+
+priv fn lv_run_status(status: u16, body: str) -> (core.StopReason, bool, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.Tls, http.HostLookup }
+    fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+        std.sys.ListenOptions { backlog: 8i32 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let base: str = "http://127.0.0.1:$port/v1"
+    let response: str = lv_http_json(status, body)
+    let out: (core.StopReason, bool, str) = scope {
+        let server = fork {
+            try {
+                Result<str, std.sys.IoError>.Ok { value: serve_one(listener, response)? }
+            } catch {
+                err => Result<str, std.sys.IoError>.Err { error: err },
+            }
+        }
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let events: Vec<core.StreamEvent> = []
+        let result: core.StreamResult = stream_chat(
+            lv_demo_options(base),
+            lv_demo_request(move src.token()),
+            |ev: core.StreamEvent| -> bool {
+                events.push(ev.clone())
+                true
+            },
+        )
+        let joined: Result<str, std.sys.IoError> = std.tasks.Task.join_ok(move server)
+        let _req: str = joined?
+        let retry: bool = false
+        let message: str = ""
+        for ev in move events {
+            match ev {
+                core.StreamEvent.Error { message: msg, retry: r } => {
+                    message = msg
+                    retry = r
+                },
+                _ => (),
+            }
+        }
+        (result.stop, retry, message)
+    }
+    out
+}
+
+priv fn lv_list_case(
+    models_status: u16,
+    models_body: str,
+    props_body: Option<str>,
+    api_key: str,
+) -> (Result<Vec<Served>, ListModelsError>, Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.Tls, http.HostLookup }
+    fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+        std.sys.ListenOptions { backlog: 8i32 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let base: str = "http://127.0.0.1:$port/v1"
+    let out: (Result<Vec<Served>, ListModelsError>, Vec<str>) = scope {
+        let server = fork {
+            try {
+                let responses: Vec<str> = []
+                responses.push(lv_http_json(models_status, models_body))
+                match props_body {
+                    .Some(p) => responses.push(lv_http_json(200u16, p)),
+                    .None => (),
+                }
+                Result<Vec<str>, std.sys.IoError>.Ok { value: serve_responses_once(listener, responses)? }
+            } catch {
+                err => Result<Vec<str>, std.sys.IoError>.Err { error: err },
+            }
+        }
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let res: Result<Vec<Served>, ListModelsError> = list_models(base, api_key, 5000u64, src.token())
+        let joined: Result<Vec<str>, std.sys.IoError> = std.tasks.Task.join_ok(move server)
+        let reqs: Vec<str> = joined?
+        (res, reqs)
+    }
+    out
+}
+
+test "streams SSE events from a live loopback server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup } {
+        scope {
+            let listener: std.os.Fd = std.sys.Net.listen(
+                std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+                std.sys.ListenOptions { backlog: 8i32 },
+            )?
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = std.sys.Net.local_port(listener)?
+            let base: str = "http://127.0.0.1:$port/v1"
+            let events: Vec<core.StreamEvent> = []
+            let server = fork {
+                try {
+                    serve_events_once(listener, [
+                        r#"{"choices":[{"delta":{"reasoning_content":"think"}}]}"#,
+                        r#"{"choices":[{"delta":{"content":"hello"}}]}"#,
+                        r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":1}}}"#,
+                        "[DONE]",
+                    ])?
+                } catch {
+                    err => "server error: $err",
+                }
+            }
+            let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move src)
+            let result: core.StreamResult = stream_chat(
+                lv_demo_options(base),
+                lv_demo_request(move src.token()),
+                |ev: core.StreamEvent| -> bool {
+                    events.push(ev.clone())
+                    true
+                },
+            )
+            let request_text: str = std.tasks.Task.join_ok(move server)
+            assert result.stop is .End
+            let u: core.Usage = match result.usage {
+                .Some(v) => v,
+                .None => core.Usage {},
+            }
+            assert u.input == 3u64 && u.output == 2u64 && u.cache_read is .Some(1u64)
+            let saw_thinking: bool = false
+            let saw_text: bool = false
+            let saw_done: bool = false
+            for ev in events {
+                match ev {
+                    .Thinking { delta } => if delta == "think" { saw_thinking = true },
+                    .Text { delta } => if delta == "hello" { saw_text = true },
+                    .Done { stop, .. } => if stop is .End { saw_done = true },
+                    _ => (),
+                }
+            }
+            assert saw_thinking && saw_text && saw_done
+            assert request_text.contains("POST /v1/chat/completions HTTP/1.1")
+            assert request_text.contains("Authorization: Bearer test-key")
+            assert request_text.contains("Content-Type: application/json")
+            assert request_text.contains("\"model\":\"demo\"")
+            assert request_text.contains("\"stream\":true")
+            assert request_text.contains("\"include_usage\":true")
+            assert request_text.contains("\"return_progress\":true")
+            assert request_text.contains("\"reasoning_effort\":\"high\"")
+            assert request_text.contains("\"max_tokens\":128")
+        }
+    }
+}
+
+test "a tool call split across SSE chunks is one tool_call with partial pending reports" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup } {
+        scope {
+            let listener: std.os.Fd = std.sys.Net.listen(
+                std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+                std.sys.ListenOptions { backlog: 8i32 },
+            )?
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = std.sys.Net.local_port(listener)?
+            let base: str = "http://127.0.0.1:$port/v1"
+            let events: Vec<core.StreamEvent> = []
+            let server = fork {
+                try {
+                    serve_events_once(listener, [
+                        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":"{\"pa"}}]}}]}"#,
+                        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"src/mai"}}]}}]}"#,
+                        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"n.ts\"}"}}]}}]}"#,
+                        r#"{"choices":[{"delta":{},"index":0,"finish_reason":"tool_calls"}]}"#,
+                        "[DONE]",
+                    ])?
+                } catch {
+                    err => "server error: $err",
+                }
+            }
+            let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move src)
+            let result: core.StreamResult = stream_chat(
+                lv_demo_options(base),
+                lv_demo_request(move src.token()),
+                |ev: core.StreamEvent| -> bool {
+                    events.push(ev.clone())
+                    true
+                },
+            )
+            let _req: str = std.tasks.Task.join_ok(move server)
+            assert result.stop is .ToolUse
+            assert result.tool_calls.len() == 1u64
+            assert result.tool_calls[0].id == "call_1" && result.tool_calls[0].name == "read"
+            assert (core.jsonx.object_get_str(result.tool_calls[0].args, "path") ?? "") == "src/main.ts"
+            let pending_count: u64 = 0u64
+            let first_pending_ok: bool = false
+            let second_pending_ok: bool = false
+            let call_count: u64 = 0u64
+            let done_tool_use: bool = false
+            for ev in move events {
+                match ev {
+                    .ToolPending { name, args, index } => {
+                        pending_count = pending_count + 1u64
+                        let idx_ok: bool = match index {
+                            .Some(i) => i == 0u64,
+                            .None => false,
+                        }
+                        match args {
+                            .None => if pending_count == 1u64 && name == "read" && idx_ok {
+                                first_pending_ok = true
+                            },
+                            .Some(fields) => if pending_count == 2u64 && name == "read" && idx_ok
+                                && (fields.get("path") ?? "") == "src/main.ts" {
+                                second_pending_ok = true
+                            },
+                        }
+                    },
+                    .ToolCall { .. } => call_count = call_count + 1u64,
+                    .Done { stop, .. } => if stop is .ToolUse { done_tool_use = true },
+                    _ => (),
+                }
+            }
+            assert pending_count == 2u64 && first_pending_ok && second_pending_ok
+            assert call_count == 1u64 && done_tool_use
+        }
+    }
+}
+
+test "a tool call cut by finish_reason length never yields a tool_call" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup } {
+        scope {
+            let listener: std.os.Fd = std.sys.Net.listen(
+                std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+                std.sys.ListenOptions { backlog: 8i32 },
+            )?
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = std.sys.Net.local_port(listener)?
+            let base: str = "http://127.0.0.1:$port/v1"
+            let events: Vec<core.StreamEvent> = []
+            let server = fork {
+                try {
+                    serve_events_once(listener, [
+                        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_2","function":{"name":"write","arguments":"{\"path\":\"a.ts\",\"content\":\"half\"}"}}]}}]}"#,
+                        r#"{"choices":[{"delta":{},"index":0,"finish_reason":"length"}]}"#,
+                        "[DONE]",
+                    ])?
+                } catch {
+                    err => "server error: $err",
+                }
+            }
+            let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move src)
+            let result: core.StreamResult = stream_chat(
+                lv_demo_options(base),
+                lv_demo_request(move src.token()),
+                |ev: core.StreamEvent| -> bool {
+                    events.push(ev.clone())
+                    true
+                },
+            )
+            let _req: str = std.tasks.Task.join_ok(move server)
+            assert result.stop is .Length
+            assert result.tool_calls.len() == 0u64
+            let saw_call: bool = false
+            let saw_length_done: bool = false
+            for ev in events {
+                match ev {
+                    .ToolCall { .. } => saw_call = true,
+                    .Done { stop, .. } => if stop is .Length { saw_length_done = true },
+                    _ => (),
+                }
+            }
+            assert !saw_call && saw_length_done
+        }
+    }
+}
+
+test "stream_chat cancels a stalled loopback stream promptly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup } {
+        scope {
+            let listener: std.os.Fd = std.sys.Net.listen(
+                std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+                std.sys.ListenOptions { backlog: 8i32 },
+            )?
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = std.sys.Net.local_port(listener)?
+            let base: str = "http://127.0.0.1:$port/v1"
+            let sent: std.sync.WaitFlag = std.sync.WaitFlag.new()
+            defer sent.close()
+            let release: std.sync.WaitFlag = std.sync.WaitFlag.new()
+            defer release.close()
+            let seen: std.sync.WaitFlag = std.sync.WaitFlag.new()
+            defer seen.close()
+            let events: Vec<core.StreamEvent> = []
+            let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move src)
+            let server = fork {
+                try {
+                    serve_stall_once(
+                        listener,
+                        r#"{"choices":[{"delta":{"content":"one","tool_calls":[{"index":0,"id":"call_9","function":{"name":"bash","arguments":"{\"cmd"}}]}}]}"#,
+                        sent,
+                        release,
+                    )?
+                } catch {
+                    err => "server error: $err",
+                }
+            }
+            let canceler = fork {
+                let _ = seen.wait_timeout(2_000_000_000u64)
+                src.cancel()
+            }
+            let t0: u64 = std.sys.Clock.now()
+            let result: core.StreamResult = stream_chat(
+                lv_demo_options(base),
+                lv_demo_request(move src.token()),
+                |ev: core.StreamEvent| -> bool {
+                    match ev {
+                        .Text { delta } => if delta == "one" { seen.notify_all() },
+                        _ => (),
+                    }
+                    events.push(ev.clone())
+                    true
+                },
+            )
+            let t1: u64 = std.sys.Clock.now()
+            let elapsed: u64 = t1 - t0
+            release.notify_all()
+            let _ = std.tasks.Task.join_ok(move canceler)
+            let _: str = std.tasks.Task.join_ok(move server)
+            assert src.is_cancelled()
+            assert result.stop is .Aborted
+            assert elapsed < 1_000_000_000u64
+            let saw_call: bool = false
+            for ev in events {
+                match ev {
+                    .ToolCall { .. } => saw_call = true,
+                    _ => (),
+                }
+            }
+            assert !saw_call
+        }
+    }
+}
+
+test "pre-cancelled CancelSource aborts before dialing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup } {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        src.cancel()
+        let events: Vec<core.StreamEvent> = []
+        let result: core.StreamResult = stream_chat(
+            lv_demo_options("http://127.0.0.1:1/v1"),
+            lv_demo_request(move src.token()),
+            |ev: core.StreamEvent| -> bool {
+                events.push(ev.clone())
+                true
+            },
+        )
+        assert result.stop is .Aborted
+        assert events.len() == 1u64
+        let done_ok: bool = match events[0] {
+            .Done { stop, .. } => stop is .Aborted,
+            _ => false,
+        }
+        assert done_ok
+    }
+}
+
+test "transient statuses are retried and bad requests are not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup } {
+        assert transient(500u16) && transient(408u16) && transient(409u16)
+        assert transient(425u16) && transient(429u16) && transient(503u16)
+        assert !transient(400u16) && !transient(401u16) && !transient(404u16)
+        let e503 = lv_run_status(503u16, "no")?
+        assert e503.0 is .Error && e503.1 && e503.2 == "HTTP 503: no"
+        let e429 = lv_run_status(429u16, "slow")?
+        assert e429.0 is .Error && e429.1 && e429.2 == "HTTP 429: slow"
+        let e400 = lv_run_status(400u16, "bad")?
+        assert e400.0 is .Error && !e400.1 && e400.2 == "HTTP 400: bad"
+    }
+}
+
+test "a server that never answers yields a retryable error naming the host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+            std.sys.ListenOptions { backlog: 4i32 },
+        )?
+        let port: u16 = std.sys.Net.local_port(listener) ?? 0u16
+        std.sys.Net.close_quiet(move listener)
+        assert port > 0u16
+        let base: str = "http://127.0.0.1:$port/v1"
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let events: Vec<core.StreamEvent> = []
+        let result: core.StreamResult = stream_chat(
+            lv_demo_options(base),
+            lv_demo_request(move src.token()),
+            |ev: core.StreamEvent| -> bool {
+                events.push(ev.clone())
+                true
+            },
+        )
+        assert result.stop is .Error
+        let retry: bool = false
+        let message: str = ""
+        for ev in move events {
+            match ev {
+                .Error { message: msg, retry: r } => {
+                    message = msg
+                    retry = r
+                },
+                _ => (),
+            }
+        }
+        assert retry
+        assert message.contains("no answer from 127.0.0.1:$port after")
+        assert message.contains("a server timeout, or the server stopped?")
+    }
+}
+
+test "list_models reads each server style and /props for a lone model" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup } {
+        let strata = lv_list_case(200u16, r#"{"data":[{"id":"coder","meta":{"n_ctx":122880}}]}"#, Option.None, "")?
+        assert strata.1.len() == 1u64
+        let strata_models: Vec<Served> = match strata.0 {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert strata_models.len() == 1u64
+        assert strata_models[0].id == "coder"
+        assert (strata_models[0].context_window ?? 0u64) == 122_880u64
+        assert strata.1[0].contains("GET /v1/models HTTP/1.1")
+        assert !strata.1[0].contains("Authorization:")
+
+        let vllm = lv_list_case(200u16, r#"{"data":[{"id":"qwen","max_model_len":262144},{"id":"alt","context_length":131072},{"id":"lim","limit":{"context":65536}}]}"#, Option.None, "")?
+        let vllm_models: Vec<Served> = match vllm.0 {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert vllm_models.len() == 3u64
+        assert (vllm_models[0].context_window ?? 0u64) == 262_144u64
+        assert (vllm_models[1].context_window ?? 0u64) == 131_072u64
+        assert (vllm_models[2].context_window ?? 0u64) == 65_536u64
+
+        let router = lv_list_case(200u16, r#"{"data":[{"id":"small","status":{"args":["--port","0","--ctx-size","65536"]}},{"id":"c","status":{"args":["-c","4096"]}}]}"#, Option.None, "")?
+        let router_models: Vec<Served> = match router.0 {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert router_models.len() == 2u64
+        assert (router_models[0].context_window ?? 0u64) == 65_536u64
+        assert (router_models[1].context_window ?? 0u64) == 4_096u64
+
+        let single = lv_list_case(
+            200u16,
+            r#"{"data":[{"id":"one","meta":{"n_ctx_train":262144}}]}"#,
+            Option.Some(r#"{"default_generation_settings":{"n_ctx":32768}}"#),
+            "secret",
+        )?
+        assert single.1.len() == 2u64
+        let single_models: Vec<Served> = match single.0 {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert single_models.len() == 1u64
+        assert single_models[0].id == "one"
+        assert (single_models[0].context_window ?? 0u64) == 32_768u64
+        assert single.1[0].contains("Authorization: Bearer secret")
+        assert single.1[1].contains("GET /props HTTP/1.1")
+        assert single.1[1].contains("Authorization: Bearer secret")
+
+        let non_ok = lv_list_case(404u16, "no", Option.None, "")?
+        assert non_ok.1.len() == 1u64
+        let empty_ok: bool = match non_ok.0 {
+            .Ok(v) => v.len() == 0u64,
+            .Err(_) => false,
+        }
+        assert empty_ok
+    }
+}
+
+test "is_local detects loopback and private addresses" {
+    assert is_local("http://127.0.0.1:8085/v1")
+    assert is_local("http://192.168.1.20:8080/v1")
+    assert is_local("http://localhost:1234/v1")
+    assert is_local("http://172.20.0.1:8080/v1")
+    assert is_local("http://[::1]:8080/v1")
+    assert !is_local("https://api.openai.com/v1")
+    assert !is_local("https://openrouter.ai/api/v1")
+    assert !is_local("http://172.32.0.1:8080/v1")
+}

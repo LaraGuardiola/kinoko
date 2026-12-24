@@ -1,0 +1,150 @@
+namespace agent
+
+priv fn temp_dir(tag: str) -> str needs { std.sys.Fs } {
+    let dir: str = "/tmp/opencode/kinoko-jobs-${tag}-${std.sync.next_unique_id()}"
+    let _ = try { Result<(), std.sys.IoError>.Ok(std.sys.Fs.make_dir_all(dir)?) } catch {
+        std.sys.IoError { .. } => Result<(), std.sys.IoError>.Err(std.sys.IoError { path: dir.clone(), kind: std.sys.IoKind.Other { code: 0i32 } }),
+    }
+    dir
+}
+
+test "lastLines resolves carriage returns and strips colours and trailing blanks" {
+    let a: Vec<str> = last_lines("a\n 10%\r 50%\r100%\n\u{1b}[32mok\u{1b}[0m\n\n", 5u64)
+    assert a.len() == 3u64
+    assert (a.get_cloned(0u64) ?? "") == "a"
+    assert (a.get_cloned(1u64) ?? "") == "100%"
+    assert (a.get_cloned(2u64) ?? "") == "ok"
+    let b: Vec<str> = last_lines("1\n2\n3\n4", 2u64)
+    assert b.len() == 2u64 && (b.get_cloned(0u64) ?? "") == "3" && (b.get_cloned(1u64) ?? "") == "4"
+}
+
+test "elapsed and endNote wording" {
+    assert elapsed(45_000i64) == "45s"
+    assert elapsed(192_000i64) == "3m 12s"
+    assert elapsed(3_900_000i64) == "1h 5m"
+    provide { std.sys.Clock.Live } {
+        let job: Job = Job { id: 2u64, command: "make", cwd: "/p", pid: 1u32, started: 0i64, ended: .Some(192_000i64), state: JobState.Failed, code: .Some(2i32), log: "/l/2.log" }
+        let note: str = end_note(job, ["error: x"])
+        assert note == "[kinoko] Background job #2 failed (exit 2) after 3m 12s: `make`\nLast lines:\n```\nerror: x\n```\nFull output: /l/2.log"
+        let done: Job = Job { id: 2u64, command: "make", cwd: "/p", pid: 1u32, started: 0i64, ended: .Some(192_000i64), state: JobState.Done, code: .Some(0i32), log: "/l/2.log" }
+        assert end_note(done, []).contains("finished (exit 0) after 3m 12s: `make`\nIt printed nothing.")
+    }
+}
+
+test "a job runs on its own; its end is told with state, code and log" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = temp_dir("a")
+        defer {
+            let _ = try { Result<(), std.sys.IoError>.Ok(std.sys.Fs.remove_tree(dir)?) } catch {
+                std.sys.IoError { .. } => Result<(), std.sys.IoError>.Err(std.sys.IoError { path: dir.clone(), kind: std.sys.IoKind.Other { code: 0i32 } }),
+            }
+        }
+        let jobs = jobs_new(dir)
+        defer jobs_close(move jobs)
+        let at: u64 = now_ns()
+        let job: Job = jobs_start(jobs, "echo one; sleep 0.2; echo two", dir)
+        assert now_ns() - at < 100_000_000u64
+        assert job.id == 1u64
+        assert job.state is JobState.Running
+        assert jobs_running(jobs) == 1u64
+        assert jobs_wait_ended(jobs, job.id, 5000u64)
+        let ended: Vec<Job> = jobs_poll(jobs)
+        assert ended.len() == 1u64
+        let done: Job = ended.get_cloned(0u64) ?? job.clone()
+        assert done.state is JobState.Done
+        assert done.code == .Some(0i32)
+        assert jobs_running(jobs) == 0u64
+        let tail: Vec<str> = jobs_tail(jobs, job.id, 5u64)
+        assert tail.len() == 2u64 && (tail.get_cloned(0u64) ?? "") == "one" && (tail.get_cloned(1u64) ?? "") == "two"
+        let _ = pause_ms(20u64)
+        let log_text: str = std.sys.Fs.read_text(done.log) ?? ""
+        assert log_text.contains("one")
+        assert log_text.contains("two")
+    }
+}
+
+test "a failing job says its exit code and keeps stderr" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = temp_dir("b")
+        defer {
+            let _ = try { Result<(), std.sys.IoError>.Ok(std.sys.Fs.remove_tree(dir)?) } catch {
+                std.sys.IoError { .. } => Result<(), std.sys.IoError>.Err(std.sys.IoError { path: dir.clone(), kind: std.sys.IoKind.Other { code: 0i32 } }),
+            }
+        }
+        let jobs = jobs_new(dir)
+        defer jobs_close(move jobs)
+        let job: Job = jobs_start(jobs, "echo oops >&2; exit 3", dir)
+        assert jobs_wait_ended(jobs, job.id, 5000u64)
+        let ended: Vec<Job> = jobs_poll(jobs)
+        let done: Job = ended.get_cloned(0u64) ?? job.clone()
+        assert done.state is JobState.Failed
+        assert done.code == .Some(3i32)
+        let tail: Vec<str> = jobs_tail(jobs, job.id, 1u64)
+        assert tail.len() == 1u64 && (tail.get_cloned(0u64) ?? "") == "oops"
+    }
+}
+
+test "kill stops the process group; killAll stops the rest" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = temp_dir("c")
+        defer {
+            let _ = try { Result<(), std.sys.IoError>.Ok(std.sys.Fs.remove_tree(dir)?) } catch {
+                std.sys.IoError { .. } => Result<(), std.sys.IoError>.Err(std.sys.IoError { path: dir.clone(), kind: std.sys.IoKind.Other { code: 0i32 } }),
+            }
+        }
+        let jobs = jobs_new(dir)
+        defer jobs_close(move jobs)
+        let a: Job = jobs_start(jobs, "sleep 30 & sleep 30; wait", dir)
+        let b: Job = jobs_start(jobs, "sleep 30", dir)
+        assert jobs_kill(jobs, a.id)
+        assert !jobs_kill(jobs, a.id)
+        assert jobs_wait_ended(jobs, a.id, 5000u64)
+        let _ = jobs_poll(jobs)
+        let list: Vec<Job> = jobs_list(jobs)
+        let sa: Job = list.get_cloned(0u64) ?? a.clone()
+        assert sa.state is JobState.Killed
+        jobs_kill_all(jobs)
+        assert jobs_wait_ended(jobs, b.id, 5000u64)
+        let list2: Vec<Job> = jobs_list(jobs)
+        let sb: Job = list2.get_cloned(1u64) ?? b.clone()
+        assert sb.state is JobState.Killed
+    }
+}
+
+test "jobs_apply announces running count and wakes an idle agent with the end note" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = temp_dir("d")
+        defer {
+            let _ = try { Result<(), std.sys.IoError>.Ok(std.sys.Fs.remove_tree(dir)?) } catch {
+                std.sys.IoError { .. } => Result<(), std.sys.IoError>.Err(std.sys.IoError { path: dir.clone(), kind: std.sys.IoKind.Other { code: 0i32 } }),
+            }
+        }
+        let jobs = jobs_new(dir)
+        defer jobs_close(move jobs)
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        FakeCtl.script([answer_turn("saw it end")])
+        let job: Job = jobs_start(jobs, "sleep 0.1; echo fetched", dir)
+        jobs_apply(a, jobs)
+        assert jobs_wait_ended(jobs, job.id, 5000u64)
+        jobs_apply(a, jobs)
+        assert FakeCtl.request_count() == 1u64
+        let req0: FakeReq = FakeCtl.requests().get_cloned(0u64) ?? FakeReq { model: "", system: "" }
+        let first_msg: str = (req0.messages.get_cloned(0u64) ?? core.Message { id: "", role: core.Role.User }).content
+        assert first_msg.starts_with("[kinoko] Background job #1 finished (exit 0)")
+        assert first_msg.contains("fetched")
+        let events: Vec<core.AgentEvent> = take_events(a)
+        let counts: Vec<u64> = []
+        for ev in events {
+            match ev {
+                core.AgentEvent.Jobs { running } => counts.push(running),
+                _ => (),
+            }
+        }
+        assert counts.len() == 2u64
+        assert (counts.get_cloned(0u64) ?? 0u64) == 1u64
+        assert (counts.get_cloned(1u64) ?? 0u64) == 0u64
+        assert (last_assistant(a) ?? core.Message { id: "", role: core.Role.Assistant }).content == "saw it end"
+    }
+}

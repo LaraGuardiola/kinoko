@@ -1,0 +1,202 @@
+/// Shell detection and process-tree stopping helpers (src/shell.ts).
+namespace kinoko;
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ShellKind {
+    Posix,
+    GitBash,
+    PowerShell,
+}
+
+pub struct Shell {
+    pub name: str
+    pub kind: ShellKind
+    pub program: str
+    pub pre_args: Vec<str>
+    pub detached: bool
+}
+
+pub fn Shell.argv(s: Shell, command: str) -> Vec<str> {
+    shell_argv_for(s.kind, s.program, command)
+}
+
+priv fn shell_is_system32(path: str) -> bool {
+    let lower: str = std.text.lower(path)
+    let slashed: str = lower.replace("\\", "/")
+    slashed.contains("/system32/")
+}
+
+priv fn shell_argv_for(kind: ShellKind, program: str, command: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    out.push(program.clone())
+    match kind {
+        ShellKind.Posix => {
+            out.push("-c")
+            out.push(command.clone())
+        },
+        ShellKind.GitBash => {
+            out.push("-c")
+            out.push(command.clone())
+        },
+        ShellKind.PowerShell => {
+            out.push("-NoProfile")
+            out.push("-NonInteractive")
+            out.push("-Command")
+            out.push(command.clone())
+        },
+    }
+    out
+}
+
+/// Git for Windows' bash: on PATH (but not System32's WSL bash), or beside git.exe.
+pub fn git_bash_with(
+    which: str -> Option<str> from {},
+    exists: str -> bool from {},
+) -> Option<str> {
+    if which("bash") is .Some(on_path) {
+        if !shell_is_system32(on_path) { return .Some(on_path) }
+    }
+    let git: str = match which("git") {
+        .Some(g) => g,
+        .None => return .None,
+    }
+    let dir_opt: Option<str> = try {
+        .Some(std.path.parent(git)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let dir: str = match dir_opt {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    for up in ["..", "../.."] {
+        let base: str = std.path.normalize(std.path.join(dir, up))
+        let bash: str = std.path.normalize(std.path.join(std.path.join(base, "bin"), "bash.exe"))
+        if exists(bash) { return .Some(bash) }
+    }
+    .None
+}
+
+pub fn shell_for_with(
+    platform: str,
+    which: str -> Option<str> from {},
+    exists: str -> bool from {},
+) -> Shell {
+    if platform != "win32" {
+        return Shell {
+            name: "sh (POSIX shell)",
+            kind: .Posix,
+            program: "sh",
+            pre_args: ["-c"],
+            detached: true,
+        }
+    }
+    if git_bash_with(which, exists) is .Some(bash) {
+        return Shell {
+            name: "bash (Git for Windows)",
+            kind: .GitBash,
+            program: bash,
+            pre_args: ["-c"],
+            detached: false,
+        }
+    }
+    let ps: str = which("pwsh") ?? "powershell"
+    Shell {
+        name: "PowerShell (no bash here: write PowerShell commands)",
+        kind: .PowerShell,
+        program: ps,
+        pre_args: ["-NoProfile", "-NonInteractive", "-Command"],
+        detached: false,
+    }
+}
+
+priv fn shell_file_nonempty(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.exists(path)? {
+            let st: std.sys.Stat = std.sys.Fs.stat(path)?
+            st.len > 0u64
+        } else {
+            false
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn shell_current_platform() -> str {
+    match std.os.target() {
+        .Windows => "win32",
+        .MacOs => "darwin",
+        .Linux => "linux",
+        .Wasm => "wasm",
+    }
+}
+
+pub fn shell_for(platform: str) -> Shell needs { std.sys.Env, std.sys.Fs } {
+    shell_for_with(
+        platform,
+        { p => std.sys.which(p, std.sys.WhichMode.BinaryOnly) },
+        { p => shell_file_nonempty(p) },
+    )
+}
+
+/// The shell for this computer, detected on each call.
+pub fn shell() -> Shell needs { std.sys.Env, std.sys.Fs } {
+    shell_for(shell_current_platform())
+}
+
+pub fn user_shell_argv_with(
+    command: str,
+    env_shell: Option<str>,
+    platform: str,
+    sh: Shell,
+) -> Vec<str> {
+    if platform != "win32" {
+        let own: str = match env_shell {
+            .Some(s) => if s.len > 0u64 { s.clone() } else { "/bin/sh" },
+            .None => "/bin/sh",
+        }
+        let out: Vec<str> = Vec.new<str>()
+        out.push(own)
+        if command.len > 0u64 {
+            out.push("-c")
+            out.push(command.clone())
+        }
+        return out
+    }
+    if command.len > 0u64 {
+        return Shell.argv(sh, command)
+    }
+    let out: Vec<str> = Vec.new<str>()
+    out.push(sh.program.clone())
+    out
+}
+
+/// The user's own shell for `!command` / `/shell`; `command` runs in it, empty opens it.
+pub fn user_shell_argv(command: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let platform: str = shell_current_platform()
+    let sh: Shell = shell_for(platform.clone())
+    user_shell_argv_with(command, std.sys.Env.var("SHELL"), platform, sh)
+}
+
+/// Stops a process and everything it started: its group on Unix, its tree on Windows.
+pub fn kill_tree(pid: u64, signal: i32, platform: str) -> () needs { std.sys.Process } {
+    if platform == "win32" {
+        let cmd: std.sys.Command = std.sys.command("taskkill")
+        std.sys.arg(mut cmd, "/pid")
+        std.sys.arg(mut cmd, "${pid}")
+        std.sys.arg(mut cmd, "/T")
+        std.sys.arg(mut cmd, "/F")
+        cmd.stdout = std.sys.Stream.Null
+        cmd.stderr = std.sys.Stream.Null
+        let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
+        return ()
+    }
+    if pid == 0u64 { return () }
+    let cmd: std.sys.Command = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "kill -${signal} -- -${pid}")
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
+}

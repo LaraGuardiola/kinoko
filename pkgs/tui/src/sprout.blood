@@ -1,0 +1,70 @@
+/// Compaction animation: mushrooms sprouting one by one, then going one by one.
+namespace tui
+
+const SPROUT_SLOTS: u64 = 5u64
+const SPROUT_STEP_MS: u64 = 280u64
+const SPROUT_MUSHROOM: str = "🍄"
+
+pub fn sprouts(now_ms: u64) -> str {
+    let step: u64 = (now_ms / SPROUT_STEP_MS) % (SPROUT_SLOTS * 2u64)
+    let out: str = std.text.with_capacity(SPROUT_SLOTS * 8u64)
+    for i in 0..SPROUT_SLOTS {
+        let shown: bool = if step < SPROUT_SLOTS { i <= step } else { i > step - SPROUT_SLOTS }
+        if shown { out.push(SPROUT_MUSHROOM) } else { out.push("  ") }
+    }
+    out
+}
+
+pub fn push_commas(mut out: str, n: u64) {
+    let digits: str = std.text.with_capacity(24u64)
+    std.text.push_u64(mut digits, n)
+    let len: u64 = digits.len()
+    for i in 0..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 { out.push(",") }
+        out.push(digits[i..i + 1u64])
+    }
+}
+
+@derive(Copy)
+pub enum CompactPhase { Reading, Writing }
+
+@derive(Copy)
+pub struct CompactProgress {
+    pub phase: CompactPhase
+    pub done: u64
+    pub total: Option<u64> = .None
+}
+
+pub fn compacting_note(progress: CompactProgress, now_ms: u64) -> str {
+    let out: str = sprouts(now_ms)
+    out.push("  compacting… ")
+    match progress.phase {
+        .Writing => {
+            out.push("writing the summary · ")
+            push_commas(mut out, progress.done)
+            out.push(" tokens")
+        },
+        .Reading => {
+            if progress.done > 0u64 && progress.total is .Some(total) {
+                let t: u64 = match progress.total { .Some(v) => v, .None => 0u64 }
+                out.push("reading ")
+                push_commas(mut out, progress.done)
+                out.push(" / ")
+                push_commas(mut out, t)
+                out.push(" tokens")
+            } else {
+                out.push("reading ")
+                match progress.total {
+                    .Some(total) => {
+                        out.push("~")
+                        push_commas(mut out, total)
+                        out.push(" ")
+                    },
+                    .None => (),
+                }
+                out.push("tokens")
+            }
+        },
+    }
+    out
+}

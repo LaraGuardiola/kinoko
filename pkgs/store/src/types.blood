@@ -1,0 +1,60 @@
+/// Shared store-level structures: profiles and the extension/skill toggle kind.
+namespace store;
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Toggleable {
+    Extensions,
+    Skills,
+}
+
+pub fn Toggleable.name(t: Toggleable) -> str {
+    match t {
+        Toggleable.Extensions => "extensions",
+        Toggleable.Skills => "skills",
+    }
+}
+
+pub fn toggleable_from_name(s: str) -> Option<Toggleable> {
+    if s == "extensions" { Option.Some(Toggleable.Extensions) }
+    else if s == "skills" { Option.Some(Toggleable.Skills) }
+    else { Option.None }
+}
+
+/// A profile's list: every catalog entry ("*") or an explicit set of names.
+pub enum ProfileList {
+    All,
+    Names(Vec<str>),
+}
+
+/// A named set of extensions, skills, thinking level and approvals.
+pub struct Profile {
+    pub name: str
+    pub title: str
+    pub description: str = ""
+    pub extensions: ProfileList
+    pub skills: ProfileList
+    pub except: Option<Vec<str>> = .None
+    pub thinking: Option<str> = .None
+    pub approvals: Option<str> = .None
+}
+
+pub fn ProfileList.contains(list: ProfileList, name: str) -> bool {
+    match list {
+        ProfileList.All => true,
+        ProfileList.Names(names) => names.contains(name),
+    }
+}
+
+pub fn ProfileList.is_all(list: ProfileList) -> bool {
+    match list {
+        ProfileList.All => true,
+        ProfileList.Names(_) => false,
+    }
+}
+
+pub fn ProfileList.names(list: ProfileList) -> Option<Vec<str>> {
+    match list {
+        ProfileList.All => Option.None,
+        ProfileList.Names(names) => Option.Some(names.clone()),
+    }
+}

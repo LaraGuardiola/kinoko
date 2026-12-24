@@ -1,0 +1,152 @@
+namespace store.profiles_tests;
+
+priv fn wants_ext(p: store.Profile, name: str) -> bool {
+    store.profiles.profile_wants(p, store.Toggleable.Extensions, name)
+}
+
+priv fn wants_skills(p: store.Profile, name: str) -> bool {
+    store.profiles.profile_wants(p, store.Toggleable.Skills, name)
+}
+
+test "six built-in profiles, user overrides and new entries" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs } {
+        let builtins: Vec<store.Profile> = store.profiles.builtin_profiles()
+        assert builtins.len() == 6u64
+        assert builtins[0].name == "amanita"
+        assert builtins[0].title == "Amanita Muscaria"
+        assert builtins[1].title == "Shiitake"
+        assert builtins[2].title == "Psilocybe"
+        assert builtins[3].title == "Morchella"
+        assert builtins[4].title == "Cordyceps"
+        assert builtins[5].title == "Mycena"
+        assert wants_ext(builtins[0], "github")
+        assert !wants_ext(builtins[0], "plan-mode")
+        assert wants_skills(builtins[0], "anything")
+
+        std.sys.Fs.make_dir_all("/home/.kinoko")?
+        let raw: str = "{\"profiles\":[{\"name\":\"mycena\",\"thinking\":\"off\"},{\"name\":\"enoki\",\"title\":\"Enoki\",\"extensions\":[\"web\"],\"skills\":[]},{\"title\":\"nameless\"}]}"
+        std.sys.Fs.write_atomic("/home/.kinoko/profiles.json", raw)?
+        let all: Vec<store.Profile> = store.profiles.read_profiles("/home")
+        assert all.len() == 7u64
+        assert all[5].name == "mycena" && all[5].thinking == .Some("off")
+        assert all[5].title == "Mycena" && wants_ext(all[5], "permission-gate")
+        assert all[6].name == "enoki" && all[6].title == "Enoki"
+        assert wants_ext(all[6], "web") && !wants_ext(all[6], "github")
+    }
+}
+
+test "save profile persists override and active profile roundtrips" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs } {
+        assert store.profiles.current_profile("/home") is .None
+        assert store.profiles.active_profile("/home") is .None
+        let _ = store.profiles.save_current_profile("/home", "psi")?
+        assert store.profiles.current_profile("/home") == .Some("psi")
+        assert store.profiles.active_profile("/home") is .None
+
+        let custom: store.Profile = store.Profile {
+            name: "custom",
+            title: "Custom",
+            description: "user",
+            extensions: store.ProfileList.Names(["web"]),
+            skills: store.ProfileList.All,
+            except: .None,
+            thinking: .Some("low"),
+            approvals: .Some("auto"),
+        }
+        let _ = store.profiles.save_profile("/home", custom)?
+        let all: Vec<store.Profile> = store.profiles.read_profiles("/home")
+        assert all.len() == 7u64
+        assert wants_ext(all[6], "web") && !wants_ext(all[6], "github")
+        assert wants_skills(all[6], "any")
+
+        let _ = store.profiles.save_current_profile("/home", "shiitake")?
+        if store.profiles.active_profile("/home") is .Some(p) {
+            assert p.name == "shiitake" && p.thinking == .Some("medium")
+        } else { assert false }
+    }
+}
+
+test "plan_profile mirrors applyProfile ordering, counts, missing and note" (seed: u64) {
+    let _ = seed
+    let profile: store.Profile = store.Profile {
+        name: "t",
+        title: "Test",
+        description: "",
+        extensions: store.ProfileList.Names(["web", "github", "check-early", "nowhere"]),
+        skills: store.ProfileList.Names(["write-kinoko-extension"]),
+        except: .None,
+        thinking: .Some("medium"),
+        approvals: .None,
+    }
+    let extensions: Vec<store.profiles.ProfileEntry> = [
+        store.profiles.ProfileEntry { name: "web", here: true, installed: false, enabled: false, shared: false },
+        store.profiles.ProfileEntry { name: "github", here: true, installed: true, enabled: false, shared: false },
+        store.profiles.ProfileEntry { name: "cliamp", here: true, installed: true, enabled: true, shared: false },
+        store.profiles.ProfileEntry { name: "check-early", here: true, installed: true, enabled: true, shared: false },
+    ]
+    let skills: Vec<store.profiles.ProfileEntry> = [
+        store.profiles.ProfileEntry { name: "omarchy", here: true, installed: true, enabled: true, shared: true },
+        store.profiles.ProfileEntry { name: "write-kinoko-extension", here: true, installed: false, enabled: false, shared: false },
+    ]
+    let plan: store.profiles.ProfilePlan = store.profiles.plan_profile(profile, extensions, skills)
+    assert plan.steps.len() == 5u64
+    assert plan.steps[0].kind == store.Toggleable.Extensions && plan.steps[0].name == "web" && plan.steps[0].change == "install"
+    assert plan.steps[1].name == "github" && plan.steps[1].change == "enable"
+    assert plan.steps[2].name == "cliamp" && plan.steps[2].change == "disable"
+    assert plan.steps[3].kind == store.Toggleable.Skills && plan.steps[3].name == "omarchy" && plan.steps[3].change == "disable"
+    assert plan.steps[4].name == "write-kinoko-extension" && plan.steps[4].change == "install"
+    assert plan.missing.len() == 1u64 && plan.missing[0] == "nowhere"
+    let counts: store.profiles.ProfileApplySummary = store.profiles.plan_summary(plan)
+    assert counts.installed == 2u64 && counts.on == 1u64 && counts.off == 2u64
+    assert store.profiles.apply_profile_note(profile, plan) == "Test: 2 installed, 1 on, 2 off; thinking medium; not found: nowhere"
+}
+
+test "Amanita: everything in catalogs on but plan-mode, nothing asked" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs } {
+        let amanita: store.Profile = store.profiles.builtin_profiles()[0]
+        let extensions: Vec<store.profiles.ProfileEntry> = [
+            store.profiles.ProfileEntry { name: "web", here: true, installed: false, enabled: false, shared: false },
+            store.profiles.ProfileEntry { name: "plan-mode", here: true, installed: true, enabled: true, shared: false },
+        ]
+        let skills: Vec<store.profiles.ProfileEntry> = [
+            store.profiles.ProfileEntry { name: "ffmpeg", here: true, installed: true, enabled: false, shared: true },
+        ]
+        let plan: store.profiles.ProfilePlan = store.profiles.plan_profile(amanita, extensions, skills)
+        assert plan.steps.len() == 3u64
+        assert plan.steps[0].change == "install" && plan.steps[0].name == "web"
+        assert plan.steps[1].change == "disable" && plan.steps[1].name == "plan-mode"
+        assert plan.steps[2].kind == store.Toggleable.Skills && plan.steps[2].change == "enable" && plan.steps[2].name == "ffmpeg"
+        assert store.profiles.apply_profile_note(amanita, plan) == "Amanita Muscaria: 1 installed, 1 on, 1 off; thinking high; nothing asked"
+
+        let _ = store.profiles.apply_profile_data("/home", amanita)?
+        assert store.profiles.current_profile("/home") == .Some("amanita")
+        assert store.config.load_saved_thinking("/home") == .Some("high")
+        if store.profiles.active_profile("/home") is .Some(p) {
+            assert p.title == "Amanita Muscaria"
+        } else { assert false }
+
+        let no_think: store.Profile = store.Profile {
+            name: "nt", title: "NoThink", description: "",
+            extensions: store.ProfileList.Names([]), skills: store.ProfileList.Names([]),
+            except: .None, thinking: .None, approvals: .None,
+        }
+        store.config.save_thinking("/home", "low")?
+        let _ = store.profiles.apply_profile_data("/home", no_think)?
+        assert store.config.load_saved_thinking("/home") == .Some("low")
+    }
+}
+
+test "malformed profiles and current files are ignored" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/.kinoko")?
+        std.sys.Fs.write_atomic("/home/.kinoko/profiles.json", "not json")?
+        std.sys.Fs.write_atomic("/home/.kinoko/profile.json", "[1,2]")?
+        assert store.profiles.read_profiles("/home").len() == 6u64
+        assert store.profiles.current_profile("/home") is .None
+        assert store.profiles.active_profile("/home") is .None
+    }
+}

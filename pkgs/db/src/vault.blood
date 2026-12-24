@@ -1,0 +1,103 @@
+/// Passphrase-sealed files using Argon2id + AES-256-GCM from `std.crypto`.
+/// This is NOT the Kino Post-Quantum X25519-ML-KEM-768 page VFS; it is a portable sealed
+/// backup/export alternative available in Blood today.
+namespace kinoko_db
+
+pub const VAULT_MAGIC: str = "KBV1"
+pub const VAULT_AAD: str = "kinoko-db-vault-v1"
+/// magic(4) + mem_kib(4) + iterations(4) + parallelism(4) + salt(16) + nonce(12)
+pub const VAULT_HEADER_LEN: u64 = 44u64
+
+@derive(Copy)
+pub enum VaultError {
+    Random,
+    Kdf,
+    Seal,
+    Malformed,
+    BadTag,
+    Io,
+}
+
+@derive(Copy)
+pub struct VaultParams {
+    pub mem_kib: u32 = 65_536u32,
+    pub iterations: u32 = 3u32,
+    pub parallelism: u32 = 4u32,
+}
+
+pub fn vault_default_params() -> VaultParams {
+    VaultParams {}
+}
+
+priv fn valid_params(params: VaultParams) -> bool {
+    params.mem_kib >= 8u32 && params.mem_kib <= 1_048_576u32 &&
+        params.iterations >= 1u32 && params.iterations <= 16u32 &&
+        params.parallelism >= 1u32 && params.parallelism <= 16u32
+}
+
+priv fn derive_vault_key(passphrase: str, salt: [u8], params: VaultParams) -> Vec<u8> fails { VaultError } {
+    let pass: [u8] = passphrase
+    let key: Vec<u8> = try {
+        std.crypto.argon2id(pass, salt, params.mem_kib, params.iterations, params.parallelism, 32u64)?
+    } catch { _ => fail VaultError.Kdf }
+    key
+}
+
+/// Seal `plain` into a self-describing `KBV1 || params || salt || nonce || AES-256-GCM` buffer.
+pub fn seal_bytes(plain: [u8], passphrase: str, params: VaultParams) -> Vec<u8> needs { std.sys.Random } fails { VaultError } {
+    if !valid_params(params) { fail VaultError.Malformed }
+    let salt: Vec<u8> = try { std.sys.Random.bytes(16u64)? } catch { _ => fail VaultError.Random }
+    let nonce: Vec<u8> = try { std.sys.Random.bytes(12u64)? } catch { _ => fail VaultError.Random }
+    let key: Vec<u8> = derive_vault_key(passphrase, salt.view_of(), params)?
+    let sealed = std.bytes.Bytes.with_capacity(plain.len() + 16u64)
+    try {
+        std.crypto.aes_gcm_seal(key.view_of(), nonce.view_of(), VAULT_AAD, plain, mut sealed)?
+    } catch { _ => fail VaultError.Seal }
+    let out: Vec<u8> = Vec.with_capacity(VAULT_HEADER_LEN + sealed.len())
+    out.push_bytes(VAULT_MAGIC)
+    let header_fields: [u8; 12] = [0u8; 12]
+    std.bytes.store_u32_le_slice(mut header_fields, 0u64, params.mem_kib)
+    std.bytes.store_u32_le_slice(mut header_fields, 4u64, params.iterations)
+    std.bytes.store_u32_le_slice(mut header_fields, 8u64, params.parallelism)
+    out.push_bytes(header_fields)
+    out.push_bytes(salt.view_of())
+    out.push_bytes(nonce.view_of())
+    out.push_bytes(sealed.view_of())
+    out
+}
+
+/// Open a `KBV1` sealed byte buffer; fails `BadTag` on any tamper or wrong passphrase.
+pub fn open_bytes(sealed_raw: [u8], passphrase: str) -> Vec<u8> fails { VaultError } {
+    if sealed_raw.len() < VAULT_HEADER_LEN + 16u64 { fail VaultError.Malformed }
+    if sealed_raw[0..4] != b"KBV1" { fail VaultError.Malformed }
+    let params: VaultParams = VaultParams {
+        mem_kib: std.bytes.load_u32_le(sealed_raw, 4u64),
+        iterations: std.bytes.load_u32_le(sealed_raw, 8u64),
+        parallelism: std.bytes.load_u32_le(sealed_raw, 12u64),
+    }
+    if !valid_params(params) { fail VaultError.Malformed }
+    let salt: [u8] = sealed_raw[16..32]
+    let nonce: [u8] = sealed_raw[32..44]
+    let key: Vec<u8> = derive_vault_key(passphrase, salt, params)?
+    let out = std.bytes.Bytes.with_capacity(sealed_raw.len() - VAULT_HEADER_LEN)
+    try {
+        std.crypto.aes_gcm_open(key.view_of(), nonce, VAULT_AAD, sealed_raw[44..], mut out)?
+    } catch { std.crypto.AeadError.BadTag => fail VaultError.BadTag, _ => fail VaultError.Seal }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn seal_file(src_path: str, dst_path: str, passphrase: str, params: VaultParams) -> u64 needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    let plain: Vec<u8> = try { std.sys.Fs.read(src_path)? } catch { _ => fail VaultError.Io }
+    let sealed: Vec<u8> = seal_bytes(plain.view_of(), passphrase, params)?
+    let written: u64 = sealed.len()
+    try { std.sys.Fs.write(dst_path, sealed)? } catch { _ => fail VaultError.Io }
+    written
+}
+
+pub fn open_file(src_path: str, dst_path: str, passphrase: str) -> u64 needs { std.sys.Fs } fails { VaultError } {
+    let sealed_raw: Vec<u8> = try { std.sys.Fs.read(src_path)? } catch { _ => fail VaultError.Io }
+    let plain: Vec<u8> = open_bytes(sealed_raw.view_of(), passphrase)?
+    let written: u64 = plain.len()
+    try { std.sys.Fs.write(dst_path, plain)? } catch { _ => fail VaultError.Io }
+    written
+}

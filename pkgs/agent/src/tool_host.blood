@@ -1,0 +1,17 @@
+/// Production tool host: the six built-in tools from pkgs/tools.
+namespace agent
+
+pub layer ToolHost.Kinoko: ToolHost needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.tasks.Tasks,
+    ktools.TrackerStore,
+} {
+    fn run(name: str, args: std.json.Value, ctx: core.ToolContext) -> core.ToolResult {
+        ktools.run_tool(name, args, ctx)
+    }
+    fn read_only(name: str) -> bool {
+        name == "read" || name == "search" || name == "todo"
+    }
+}

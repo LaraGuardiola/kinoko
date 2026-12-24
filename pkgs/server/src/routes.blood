@@ -1,0 +1,337 @@
+/// HTTP routes and WebSocket upgrades for `kinoko serve` protocol v1.
+namespace server
+
+const R_HEALTH: u32 = 1
+const R_PAIR: u32 = 2
+const R_DEVICE: u32 = 3
+const R_AGENTS: u32 = 4
+const R_WS: u32 = 5
+const R_SPEECH_GET: u32 = 6
+const R_SPEECH_POST: u32 = 7
+const R_PUBSUB: u32 = 8
+const R_PUBSUB_SESSIONS: u32 = 9
+const R_LAB: u32 = 10
+const R_STATUS: u32 = 11
+const R_STATIC: u32 = 12
+
+struct PendingUpgrade {
+    rid: u64,
+    kind: u8,
+    device_id: str,
+    device_name: str,
+}
+
+pub layer HubRoutes(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    devices_file: str,
+    sessions_dir: str,
+    uploads_dir: str,
+    version: str,
+    lab_root: str,
+    speech_config: str,
+    speech_voices: str,
+    lan_urls: Vec<str>,
+    lan_fingerprint: str,
+    is_lan: bool,
+): http.Exchange needs {
+    std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, http.Client,
+} {
+    let failures: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new<Vec<u64>>([])
+    let upgrades: std.sync.Mutex<Vec<PendingUpgrade>> = std.sync.Mutex.new<Vec<PendingUpgrade>>([])
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/v1/health", R_HEALTH)?
+        b.add(http.Method.Post, "/v1/pair", R_PAIR)?
+        b.add(http.Method.Delete, "/v1/device", R_DEVICE)?
+        b.add(http.Method.Get, "/v1/agents", R_AGENTS)?
+        b.add(http.Method.Get, "/v1/ws", R_WS, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
+        b.add(http.Method.Get, "/v1/speech", R_SPEECH_GET)?
+        b.add(http.Method.Post, "/v1/speech", R_SPEECH_POST)?
+        b.add(http.Method.Get, "/ws", R_PUBSUB, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
+        b.add(http.Method.Get, "/ws/sessions", R_PUBSUB_SESSIONS, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
+        b.add(http.Method.Get, "/api/hub/status", R_STATUS)?
+        b.add(http.Method.Get, "/lab", R_LAB)?
+        b.add(http.Method.Get, "/*rest", R_STATIC)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match meta.route_id {
+            R_HEALTH => {
+                let o: std.json.ObjectBuilder = jobj()
+                o.push("name", jstr("kinoko"))
+                o.push("version", jstr(version))
+                o.push("protocol", ju64(PROTOCOL))
+                http.Outcome.Reply(http.Response.json(200u16, o.finish()))
+            },
+            R_PAIR => http.Outcome.Reply(handle_pair(req, devices_file, version, lan_urls, lan_fingerprint, failures)),
+            R_STATUS => {
+                let o: std.json.ObjectBuilder = jobj()
+                o.push("ok", jbool(true))
+                o.push("pid", ju64(std.sys.Process.pid().to_u64()))
+                let now: u64 = std.sys.Clock.now() / 1_000_000u64
+                let started: u64 = hub_started_ms(state)
+                o.push("uptimeMs", ju64(if now > started { now - started } else { 0u64 }))
+                o.push("dbAvailable", jbool(false))
+                o.push("wsEnabled", jbool(true))
+                http.Outcome.Reply(http.Response.json(200u16, o.finish()))
+            },
+            R_WS | R_PUBSUB | R_PUBSUB_SESSIONS => {
+                let is_device: bool = meta.route_id == R_WS
+                if is_device {
+                    match auth_device(req, devices_file) {
+                        .None => http.Outcome.Reply(unauthorized()),
+                        .Some(dev) => upgrade_outcome(
+                            meta, req, upgrades, state, 0u8, dev.id, dev.name, devices_file,
+                        ),
+                    }
+                } else if is_lan {
+                    match auth_device(req, devices_file) {
+                        .None => http.Outcome.Reply(unauthorized()),
+                        .Some(_) => upgrade_outcome(meta, req, upgrades, state, 1u8, "", "", devices_file),
+                    }
+                } else {
+                    upgrade_outcome(meta, req, upgrades, state, 1u8, "", "", devices_file)
+                }
+            },
+            R_AGENTS => match auth_device(req, devices_file) {
+                .None => http.Outcome.Reply(unauthorized()),
+                .Some(_) => {
+                    let o: std.json.ObjectBuilder = jobj()
+                    o.push("agents", hub_agents_list_json(state))
+                    http.Outcome.Reply(http.Response.json(200u16, o.finish()))
+                },
+            },
+            R_SPEECH_GET | R_SPEECH_POST => match auth_device(req, devices_file) {
+                .None => http.Outcome.Reply(unauthorized()),
+                .Some(_) => {
+                    let method: http.Method = if meta.route_id == R_SPEECH_GET { http.Method.Get } else { http.Method.Post }
+                    let res: http.Response = speech_response(method, req.body_bytes(), speech_config, speech_voices)
+                    http.Outcome.Reply(res)
+                },
+            },
+            R_DEVICE => match auth_device(req, devices_file) {
+                .None => http.Outcome.Reply(unauthorized()),
+                .Some(dev) => {
+                    let dp: str = devices_file.clone()
+                    let d: integrations.devices.Devices = integrations.devices.Devices.new(move dp)
+                    let _ = d.revoke(dev.id) ?? false  // ignore storage failure
+                    hub_device_closed(state, dev.id)
+                    let o: std.json.ObjectBuilder = jobj()
+                    o.push("ok", jbool(true))
+                    http.Outcome.Reply(http.Response.json(200u16, o.finish()))
+                },
+            },
+            R_LAB | R_STATIC => {
+                let raw: str = try {
+                    std.bytes.to_str(req.path())?
+                } catch {
+                    std.Malformed { .. } => return http.Outcome.Reply(http.Response.status(400u16)),
+                }
+                let rel: str = static_rel_path(raw)
+                let res: http.Response = serve_static(lab_root, rel, req.method())
+                http.Outcome.Reply(res)
+            },
+            _ => http.Outcome.Reply(http.Response.json(meta.match_status, err_obj("not found"))),
+        }
+    }
+
+    fn on_upgrade(
+        meta: http.RequestMeta,
+        flight: http.FlightId,
+        move detached: http.DetachedConn,
+    ) -> Option<http.DetachedConn> {
+        let rid: u64 = flight.raw()
+        let found: Option<PendingUpgrade> = std.sync.Mutex.with<Vec<PendingUpgrade>, Option<PendingUpgrade>>(upgrades, |mut v: Vec<PendingUpgrade>| -> Option<PendingUpgrade> {
+            let out: Option<PendingUpgrade> = .None
+            let keep: Vec<PendingUpgrade> = []
+            for i in 0..v.len() {
+                if out is .None && v[i].rid == rid {
+                    out = .Some(v[i].clone())
+                } else {
+                    keep.push(v[i].clone())
+                }
+            }
+            v.clear()
+            for p in keep { v.push(p.clone()) }
+            out
+        })
+        match found {
+            .None => .Some(move detached),
+            .Some(p) => {
+                let (_id, fd, buffered): (http.ConnId, i32, std.bytes.Bytes) = http.DetachedConn.into_raw(move detached)
+                let _ = hub_enqueue_conn(state, fd, move buffered, p.kind, p.device_id.clone(), p.device_name.clone())
+                .None
+            },
+        }
+    }
+}
+
+priv fn err_obj(msg: str) -> std.json.Value {
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("error", jstr(msg))
+    o.finish()
+}
+
+priv fn unauthorized() -> http.Response {
+    http.Response.json(401u16, err_obj("not paired: scan the code from `kinoko serve pair`"))
+}
+
+priv fn query_param(raw: [u8], name: str) -> str {
+    let s: str = std.text.from_utf8_lossy(raw)
+    let parts: Vec<str> = std.text.split(s, "&")
+    let prefix: str = "${name}="
+    for part in parts {
+        if part.starts_with(prefix) {
+            return part[prefix.len()..part.len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn auth_token(req: http.Request) -> str {
+    match req.bearer() {
+        .Some(t) => t,
+        .None => query_param(req.query(), "token"),
+    }
+}
+
+priv fn auth_device(req: http.Request, devices_file: str) -> Option<integrations.devices.Device>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let token: str = auth_token(req)
+    if token.len() == 0u64 { return .None }
+    let dp: str = devices_file.clone()
+    let d: integrations.devices.Devices = integrations.devices.Devices.new(move dp)
+    let now: u64 = std.sys.Clock.now() / 1_000_000u64
+    let got: Result<Option<integrations.devices.Device>, std.sys.IoError> = try {
+        Result.Ok(d.check(token, now)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match got {
+        .Ok(dev) => dev,
+        .Err(_) => .None,
+    }
+}
+
+priv fn handle_pair(
+    req: http.Request,
+    devices_file: str,
+    version: str,
+    lan_urls: Vec<str>,
+    lan_fingerprint: str,
+    failures: std.sync.Mutex<Vec<u64>>,
+) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now() / 1_000_000u64
+    let blocked: bool = std.sync.Mutex.with<Vec<u64>, bool>(failures, |mut f: Vec<u64>| -> bool {
+        let kept: Vec<u64> = []
+        for i in 0..f.len() {
+            if now < f[i] + 60_000u64 || f[i] > now { kept.push(f[i]) }
+        }
+        f.clear()
+        for t in kept { f.push(t) }
+        f.len() >= 10u64
+    })
+    if blocked {
+        return http.Response.json(429u16, err_obj("too many attempts: wait a minute"))
+    }
+    let body_str: str = std.text.from_utf8_lossy(req.body_bytes())
+    let parsed: Option<std.json.Value> = parse(body_str)
+    let .Some(body) = parsed else {
+        record_failure(failures, now)
+        return http.Response.json(403u16, err_obj("that pairing code is wrong, used or expired: run `kinoko serve pair` for a new one"))
+    }
+    let code: str = field_str(body, "code") ?? ""
+    let name: str = field_str(body, "name") ?? "phone"
+    if code.len() == 0u64 {
+        record_failure(failures, now)
+        return http.Response.json(403u16, err_obj("that pairing code is wrong, used or expired: run `kinoko serve pair` for a new one"))
+    }
+    let dp: str = devices_file.clone()
+    let d: integrations.devices.Devices = integrations.devices.Devices.new(move dp)
+    let paired_res: Result<Option<integrations.devices.Paired>, str> = try {
+        Result.Ok(d.pair(code, name, now)?)
+    } catch {
+        _ => Result.Err("pair failed"),
+    }
+    match paired_res {
+        .Err(_) => http.Response.json(500u16, err_obj("could not save the paired device")),
+        .Ok(.None) => {
+            record_failure(failures, now)
+            http.Response.json(403u16, err_obj("that pairing code is wrong, used or expired: run `kinoko serve pair` for a new one"))
+        },
+        .Ok(.Some(paired)) => {
+            let o: std.json.ObjectBuilder = jobj()
+            o.push("token", jstr(paired.token))
+            let dev: std.json.ObjectBuilder = jobj()
+            dev.push("id", jstr(paired.device.id))
+            dev.push("name", jstr(paired.device.name))
+            o.push("device", dev.finish())
+            o.push("version", jstr(version))
+            o.push("protocol", ju64(PROTOCOL))
+            if lan_urls.len() > 0u64 {
+                let l: std.json.ObjectBuilder = jobj()
+                let arr: std.json.Value = jarr()
+                for u in lan_urls { jpush(mut arr, jstr(u)) }
+                l.push("urls", arr)
+                l.push("fingerprint", jstr(lan_fingerprint))
+                o.push("lan", l.finish())
+            }
+            http.Response.json(200u16, o.finish())
+        },
+    }
+}
+
+priv fn record_failure(failures: std.sync.Mutex<Vec<u64>>, now: u64) {
+    std.sync.Mutex.with<Vec<u64>, ()>(failures, |mut f: Vec<u64>| {
+        if f.len() >= 64u64 { let _ = f.try_remove(0u64) }
+        f.push(now)
+    })
+}
+
+priv fn upgrade_outcome(
+    meta: http.RequestMeta,
+    req: http.Request,
+    upgrades: std.sync.Mutex<Vec<PendingUpgrade>>,
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    kind: u8,
+    device_id: str,
+    device_name: str,
+    devices_file: str,
+) -> http.Outcome {
+    let _ = state
+    let _ = devices_file
+    let proto_opt: Option<str> = http.RequestHead.upgrade_protocol(req.head, req.rx.view_of())
+    let is_ws: bool = match proto_opt {
+        .Some(v) => v == "websocket",
+        .None => false,
+    }
+    if !is_ws {
+        return http.Outcome.Reply(http.Response.text(400u16, "expected a WebSocket"))
+    }
+    let key_opt: Option<str> = req.header("Sec-WebSocket-Key")
+    let .Some(key) = key_opt else {
+        return http.Outcome.Reply(http.Response.text(400u16, "expected a WebSocket"))
+    }
+    let accept: str = http.websocket_accept_key(key)
+    if accept.len() == 0u64 {
+        return http.Outcome.Reply(http.Response.text(400u16, "expected a WebSocket"))
+    }
+    let head: http.ResponseHead = http.ResponseHead.new(101u16)
+    let _ = head.headers.set("Upgrade", "websocket") ?? ()
+    let _ = head.headers.set("Connection", "Upgrade") ?? ()
+    let _ = head.headers.set("Sec-WebSocket-Accept", accept) ?? ()
+    let rid: u64 = meta.request_id
+    std.sync.Mutex.with<Vec<PendingUpgrade>, ()>(upgrades, |mut v: Vec<PendingUpgrade>| {
+        if v.len() > 256u64 { let _ = v.try_remove(0u64) }
+        v.push(PendingUpgrade { rid, kind, device_id: device_id.clone(), device_name: device_name.clone() })
+    })
+    http.Outcome.Upgrade { head: move head, flight: http.FlightId.new(rid) }
+}
+
+priv fn static_rel_path(raw: str) -> str {
+    if raw == "/" || raw == "/lab" || raw == "/lab/" { return "index.html" }
+    if raw.starts_with("/lab/") {
+        return raw[5u64..raw.len()].clone()
+    }
+    std.text.trim_matches(raw, "/")
+}

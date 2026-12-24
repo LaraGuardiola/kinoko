@@ -1,0 +1,166 @@
+/// Post-Quantum identity management matching `src/db/keys.ts`.
+namespace kinoko_db
+
+pub const PQ_PUBLIC_KEY_BYTES: u64 = 1216u64
+pub const PQ_SECRET_KEY_BYTES: u64 = 2464u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum IdentityError {
+    Invalid,
+    CorruptKey,
+    Io,
+    Json,
+    Random,
+    Crypto,
+}
+
+@derive(std.Json)
+priv struct StoredPqIdentity {
+    version: u64,
+    algorithm: str,
+    @std.Json(rename: "createdAt") created_at: i64,
+    @std.Json(rename: "rotatedAt", omit_empty: true) rotated_at: Option<i64> = .None,
+    @std.Json(rename: "publicKeyBase64") public_key_base64: str,
+    @std.Json(rename: "secretKeyBase64") secret_key_base64: str,
+}
+
+pub struct RotatedPqIdentity {
+    pub previous: Option<core.PqIdentity>,
+    pub current: core.PqIdentity,
+    pub path: str,
+}
+
+pub fn kinoko_dir(home_dir: str) -> str {
+    std.path.join(home_dir, ".kinoko")
+}
+
+pub fn pq_identity_path(home_dir: str) -> str {
+    std.path.join(kinoko_dir(home_dir), "identity.pq.json")
+}
+
+priv fn chmod_private_dir(dir: str) needs { std.sys.Fs } fails { IdentityError } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let fd = std.sys.Fs.open(dir, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 448u32)?
+    } catch {
+        _ => fail IdentityError.Io,
+    }
+}
+
+priv fn chmod_private_file(path: str) needs { std.sys.Fs } fails { IdentityError } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 384u32)?
+    } catch {
+        _ => fail IdentityError.Io,
+    }
+}
+
+pub fn create_pq_identity_from_key_pair(kp: HybridKeyPair, created_at: i64, rotated_at: Option<i64>) -> core.PqIdentity fails { IdentityError } {
+    if kp.public_key.len() != PQ_PUBLIC_KEY_BYTES || kp.secret_key.len() != PQ_SECRET_KEY_BYTES {
+        fail IdentityError.CorruptKey
+    }
+    core.PqIdentity {
+        version: 1u64,
+        algorithm: "X25519-ML-KEM-768",
+        created_at,
+        rotated_at,
+        public_key: kp.public_key.clone(),
+        secret_key: kp.secret_key.clone(),
+    }
+}
+
+pub fn save_pq_identity(identity: core.PqIdentity, home_dir: str) needs { std.sys.Fs } fails { IdentityError } {
+    if identity.version != 1u64 || identity.algorithm != "X25519-ML-KEM-768" {
+        fail IdentityError.Invalid
+    }
+    if identity.public_key.len() != PQ_PUBLIC_KEY_BYTES || identity.secret_key.len() != PQ_SECRET_KEY_BYTES {
+        fail IdentityError.CorruptKey
+    }
+    let path: str = pq_identity_path(home_dir)
+    let dir: str = kinoko_dir(home_dir)
+    chmod_private_dir(dir)?
+    let payload = StoredPqIdentity {
+        version: 1u64,
+        algorithm: identity.algorithm.clone(),
+        created_at: identity.created_at,
+        rotated_at: identity.rotated_at,
+        public_key_base64: std.enc.base64_str(identity.public_key.view_of(), .Standard),
+        secret_key_base64: std.enc.base64_str(identity.secret_key.view_of(), .Standard),
+    }
+    let text: str = "${std.json.encode_pretty<StoredPqIdentity>(payload)}\n"
+    let tmp: str = "${path}.tmp"
+    try {
+        std.sys.write_text(tmp, text)?
+        chmod_private_file(tmp)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        _ => {
+            let _ = std.sys.Fs.remove(tmp) ?? ()
+            fail IdentityError.Io
+        },
+    }
+    chmod_private_file(path)?
+}
+
+priv fn decode_b64(s: str) -> Vec<u8> fails { IdentityError } {
+    try { std.enc.base64_decode_vec(s, .Standard)? } catch { _ => fail IdentityError.Invalid }
+}
+
+pub fn load_or_create_pq_identity(home_dir: str) -> core.PqIdentity needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { IdentityError } {
+    let path: str = pq_identity_path(home_dir)
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { _ => fail IdentityError.Io }
+    if !exists {
+        let kp: HybridKeyPair = try { hybrid_generate_key_pair()? } catch { _ => fail IdentityError.Random }
+        let now: i64 = std.time.wall_ns() / 1_000_000i64
+        let identity: core.PqIdentity = create_pq_identity_from_key_pair(kp, now, .None)?
+        save_pq_identity(identity, home_dir)?
+        return identity
+    }
+    chmod_private_dir(kinoko_dir(home_dir))?
+    chmod_private_file(path)?
+    let raw: str = try { std.sys.Fs.read_text(path)? } catch { _ => fail IdentityError.Io }
+    let stored: StoredPqIdentity = try {
+        std.json.decode<StoredPqIdentity>(raw)?
+    } catch {
+        _ => fail IdentityError.Json,
+    }
+    if stored.version != 1u64 || stored.algorithm != "X25519-ML-KEM-768" {
+        fail IdentityError.Invalid
+    }
+    let public_key: Vec<u8> = decode_b64(stored.public_key_base64)?
+    let secret_key: Vec<u8> = decode_b64(stored.secret_key_base64)?
+    if public_key.len() != PQ_PUBLIC_KEY_BYTES || secret_key.len() != PQ_SECRET_KEY_BYTES {
+        fail IdentityError.CorruptKey
+    }
+    core.PqIdentity {
+        version: 1u64,
+        algorithm: "X25519-ML-KEM-768",
+        created_at: stored.created_at,
+        rotated_at: stored.rotated_at,
+        public_key,
+        secret_key,
+    }
+}
+
+pub fn rotate_pq_identity(home_dir: str) -> RotatedPqIdentity needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { IdentityError } {
+    let path: str = pq_identity_path(home_dir)
+    let has_previous: bool = try { std.sys.Fs.exists(path)? } catch { _ => fail IdentityError.Io }
+    let previous: Option<core.PqIdentity> = if has_previous {
+        .Some(load_or_create_pq_identity(home_dir)?)
+    } else {
+        Option<core.PqIdentity>.None
+    }
+    let now: i64 = std.time.wall_ns() / 1_000_000i64
+    let created_at: i64 = match previous {
+        .Some(p) => p.created_at,
+        .None => now,
+    }
+    let kp: HybridKeyPair = try { hybrid_generate_key_pair()? } catch { _ => fail IdentityError.Random }
+    let current: core.PqIdentity = create_pq_identity_from_key_pair(kp, created_at, .Some(now))?
+    save_pq_identity(current, home_dir)?
+    RotatedPqIdentity { previous, current, path }
+}

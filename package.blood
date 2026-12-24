@@ -1,0 +1,24 @@
+/// Kinoko: a small, fast, hackable coding-agent harness, written in Blood.
+Package {
+    name: "kinoko"
+    version: "0.7.1"
+    src: "src"
+    entry: "kinoko.main"
+    caps: [.Clock, .Db, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Db, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "agent", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "store", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "kinoko_tools", caps: [.Env, .Fs, .Process, .Scheduler] }
+        Dep { name: "sse", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "integrations", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "db", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "tui", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "kinoko_term", caps: [.Env, .Fs, .Process, .Stdio, .Tty], allow_ffi: true }
+        Dep { name: "render", caps: [.Env, .Fs, .Stdio] }
+        Dep { name: "server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

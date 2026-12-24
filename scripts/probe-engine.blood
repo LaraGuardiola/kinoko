@@ -1,0 +1,726 @@
+// Probes a llama.cpp-style engine (Strata) for the facts Kinoko depends on.
+// Run: blood run scripts/probe-engine.blood -- [baseUrl] [model]
+// Paste the printed report into docs/engines/strata-probe.txt.
+// Uses std.sys.Net directly (Blood 0.0.19 has no std HTTP client; pkg/http needs package deps).
+namespace probe_engine;
+
+const DEFAULT_BASE: str = "http://127.0.0.1:8081/v1";
+const DEFAULT_MODEL: str = "any";
+const LIMIT: u64 = 4096u64;
+const THINK_OPEN: str = "<think>";
+
+priv struct Probe {
+    first_byte_ms: f64,
+    first_token_ms: f64,
+    think_fields: Vec<str>,
+    fragments: u64,
+    args_parse: bool,
+    usage: Option<std.json.Value>,
+    tool_args: str,
+}
+
+priv fn blank_probe() -> Probe {
+    Probe {
+        first_byte_ms: -1.0f64,
+        first_token_ms: -1.0f64,
+        think_fields: Vec.new(),
+        fragments: 0u64,
+        args_parse: false,
+        usage: Option.None,
+        tool_args: "",
+    }
+}
+
+priv struct Endpoint {
+    host: str,
+    port: u16,
+    path: str,
+}
+
+priv fn parse_endpoint(url: str) -> Option<Endpoint> {
+    let parsed: std.url.Url = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    };
+    if parsed.scheme != "http" || parsed.host.len() == 0u64 { return Option.None }
+    let port: u16 = match parsed.port {
+        .Some(p) => p,
+        .None => 80u16,
+    };
+    let base_path: str = if parsed.path.len() == 0u64 { "/" } else { parsed.path.clone() };
+    let path: str = match parsed.query {
+        .Some(q) => if q.len() == 0u64 { base_path } else { "${base_path}?${q}" },
+        .None => base_path,
+    };
+    Option.Some(Endpoint { host: parsed.host, port, path })
+}
+
+priv fn resolve_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Host } {
+    let literal: Option<std.sys.IpAddr> = try {
+        Option.Some(std.sys.IpAddr.parse(host)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    };
+    match literal {
+        .Some(ip) => return Option.Some(std.sys.SocketAddr.from_ip(ip, port)),
+        .None => (),
+    }
+    let resolved: Result<Vec<str>, std.sys.DnsError> = try {
+        Result.Ok(std.sys.Dns.resolve(host)?)
+    } catch {
+        err => Result.Err { error: err },
+    };
+    let addrs: Vec<str> = match resolved {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    };
+    for addr in addrs {
+        let ip_opt: Option<std.sys.IpAddr> = try {
+            Option.Some(std.sys.IpAddr.parse(addr)?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+        };
+        if ip_opt is .Some(ip) {
+            return Option.Some(std.sys.SocketAddr.from_ip(ip, port));
+        }
+    }
+    Option.None
+}
+
+priv fn close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false };
+}
+
+priv fn wait_readable(mut p: std.sys.Poller, deadline_ns: Option<u64>) -> bool needs { std.sys.Host } {
+    let events: Vec<std.sys.PollEvent> = Vec.new();
+    loop {
+        let now: u64 = std.sys.Clock.now();
+        let timeout: Option<u64> = match deadline_ns {
+            .Some(d) => if now >= d { return false } else { Option.Some(d - now) },
+            .None => Option.None,
+        };
+        let ready: u64 = try {
+            std.sys.Poll.wait(mut p, mut events, timeout)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        };
+        if ready > 0u64 { return true }
+        match deadline_ns {
+            .Some(d) => if std.sys.Clock.now() >= d { return false },
+            .None => (),
+        }
+    }
+}
+
+priv fn elapsed_ms(started_ns: u64) -> f64 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now();
+    if now <= started_ns { 0.0f64 } else { (now - started_ns).to_f64() / 1_000_000.0f64 }
+}
+
+priv fn find_crlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 2u64 { return Option.None }
+    let n: u64 = buf.len() - 1u64;
+    for i in 0..n {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return Option.None }
+    let n: u64 = buf.len() - 3u64;
+    for i in 0..n {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn find_text(s: str, needle: str) -> Option<u64> {
+    try {
+        Option.Some(std.text.find(s, needle)?)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv struct RespMeta {
+    ok: bool,
+    chunked: bool,
+    content_length: Option<u64>,
+}
+
+priv fn parse_response_head(bytes: [u8]) -> Option<RespMeta> {
+    let text: str = std.text.from_utf8_lossy(bytes);
+    let lines: Vec<str> = std.text.split(text, "\r\n");
+    if lines.len() == 0u64 { return Option.None }
+    let first_parts: Vec<str> = std.text.split_whitespace(lines[0]);
+    if first_parts.len() < 2u64 { return Option.None }
+    let status: u64 = try {
+        std.num.parse_u64(first_parts[1])?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+        std.Overflow {} => return Option.None,
+    };
+    let chunked: bool = false;
+    let content_length: Option<u64> = Option.None;
+    for i in 1u64..lines.len() {
+        let line: str = std.text.trim(lines[i]);
+        if line.len() == 0u64 { continue }
+        let lower: str = std.text.lower(line);
+        if lower.starts_with("transfer-encoding:") {
+            if lower.contains("chunked") { chunked = true }
+        } else if lower.starts_with("content-length:") {
+            let raw: str = std.text.trim(lower[15u64..lower.len()]);
+            if raw.len() > 0u64 {
+                let n: Option<u64> = try {
+                    Option.Some(std.num.parse_u64(raw)?)
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                    std.Overflow {} => Option.None,
+                };
+                match n {
+                    .Some(v) => content_length = Option.Some(v),
+                    .None => (),
+                }
+            }
+        }
+    }
+    Option.Some(RespMeta {
+        ok: status >= 200u64 && status < 300u64,
+        chunked,
+        content_length,
+    })
+}
+
+priv struct BodyDecoder {
+    chunked: bool,
+    content_left: Option<u64>,
+    done: bool,
+    need_size: bool,
+    skip_crlf: bool,
+    chunk_rem: u64,
+    pending: std.bytes.Bytes,
+}
+
+priv fn new_body_decoder(meta: RespMeta) -> BodyDecoder {
+    BodyDecoder {
+        chunked: meta.chunked,
+        content_left: meta.content_length,
+        done: false,
+        need_size: meta.chunked,
+        skip_crlf: false,
+        chunk_rem: 0u64,
+        pending: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn feed_body(mut dec: BodyDecoder, data: [u8], mut out: std.bytes.Bytes) {
+    if dec.done { return }
+    if !dec.chunked {
+        match dec.content_left {
+            .Some(rem) => {
+                if rem == 0u64 { dec.done = true; return }
+                let take: u64 = if data.len() < rem { data.len() } else { rem };
+                if take > 0u64 { out.push_bytes(data[0u64..take]) }
+                dec.content_left = Option.Some(rem - take);
+                if rem - take == 0u64 { dec.done = true }
+            },
+            .None => out.push_bytes(data),
+        }
+        return
+    }
+    dec.pending.push_bytes(data);
+    loop {
+        if dec.done { break }
+        if dec.skip_crlf {
+            let p: [u8] = dec.pending.view_of();
+            if p.len() == 0u64 { break }
+            if p.len() < 2u64 && p[0] != 10u8 { break }
+            if p.len() >= 2u64 && p[0] == 13u8 && p[1u64] == 10u8 {
+                dec.pending.consume(2u64);
+            } else if p[0] == 10u8 {
+                dec.pending.consume(1u64);
+            } else {
+                dec.pending.consume(1u64);
+            }
+            dec.skip_crlf = false;
+            dec.need_size = true;
+            continue
+        }
+        if dec.need_size {
+            match find_crlf(dec.pending.view_of()) {
+                .None => break,
+                .Some(at) => {
+                    let line: str = std.text.from_utf8_lossy(dec.pending.view_of()[0u64..at]);
+                    let trimmed: str = std.text.trim(line);
+                    let hex: str = match find_text(trimmed, ";") {
+                        .Some(semi) => std.text.trim(trimmed[0u64..semi]),
+                        .None => trimmed.clone(),
+                    };
+                    let size: u64 = try {
+                        std.num.parse_u64_radix(hex, 16u8)?
+                    } catch {
+                        std.Malformed { .. } => 0u64,
+                        std.Overflow {} => 0u64,
+                    };
+                    dec.pending.consume(at + 2u64);
+                    dec.need_size = false;
+                    if size == 0u64 { dec.done = true; break }
+                    dec.chunk_rem = size;
+                },
+            }
+        }
+        if dec.chunk_rem > 0u64 {
+            if dec.pending.len() == 0u64 { break }
+            let take: u64 = if dec.chunk_rem < dec.pending.len() { dec.chunk_rem } else { dec.pending.len() };
+            out.push_bytes(dec.pending.view_of()[0u64..take]);
+            dec.pending.consume(take);
+            dec.chunk_rem -= take;
+            if dec.chunk_rem == 0u64 { dec.skip_crlf = true }
+        }
+    }
+}
+
+priv fn object_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some(v.get(key)?)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn string_field(v: std.json.Value, key: str) -> Option<str> {
+    match object_get(v, key) {
+        .Some(child) => child.as_str(),
+        .None => Option.None,
+    }
+}
+
+priv fn is_truthy(v: std.json.Value) -> bool {
+    if v.is_null() { return false }
+    if v.is_bool() { return v.as_bool() ?? false }
+    if v.is_number() { return (v.as_f64() ?? 1.0f64) != 0.0f64 }
+    if v.is_str() { return (v.as_str() ?? "").len() > 0u64 }
+    true
+}
+
+priv fn truthy_field(v: std.json.Value, key: str) -> bool {
+    match object_get(v, key) {
+        .Some(child) => is_truthy(child),
+        .None => false,
+    }
+}
+
+priv fn array_items(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if !v.is_array() { return Option.None }
+    let out: Vec<std.json.Value> = Vec.new();
+    let n: u64 = v.len();
+    for i in 0..n {
+        let item: Option<std.json.Value> = try {
+            Option.Some(v.at(i)?)
+        } catch {
+            NotFound { .. } => Option.None,
+        };
+        if item is .Some(x) { out.push(x) }
+    }
+    Option.Some(out)
+}
+
+priv fn add_think(mut fields: Vec<str>, name: str) {
+    if !fields.contains(name) { fields.push(name.clone()) }
+}
+
+priv struct SseState {
+    line: std.bytes.Bytes,
+    probe: Probe,
+    started_ns: u64,
+}
+
+priv fn observe_line(mut s: SseState, line: str) needs { std.sys.Clock } {
+    if !line.starts_with("data:") { return }
+    let raw: str = std.text.trim_start(line[5u64..line.len()]);
+    if raw.len() == 0u64 || raw == "[DONE]" { return }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => return,
+    };
+    if !parsed.is_object() { return }
+    if object_get(parsed, "usage") is .Some(u) {
+        if is_truthy(u) { s.probe.usage = Option.Some(u) }
+    }
+    let choices_opt: Option<std.json.Value> = object_get(parsed, "choices");
+    let choice: std.json.Value = match choices_opt {
+        .Some(ch) => {
+            let items: Option<Vec<std.json.Value>> = array_items(ch);
+            match items {
+                .Some(list) => if list.len() > 0u64 { list[0u64].clone() } else { return },
+                .None => return,
+            }
+        },
+        .None => return,
+    };
+    if !choice.is_object() { return }
+    let delta_opt: Option<std.json.Value> = object_get(choice, "delta");
+    let delta: std.json.Value = match delta_opt {
+        .Some(d) => if d.is_object() { d } else { return },
+        .None => return,
+    };
+    if s.probe.first_token_ms < 0.0f64
+        && (truthy_field(delta, "content")
+            || truthy_field(delta, "reasoning_content")
+            || truthy_field(delta, "reasoning")
+            || truthy_field(delta, "tool_calls")) {
+        s.probe.first_token_ms = elapsed_ms(s.started_ns);
+    }
+    if truthy_field(delta, "reasoning_content") { add_think(mut s.probe.think_fields, "reasoning_content") }
+    if truthy_field(delta, "reasoning") { add_think(mut s.probe.think_fields, "reasoning") }
+    if string_field(delta, "content") is .Some(content) {
+        if content.contains(THINK_OPEN) { add_think(mut s.probe.think_fields, "${THINK_OPEN} in content") }
+    }
+    if object_get(delta, "tool_calls") is .Some(tc) {
+        if array_items(tc) is .Some(calls) {
+            for call in calls {
+                s.probe.fragments += 1u64;
+                if call.is_object() && object_get(call, "function") is .Some(fn_val) {
+                    if fn_val.is_object() && string_field(fn_val, "arguments") is .Some(args) {
+                        s.probe.tool_args.push(args);
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn feed_sse(mut s: SseState, data: [u8]) needs { std.sys.Clock } {
+    for i in 0..data.len() {
+        let b: u8 = data[i];
+        if b == 10u8 {
+            let line_raw: str = std.text.from_utf8_lossy(s.line.view_of());
+            let line: str = if line_raw.ends_with("\r") {
+                line_raw[0u64..line_raw.len() - 1u64].clone()
+            } else {
+                line_raw.clone()
+            };
+            observe_line(mut s, line);
+            s.line.clear();
+        } else {
+            s.line.push_byte(b);
+        }
+    }
+}
+
+priv fn parse_tool_args(args: str) -> bool {
+    if args.len() == 0u64 { return false }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(args)?
+    } catch {
+        std.json.Bad { .. } => return false,
+    };
+    !parsed.is_null()
+}
+
+priv fn chat(base: str, model: str, body_text: str, abort_after_ms: u64) -> Probe needs { std.sys.Host } {
+    let started: u64 = std.sys.Clock.now();
+    let url: str = "${base}/chat/completions";
+    let ep: Endpoint = match parse_endpoint(url) {
+        .Some(e) => e,
+        .None => return blank_probe(),
+    };
+    let addr: std.sys.SocketAddr = match resolve_addr(ep.host.clone(), ep.port) {
+        .Some(a) => a,
+        .None => return blank_probe(),
+    };
+    let connect_ms: u64 = if abort_after_ms > 0u64 && abort_after_ms < 5000u64 { abort_after_ms } else { 5000u64 };
+    let connect_timeout: Option<std.os.Timespec> = Option.Some(std.os.Timespec {
+        sec: (connect_ms / 1000u64).to_i64(),
+        nsec: ((connect_ms % 1000u64) * 1_000_000u64).to_i64(),
+    });
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.connect(addr, connect_timeout)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    };
+    let fd: std.os.Fd = match fd_opt {
+        .Some(f) => f,
+        .None => return blank_probe(),
+    };
+    defer std.sys.Net.close_quiet(move fd);
+    let host_header: str = if ep.port == 80u16 { ep.host.clone() } else { "${ep.host}:${ep.port}" };
+    let request_text: str = "POST ${ep.path} HTTP/1.1\r\nHost: ${host_header}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: ${body_text.len()}\r\nConnection: close\r\n\r\n${body_text}";
+    let request_bytes: Vec<u8> = std.bytes.of_str(request_text);
+    let sent: bool = try {
+        std.sys.Net.send(fd, request_bytes.view_of())?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    if !sent { return blank_probe() }
+    let nonblock: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    if !nonblock { return blank_probe() }
+    let poller_opt: Option<std.sys.Poller> = try {
+        Option.Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    };
+    let poller: std.sys.Poller = match poller_opt {
+        .Some(p) => p,
+        .None => return blank_probe(),
+    };
+    defer close_poller_quiet(mut poller);
+    let registered: bool = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    if !registered { return blank_probe() }
+
+    let abort_deadline: Option<u64> = if abort_after_ms == 0u64 {
+        Option.None
+    } else {
+        Option.Some(started + abort_after_ms * 1_000_000u64)
+    };
+    let sse: SseState = SseState { line: std.bytes.Bytes.new(), probe: blank_probe(), started_ns: started };
+    let response_buf: std.bytes.Bytes = std.bytes.Bytes.new();
+    let chunk_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_384u64);
+    let raw_body: std.bytes.Bytes = std.bytes.Bytes.new();
+    let decoder: BodyDecoder = BodyDecoder {
+        chunked: false,
+        content_left: Option.None,
+        done: false,
+        need_size: false,
+        skip_crlf: false,
+        chunk_rem: 0u64,
+        pending: std.bytes.Bytes.new(),
+    };
+    let head_done: bool = false;
+    loop {
+        if abort_deadline is .Some(d) {
+            if std.sys.Clock.now() >= d { break }
+        }
+        if head_done && decoder.done { break }
+        if !wait_readable(mut poller, abort_deadline) { break }
+        chunk_buf.clear();
+        let got_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_upto(fd, mut chunk_buf, 16_384u64)?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match got_res {
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.WouldBlock || err.is_interrupted() { continue }
+                break
+            },
+            .Ok(got) => {
+                if got == 0u64 { break }
+                let bytes: [u8] = chunk_buf.view_of()[0u64..got];
+                if !head_done {
+                    response_buf.push_bytes(bytes);
+                    match find_header_end(response_buf.view_of()) {
+                        .None => (),
+                        .Some(at) => {
+                            let meta_opt: Option<RespMeta> = parse_response_head(response_buf.view_of()[0u64..at]);
+                            let meta: RespMeta = match meta_opt {
+                                .Some(m) => m,
+                                .None => return blank_probe(),
+                            };
+                            if !meta.ok { return blank_probe() }
+                            decoder = new_body_decoder(meta);
+                            response_buf.consume(at + 4u64);
+                            head_done = true;
+                            if response_buf.len() > 0u64 {
+                                feed_body(mut decoder, response_buf.view_of(), mut raw_body);
+                                response_buf.clear();
+                            }
+                        },
+                    }
+                } else {
+                    feed_body(mut decoder, bytes, mut raw_body);
+                }
+                if raw_body.len() > 0u64 {
+                    if sse.probe.first_byte_ms < 0.0f64 { sse.probe.first_byte_ms = elapsed_ms(started) }
+                    feed_sse(mut sse, raw_body.view_of());
+                    raw_body.clear();
+                }
+            },
+        }
+    }
+    if !head_done { return blank_probe() }
+    sse.probe.args_parse = parse_tool_args(sse.probe.tool_args);
+    sse.probe
+}
+
+priv fn sval(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn bval(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn uval(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+priv fn msg(role: str, content: str) -> std.json.Value {
+    let b: std.json.ObjectBuilder = std.json.object();
+    b.push("role", sval(role));
+    b.push("content", sval(content));
+    b.finish()
+}
+
+priv fn list_value(items: Vec<std.json.Value>) -> std.json.Value {
+    let buf: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    for item in items { std.buf.push(mut buf, item.clone()) }
+    std.json.Value.List { items: buf }
+}
+
+priv fn body_json(
+    model: str,
+    messages: Vec<std.json.Value>,
+    tools: Option<Vec<std.json.Value>>,
+    include_usage: bool,
+    max_tokens: u64,
+) -> str {
+    let b: std.json.ObjectBuilder = std.json.object();
+    b.push("model", sval(model));
+    b.push("stream", bval(true));
+    match tools {
+        .Some(list) => b.push("tools", list_value(list)),
+        .None => (),
+    }
+    if include_usage {
+        let so: std.json.ObjectBuilder = std.json.object();
+        so.push("include_usage", bval(true));
+        b.push("stream_options", so.finish());
+    }
+    b.push("max_tokens", uval(max_tokens));
+    b.push("messages", list_value(messages));
+    let body: std.json.Value = b.finish();
+    body.encode()
+}
+
+priv fn read_tool() -> Vec<std.json.Value> {
+    let tool: std.json.ObjectBuilder = std.json.object();
+    tool.push("type", sval("function"));
+    let f: std.json.ObjectBuilder = std.json.object();
+    f.push("name", sval("read"));
+    let params: std.json.ObjectBuilder = std.json.object();
+    params.push("type", sval("object"));
+    f.push("parameters", params.finish());
+    tool.push("function", f.finish());
+    let out: Vec<std.json.Value> = Vec.new();
+    out.push(tool.finish());
+    out
+}
+
+priv fn prefix_text() -> str {
+    let s: str = "";
+    for _i in 0..600u64 { s.push("A short fact about mycelium networks. ") }
+    s
+}
+
+priv fn rounded_ms(x: f64) -> i64 {
+    std.f64.round(x).to_i64()
+}
+
+priv fn append_line(mut out: str, label: str, ok: bool, detail: str) {
+    let word: str = if ok { "OK" } else { "SUSPECT" };
+    out.push("${label}: ${word} (${detail})\n");
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = std.os.args();
+    let base_arg: str = if args.len() > 0u64 { args[0u64].clone() } else { DEFAULT_BASE.clone() };
+    let model: str = if args.len() > 1u64 { args[1u64].clone() } else { DEFAULT_MODEL.clone() };
+    let base: str = base_arg.clone();
+    let stripped: str = base.clone();
+    while stripped.ends_with("/") { stripped = stripped[0u64..stripped.len() - 1u64].clone() }
+
+    let think_messages: Vec<std.json.Value> = Vec.new();
+    think_messages.push(msg("user", "Think carefully, then answer: is 0.9 or 0.11 larger?"));
+    let think_body: str = body_json(model.clone(), think_messages, Option.None, false, LIMIT);
+    let think_probe: Probe = chat(stripped.clone(), model.clone(), think_body, 0u64);
+
+    let tool_messages: Vec<std.json.Value> = Vec.new();
+    tool_messages.push(msg("user", "Read the file README.md."));
+    let tool_body: str = body_json(model.clone(), tool_messages, Option.Some(read_tool()), true, LIMIT);
+    let tool_probe: Probe = chat(stripped.clone(), model.clone(), tool_body, 0u64);
+
+    let abort_messages: Vec<std.json.Value> = Vec.new();
+    abort_messages.push(msg("user", "Write a very long essay about mushrooms."));
+    let abort_body: str = body_json(model.clone(), abort_messages, Option.None, false, LIMIT);
+    let _aborted: Probe = chat(stripped.clone(), model.clone(), abort_body, 1500u64);
+
+    let follow_messages: Vec<std.json.Value> = Vec.new();
+    follow_messages.push(msg("user", "ping"));
+    let follow_body: str = body_json(model.clone(), follow_messages, Option.None, false, 8u64);
+    let follow_probe: Probe = chat(stripped.clone(), model.clone(), follow_body, 0u64);
+
+    let prefix: str = prefix_text();
+    let cold_messages: Vec<std.json.Value> = Vec.new();
+    cold_messages.push(msg("system", "Answer briefly."));
+    cold_messages.push(msg("user", prefix.clone()));
+    let cold_body: str = body_json(model.clone(), cold_messages, Option.None, false, 8u64);
+    let cold_probe: Probe = chat(stripped.clone(), model.clone(), cold_body, 0u64);
+
+    let warm_messages: Vec<std.json.Value> = Vec.new();
+    warm_messages.push(msg("system", "Answer briefly."));
+    warm_messages.push(msg("user", prefix.clone()));
+    warm_messages.push(msg("user", "Say OK again."));
+    let warm_body: str = body_json(model.clone(), warm_messages, Option.None, false, 8u64);
+    let warm_probe: Probe = chat(stripped.clone(), model.clone(), warm_body, 0u64);
+
+    let out: str = "";
+    out.push("engine ${stripped} model ${model}\n");
+    let think_detail: str = if think_probe.think_fields.len() > 0u64 {
+        std.text.join(think_probe.think_fields, ", ")
+    } else {
+        "no thinking seen: treat all content as text"
+    };
+    append_line(mut out, "1. thinking field", think_probe.think_fields.len() > 0u64, think_detail);
+
+    let args_word: str = if tool_probe.args_parse { "parse" } else { "do NOT parse" };
+    append_line(mut out, "2. tool call streaming", tool_probe.args_parse, "${tool_probe.fragments} fragments, args ${args_word}");
+
+    let follow_ms: i64 = rounded_ms(follow_probe.first_token_ms);
+    append_line(
+        mut out,
+        "3. abort stops generation",
+        follow_probe.first_token_ms >= 0.0f64 && follow_probe.first_token_ms < 3000.0f64,
+        "cut after 1.5s; next request first delta in ${follow_ms}ms (>=3000ms means the engine kept generating)",
+    );
+
+    let cold_ms: i64 = rounded_ms(cold_probe.first_token_ms);
+    let warm_ms: i64 = rounded_ms(warm_probe.first_token_ms);
+    append_line(
+        mut out,
+        "4. prompt prefix reused",
+        cold_probe.first_token_ms >= 0.0f64
+            && warm_probe.first_token_ms >= 0.0f64
+            && warm_probe.first_token_ms < cold_probe.first_token_ms / 2.0f64,
+        "first delta: cold ${cold_ms}ms, warm ${warm_ms}ms (warm must be well under cold)",
+    );
+
+    let usage: Option<std.json.Value> = match tool_probe.usage {
+        .Some(u) => Option.Some(u),
+        .None => think_probe.usage,
+    };
+    match usage {
+        .Some(u) => append_line(mut out, "5. usage chunk", true, std.json.encode(u)),
+        .None => append_line(mut out, "5. usage chunk", false, "no usage chunk: cost stays unknown"),
+    }
+
+    let write_bytes: Vec<u8> = std.bytes.of_str(out);
+    let _ = try { std.sys.Stdio.write_out(write_bytes.view_of())?; true } catch { std.sys.IoError { .. } => false };
+    0u8
+}

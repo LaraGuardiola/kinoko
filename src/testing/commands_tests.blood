@@ -1,0 +1,744 @@
+namespace kinoko;
+
+// ---- command host test doubles -------------------------------------------------------------
+
+priv shareable service CmdOutCtl {
+    fn push(line: str);
+    fn lines() -> Vec<str>;
+}
+
+priv layer CmdOutCtl.Mem: CmdOutCtl {
+    let st: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn push(line: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(st, |mut xs: Vec<str>| { xs.push(line.clone()) })
+    }
+    fn lines() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(st, |mut xs: Vec<str>| -> Vec<str> { xs.clone() })
+    }
+}
+
+priv layer CmdWriter.Test: RpcWriter needs { CmdOutCtl } {
+    fn write(text: str) { CmdOutCtl.push(text) }
+}
+
+priv struct CmdActionsState {
+    pub told: Vec<str> = [],
+    pub new_session_calls: u64 = 0u64,
+    pub thinking: Option<str> = .None,
+    pub clear_calls: u64 = 0u64,
+    pub fork_text: str = "fork: head moved",
+    pub session_text: str = "id s1\nmessages 2",
+    pub apply_log: Vec<str> = [],
+}
+
+priv service CmdActionsCtl {
+    fn reset();
+    fn set_thinking_current(current: Option<str>);
+    fn set_fork_text(text: str);
+    fn set_session_text(text: str);
+    fn told() -> Vec<str>;
+    fn new_session_calls() -> u64;
+    fn clear_calls() -> u64;
+    fn apply_log() -> Vec<str>;
+    fn bump_new_session();
+    fn bump_clear();
+    fn push_told(note: str);
+    fn push_apply(entry: str);
+    fn thinking_get() -> Option<str>;
+    fn thinking_put(name: str);
+    fn fork_get() -> str;
+    fn session_get() -> str;
+}
+
+priv layer CmdActionsCtl.Mem: CmdActionsCtl {
+    let st: std.sync.Shared<std.sync.Mutex<CmdActionsState>> = std.sync.Shared.new_mutex<CmdActionsState>(CmdActionsState {})
+    fn reset() {
+        std.sync.Shared.with_mutex<CmdActionsState, ()>(st, |mut s: CmdActionsState| { s = CmdActionsState {} })
+    }
+    fn set_thinking_current(current: Option<str>) {
+        std.sync.Shared.with_mutex<CmdActionsState, ()>(st, |mut s: CmdActionsState| { s.thinking = current.clone() })
+    }
+    fn set_fork_text(text: str) {
+        std.sync.Shared.with_mutex<CmdActionsState, ()>(st, |mut s: CmdActionsState| { s.fork_text = text.clone() })
+    }
+    fn set_session_text(text: str) {
+        std.sync.Shared.with_mutex<CmdActionsState, ()>(st, |mut s: CmdActionsState| { s.session_text = text.clone() })
+    }
+    fn told() -> Vec<str> {
+        std.sync.Shared.with_mutex<CmdActionsState, Vec<str>>(st, |mut s: CmdActionsState| -> Vec<str> { s.told.clone() })
+    }
+    fn new_session_calls() -> u64 {
+        std.sync.Shared.with_mutex<CmdActionsState, u64>(st, |mut s: CmdActionsState| -> u64 { s.new_session_calls })
+    }
+    fn clear_calls() -> u64 {
+        std.sync.Shared.with_mutex<CmdActionsState, u64>(st, |mut s: CmdActionsState| -> u64 { s.clear_calls })
+    }
+    fn apply_log() -> Vec<str> {
+        std.sync.Shared.with_mutex<CmdActionsState, Vec<str>>(st, |mut s: CmdActionsState| -> Vec<str> { s.apply_log.clone() })
+    }
+    fn bump_new_session() {
+        std.sync.Shared.with_mutex<CmdActionsState, ()>(st, |mut s: CmdActionsState| { s.new_session_calls += 1u64 })
+    }
+    fn bump_clear() {
+        std.sync.Shared.with_mutex<CmdActionsState, ()>(st, |mut s: CmdActionsState| { s.clear_calls += 1u64 })
+    }
+    fn push_told(note: str) {
+        std.sync.Shared.with_mutex<CmdActionsState, ()>(st, |mut s: CmdActionsState| { s.told.push(note.clone()) })
+    }
+    fn push_apply(entry: str) {
+        std.sync.Shared.with_mutex<CmdActionsState, ()>(st, |mut s: CmdActionsState| { s.apply_log.push(entry.clone()) })
+    }
+    fn thinking_get() -> Option<str> {
+        std.sync.Shared.with_mutex<CmdActionsState, Option<str>>(st, |mut s: CmdActionsState| -> Option<str> { s.thinking.clone() })
+    }
+    fn thinking_put(name: str) {
+        std.sync.Shared.with_mutex<CmdActionsState, ()>(st, |mut s: CmdActionsState| { s.thinking = .Some(name.clone()) })
+    }
+    fn fork_get() -> str {
+        std.sync.Shared.with_mutex<CmdActionsState, str>(st, |mut s: CmdActionsState| -> str { s.fork_text.clone() })
+    }
+    fn session_get() -> str {
+        std.sync.Shared.with_mutex<CmdActionsState, str>(st, |mut s: CmdActionsState| -> str { s.session_text.clone() })
+    }
+}
+
+priv layer CmdActions: CommandActions needs { CmdActionsCtl } {
+    fn new_session() -> Result<(), str> {
+        CmdActionsCtl.bump_new_session()
+        .Ok(())
+    }
+    fn apply(kind: store.Toggleable, name: str, change: CatalogChange) -> Result<str, str> {
+        let _ = kind
+        let change_word: str = match change {
+            CatalogChange.Install => "install",
+            CatalogChange.Remove => "remove",
+            CatalogChange.Enable => "enable",
+            CatalogChange.Disable => "disable",
+        }
+        CmdActionsCtl.push_apply("${change_word} ${name}")
+        .Ok("done")
+    }
+    fn thinking_current() -> Option<str> {
+        CmdActionsCtl.thinking_get()
+    }
+    fn thinking_set(name: str) -> str {
+        CmdActionsCtl.thinking_put(name)
+        "thinking: ${name}"
+    }
+    fn models_list(timeout_ms: u64) -> Vec<CommandItem> {
+        let _ = timeout_ms
+        []
+    }
+    fn models_set(name: str) -> str {
+        let _ = name
+        "model: picked"
+    }
+    fn clear() {
+        CmdActionsCtl.bump_clear()
+    }
+    fn fork() -> Result<str, str> {
+        .Ok(CmdActionsCtl.fork_get())
+    }
+    fn session_info() -> str {
+        CmdActionsCtl.session_get()
+    }
+    fn told(note: str) {
+        CmdActionsCtl.push_told(note)
+    }
+}
+
+priv struct CmdCatalogState {
+    pub ext: Vec<CatalogEntry> = [],
+    pub skills: Vec<CatalogEntry> = [],
+    pub offline_ext: bool = false,
+    pub offline_skills: bool = false,
+    pub log: Vec<str> = [],
+}
+
+priv fn cat_entries(entries: Vec<CatalogEntry>, flavor: CatalogFlavor) -> Vec<CatalogEntry> {
+    let out: Vec<CatalogEntry> = Vec.with_capacity(entries.len())
+    for e in entries {
+        out.push(CatalogEntry {
+            name: e.name.clone(),
+            description: e.description.clone(),
+            installed: e.installed,
+            enabled: e.enabled,
+            shared: e.shared,
+            platforms: e.platforms.clone(),
+            here: e.here,
+        })
+    }
+    let _ = flavor
+    out
+}
+
+priv fn change_entry(entries: Vec<CatalogEntry>, name: str, installed: bool, enabled: Option<bool>) -> Vec<CatalogEntry> {
+    let out: Vec<CatalogEntry> = Vec.with_capacity(entries.len())
+    for e in entries {
+        if e.name == name {
+            out.push(CatalogEntry {
+                name: e.name.clone(),
+                description: e.description.clone(),
+                installed,
+                enabled: enabled,
+                shared: e.shared,
+                platforms: e.platforms.clone(),
+                here: e.here,
+            })
+        } else {
+            out.push(e.clone())
+        }
+    }
+    let _ = mut_entries_unused(entries)
+    out
+}
+
+priv fn mut_entries_unused(entries: Vec<CatalogEntry>) -> u64 {
+    let _ = entries
+    0u64
+}
+
+priv service CmdCatalogCtl {
+    fn reset();
+    fn set_entries(flavor: CatalogFlavor, entries: Vec<CatalogEntry>);
+    fn set_offline(flavor: CatalogFlavor, offline: bool);
+    fn local(flavor: CatalogFlavor) -> Vec<CatalogEntry>;
+    fn list(flavor: CatalogFlavor, timeout_ms: u64) -> Result<Vec<CatalogEntry>, str>;
+    fn install(flavor: CatalogFlavor, name: str) -> CatalogOutcome;
+    fn remove(flavor: CatalogFlavor, name: str) -> CatalogOutcome;
+    fn enable(flavor: CatalogFlavor, name: str, on: bool) -> CatalogOutcome;
+    fn log() -> Vec<str>;
+}
+
+priv layer CmdCatalogCtl.Mem: CmdCatalogCtl {
+    let st: std.sync.Shared<std.sync.Mutex<CmdCatalogState>> = std.sync.Shared.new_mutex<CmdCatalogState>(CmdCatalogState {})
+    fn reset() {
+        std.sync.Shared.with_mutex<CmdCatalogState, ()>(st, |mut s: CmdCatalogState| { s = CmdCatalogState {} })
+    }
+    fn set_entries(flavor: CatalogFlavor, entries: Vec<CatalogEntry>) {
+        std.sync.Shared.with_mutex<CmdCatalogState, ()>(st, |mut s: CmdCatalogState| {
+            if flavor is CatalogFlavor.Extensions { s.ext = cat_entries(entries.clone(), flavor) }
+            else { s.skills = cat_entries(entries.clone(), flavor) }
+        })
+    }
+    fn set_offline(flavor: CatalogFlavor, offline: bool) {
+        std.sync.Shared.with_mutex<CmdCatalogState, ()>(st, |mut s: CmdCatalogState| {
+            if flavor is CatalogFlavor.Extensions { s.offline_ext = offline }
+            else { s.offline_skills = offline }
+        })
+    }
+    fn local(flavor: CatalogFlavor) -> Vec<CatalogEntry> {
+        std.sync.Shared.with_mutex<CmdCatalogState, Vec<CatalogEntry>>(st, |mut s: CmdCatalogState| -> Vec<CatalogEntry> {
+            if flavor is CatalogFlavor.Extensions { cat_entries(s.ext, flavor) }
+            else { cat_entries(s.skills, flavor) }
+        })
+    }
+    fn list(flavor: CatalogFlavor, timeout_ms: u64) -> Result<Vec<CatalogEntry>, str> {
+        let _ = timeout_ms
+        std.sync.Shared.with_mutex<CmdCatalogState, Result<Vec<CatalogEntry>, str>>(st, |mut s: CmdCatalogState| -> Result<Vec<CatalogEntry>, str> {
+            if flavor is CatalogFlavor.Extensions {
+                if s.offline_ext { return .Err("could not fetch r: offline") }
+                .Ok(cat_entries(s.ext, flavor))
+            } else {
+                if s.offline_skills { return .Err("could not fetch r: offline") }
+                .Ok(cat_entries(s.skills, flavor))
+            }
+        })
+    }
+    fn install(flavor: CatalogFlavor, name: str) -> CatalogOutcome {
+        std.sync.Shared.with_mutex<CmdCatalogState, ()>(st, |mut s: CmdCatalogState| {
+            s.log.push("install ${name}")
+            if flavor is CatalogFlavor.Extensions { s.ext = change_entry(s.ext, name.clone(), true, .Some(true)) }
+            else { s.skills = change_entry(s.skills, name.clone(), true, .Some(true)) }
+        })
+        CatalogOutcome { ok: true, note: "${name} installed" }
+    }
+    fn remove(flavor: CatalogFlavor, name: str) -> CatalogOutcome {
+        std.sync.Shared.with_mutex<CmdCatalogState, ()>(st, |mut s: CmdCatalogState| {
+            s.log.push("remove ${name}")
+            if flavor is CatalogFlavor.Extensions { s.ext = change_entry(s.ext, name.clone(), false, .Some(false)) }
+            else { s.skills = change_entry(s.skills, name.clone(), false, .Some(false)) }
+        })
+        CatalogOutcome { ok: true, note: "${name} removed" }
+    }
+    fn enable(flavor: CatalogFlavor, name: str, on: bool) -> CatalogOutcome {
+        let verb: str = if on { "on" } else { "off" }
+        std.sync.Shared.with_mutex<CmdCatalogState, ()>(st, |mut s: CmdCatalogState| {
+            s.log.push("${verb} ${name}")
+            if flavor is CatalogFlavor.Extensions { s.ext = change_entry(s.ext, name.clone(), true, .Some(on)) }
+            else { s.skills = change_entry(s.skills, name.clone(), true, .Some(on)) }
+        })
+        CatalogOutcome { ok: true, note: "${name} ${verb}" }
+    }
+    fn log() -> Vec<str> {
+        std.sync.Shared.with_mutex<CmdCatalogState, Vec<str>>(st, |mut s: CmdCatalogState| -> Vec<str> { s.log.clone() })
+    }
+}
+
+priv layer CmdCatalogOps: CatalogOps needs { CmdCatalogCtl } {
+    fn local(cat: Catalog) -> Vec<CatalogEntry> {
+        CmdCatalogCtl.local(cat.kind.flavor)
+    }
+    fn list(cat: Catalog, timeout_ms: u64) -> Result<Vec<CatalogEntry>, str> {
+        CmdCatalogCtl.list(cat.kind.flavor, timeout_ms)
+    }
+    fn install(cat: Catalog, name: str, timeout_ms: u64) -> CatalogOutcome {
+        let _ = timeout_ms
+        CmdCatalogCtl.install(cat.kind.flavor, name)
+    }
+    fn remove(cat: Catalog, name: str) -> CatalogOutcome {
+        CmdCatalogCtl.remove(cat.kind.flavor, name)
+    }
+    fn enable(cat: Catalog, name: str, on: bool) -> CatalogOutcome {
+        CmdCatalogCtl.enable(cat.kind.flavor, name, on)
+    }
+}
+
+priv layer CmdProvider: agent.Provider {
+    fn stream(
+        options: core.ProviderOptions,
+        request: core.ProviderRequest,
+        on_event: |core.StreamEvent| -> bool,
+    ) -> core.StreamResult {
+        let _ = options
+        let _ = request
+        let _ = on_event(core.StreamEvent.Done { stop: core.StopReason.End, usage: .None })
+        core.StreamResult { stop: core.StopReason.End, usage: .None, tool_calls: [] }
+    }
+    fn models(
+        options: core.ProviderOptions,
+        timeout_ms: u64,
+        cancel: std.tasks.CancelToken,
+    ) -> Result<Vec<sse.Served>, sse.ListModelsError> {
+        let _ = options
+        let _ = timeout_ms
+        let _ = cancel
+        let ids: Vec<str> = ["qwen", "gemma"]
+        let out: Vec<sse.Served> = Vec.with_capacity(ids.len())
+        for id in ids { out.push(sse.Served { id: id.clone(), context_window: .None }) }
+        .Ok(out)
+    }
+}
+
+priv layer CmdToolHost: agent.ToolHost {
+    fn run(name: str, args: std.json.Value, ctx: core.ToolContext) -> core.ToolResult {
+        let _ = name; let _ = args; let _ = ctx
+        core.ToolResult { text: "", ok: true }
+    }
+    fn read_only(name: str) -> bool { let _ = name; true }
+}
+
+priv fn entry(name: str, description: str, installed: bool, enabled: Option<bool>) -> CatalogEntry {
+    CatalogEntry {
+        name: name.clone(),
+        description: description.clone(),
+        installed,
+        enabled,
+        shared: .None,
+        platforms: .None,
+        here: .None,
+    }
+}
+
+priv fn fake_cat(kind: CatalogKind) -> Catalog {
+    Catalog { kind: kind.clone(), repo: "r", home: "/home" }
+}
+
+priv fn cmd_agent(model: str) -> std.sync.Shared<std.sync.Mutex<agent.AgentState>> {
+    agent.new_agent(agent.AgentOptions {
+        model: model.clone(),
+        provider: core.default_provider_options(""),
+        system: .Some(""),
+        tools: [],
+        max_turns: 4u64,
+        max_cost: 1.0,
+    })
+}
+
+priv fn parsed_out() -> Vec<std.json.Value> needs { CmdOutCtl } {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for raw in CmdOutCtl.lines() {
+        let t: str = raw.trim()
+        if t.len() == 0u64 { continue }
+        if core.jsonx.parse_opt(t) is .Some(v) { out.push(v) }
+    }
+    out
+}
+
+priv fn c_type_of(v: std.json.Value) -> str {
+    core.jsonx.object_get_str(v, "type") ?? ""
+}
+priv fn c_cmd(kind: str, id: Option<str>) -> std.json.ObjectBuilder {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("type", core.jsonx.str_value(kind))
+    if id is .Some(v) { o.push("id", core.jsonx.str_value(v)) }
+    o
+}
+
+
+priv fn c_reply_by_id(id: str) -> Option<std.json.Value> needs { CmdOutCtl } {
+    for r in parsed_out() {
+        if core.jsonx.object_get_str(r, "id") == .Some(id.clone()) { return .Some(r.clone()) }
+    }
+    .None
+}
+
+priv fn item_names(items: Vec<CommandItem>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for it in items { out.push(it.name.clone()) }
+    out
+}
+
+// ---- tests --------------------------------------------------------------------------------
+
+test "commands list only those the host can do" {
+    provide {
+        CmdActionsCtl.Mem, CmdActions, CmdCatalogCtl.Mem, CmdCatalogOps, CmdProvider, CmdToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = cmd_agent("m")
+        defer agent.close_agent(move a)
+        let basic = command_host_new(a)
+        defer command_host_close(move basic)
+        let names: Vec<str> = []
+        for c in command_list(basic) { names.push(c.name.clone()) }
+        assert names == ["compact", "models", "clear", "help"]
+        let full = command_host_new(a)
+        defer command_host_close(move full)
+        full.has_new_session = true
+        full.has_thinking = true
+        full.extensions = .Some(fake_cat(EXTENSIONS.clone()))
+        full.has_session = true
+        full.has_fork = true
+        let got: Vec<str> = []
+        for c in command_list(full) { got.push("${c.name}:${c.kind}") }
+        assert got == [
+            "new:run", "compact:run", "thinking:list", "models:list",
+            "extensions:list", "profile:list", "session:run", "clear:run",
+            "fork:run", "help:run",
+        ]
+    }
+}
+
+test "thinking: profiles with current; choosing one says so and terminal hears it" {
+    provide {
+        CmdActionsCtl.Mem, CmdActions, CmdCatalogCtl.Mem, CmdCatalogOps, CmdProvider, CmdToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = cmd_agent("m")
+        defer agent.close_agent(move a)
+        let host = command_host_new(a)
+        defer command_host_close(move host)
+        host.has_thinking = true
+        host.has_told = true
+        CmdActionsCtl.set_thinking_current(.Some("low"))
+        let listed: CommandResult = run_command(host, "thinking", "", 1000u64)?
+        let items: Vec<CommandItem> = listed.items ?? []
+        let cur_name: str = loop (i: u64 = 0u64) {
+            if i >= items.len() { break "" }
+            let it: CommandItem = items.get_cloned(i) ?? CommandItem { name: "", description: "" }
+            if it.current == .Some(true) { break it.name.clone() }
+            continue(i + 1u64)
+        }
+        assert cur_name == "low"
+        let chosen: CommandResult = run_command(host, "thinking", "high", 1000u64)?
+        assert chosen.text == .Some("thinking: high")
+        let chosen_items: Vec<CommandItem> = chosen.items ?? []
+        let mut_cur: str = ""
+        for it in chosen_items { if it.current == .Some(true) { mut_cur = it.name.clone() } }
+        assert mut_cur == "high"
+        let told: Vec<str> = CmdActionsCtl.told()
+        assert told.len() == 1u64 && (told.get_cloned(0u64) ?? "") == "thinking: high"
+    }
+}
+
+test "extensions: listed with state; off, on, install, remove each applied" {
+    provide {
+        CmdActionsCtl.Mem, CmdActions, CmdCatalogCtl.Mem, CmdCatalogOps, CmdProvider, CmdToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = cmd_agent("m")
+        defer agent.close_agent(move a)
+        CmdCatalogCtl.reset()
+        CmdCatalogCtl.set_entries(CatalogFlavor.Extensions, [
+            entry("web", "web tools", true, .Some(true)),
+            entry("mermaid", "diagrams", false, .None),
+        ])
+        let host = command_host_new(a)
+        defer command_host_close(move host)
+        host.home = "/home"
+        host.extensions = .Some(fake_cat(EXTENSIONS.clone()))
+        host.has_apply = true
+        let listed: CommandResult = run_command(host, "extensions", "", 1000u64)?
+        let items: Vec<CommandItem> = listed.items ?? []
+        assert items.len() == 2u64
+        let i0: CommandItem = items.get_cloned(0u64) ?? CommandItem { name: "", description: "" }
+        assert i0.name == "web" && i0.description == "web tools" && i0.installed == .Some(true)
+        assert i0.current == .Some(true) && i0.off == .Some(false) && i0.shared == .Some(false)
+        let i1: CommandItem = items.get_cloned(1u64) ?? CommandItem { name: "", description: "" }
+        assert i1.name == "mermaid" && i1.description == "diagrams" && i1.installed == .Some(false)
+        assert i1.current == .Some(false) && i1.off == .Some(false) && i1.shared == .Some(false)
+        let off: CommandResult = run_command(host, "extensions", "off web", 1000u64)?
+        assert off.text == .Some("web off: done")
+        let off_items: Vec<CommandItem> = off.items ?? []
+        let web_off: CommandItem = off_items.get_cloned(0u64) ?? CommandItem { name: "", description: "" }
+        assert web_off.current == .Some(false) && web_off.off == .Some(true)
+        let _ = run_command(host, "extensions", "on web", 1000u64)?
+        let _ = run_command(host, "extensions", "install mermaid", 1000u64)?
+        let _ = run_command(host, "extensions", "remove web", 1000u64)?
+        let log: Vec<str> = CmdCatalogCtl.log()
+        assert log == ["off web", "on web", "install mermaid", "remove web"]
+        let applied: Vec<str> = CmdActionsCtl.apply_log()
+        assert applied == ["disable web", "enable web", "install mermaid", "remove web"]
+    }
+}
+
+test "extensions offline: local list and why" {
+    provide {
+        CmdActionsCtl.Mem, CmdActions, CmdCatalogCtl.Mem, CmdCatalogOps, CmdProvider, CmdToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = cmd_agent("m")
+        defer agent.close_agent(move a)
+        CmdCatalogCtl.reset()
+        CmdCatalogCtl.set_entries(CatalogFlavor.Skills, [entry("x", "", true, .Some(true))])
+        CmdCatalogCtl.set_offline(CatalogFlavor.Skills, true)
+        let host = command_host_new(a)
+        defer command_host_close(move host)
+        host.home = "/home"
+        host.skills = .Some(fake_cat(SKILLS.clone()))
+        let result: CommandResult = run_command(host, "skills", "", 1000u64)?
+        let items: Vec<CommandItem> = result.items ?? []
+        assert items.len() == 1u64 && (items.get_cloned(0u64) ?? CommandItem { name: "", description: "" }).name == "x"
+        assert result.hint == .Some("could not fetch r: offline · showing what is on this computer")
+    }
+}
+
+test "new resets the conversation; unknown commands say so" {
+    provide {
+        CmdActionsCtl.Mem, CmdActions, CmdCatalogCtl.Mem, CmdCatalogOps, CmdProvider, CmdToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = cmd_agent("m")
+        defer agent.close_agent(move a)
+        let host = command_host_new(a)
+        defer command_host_close(move host)
+        host.has_new_session = true
+        let fresh: CommandResult = run_command(host, "new", "", 1000u64)?
+        assert fresh.text == .Some("new session: the model starts with no history")
+        assert fresh.reset
+        assert CmdActionsCtl.new_session_calls() == 1u64
+        let unknown: CommandResult = run_command(host, "dance", "", 1000u64)?
+        assert unknown.text == .Some("no command /dance here")
+        let compacted: CommandResult = run_command(host, "compact", "", 1000u64)?
+        assert compacted.text == .Some("nothing to compact yet")
+    }
+}
+
+test "models: provider list, current marked; picking one switches" {
+    provide {
+        CmdActionsCtl.Mem, CmdActions, CmdCatalogCtl.Mem, CmdCatalogOps, CmdProvider, CmdToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = cmd_agent("llama")
+        defer agent.close_agent(move a)
+        let host = command_host_new(a)
+        defer command_host_close(move host)
+        let listed: CommandResult = run_command(host, "models", "", 1000u64)?
+        let items: Vec<CommandItem> = listed.items ?? []
+        assert items.len() == 3u64
+        let i0: CommandItem = items.get_cloned(0u64) ?? CommandItem { name: "", description: "" }
+        assert i0.name == "llama" && i0.current == .Some(true)
+        let i1: CommandItem = items.get_cloned(1u64) ?? CommandItem { name: "", description: "" }
+        assert i1.name == "qwen" && i1.current == .Some(false)
+        let i2: CommandItem = items.get_cloned(2u64) ?? CommandItem { name: "", description: "" }
+        assert i2.name == "gemma" && i2.current == .Some(false)
+        let picked: CommandResult = run_command(host, "models", "gemma", 1000u64)?
+        assert agent.agent_model(a) == "gemma"
+        assert picked.text == .Some("model: gemma from the next request")
+        let picked_items: Vec<CommandItem> = picked.items ?? []
+        let mut_cur: str = ""
+        for it in picked_items { if it.current == .Some(true) { mut_cur = it.name.clone() } }
+        assert mut_cur == "gemma"
+    }
+}
+
+test "clear wipes view, help lists commands, fork replaces conversation" {
+    provide {
+        CmdActionsCtl.Mem, CmdActions, CmdCatalogCtl.Mem, CmdCatalogOps, CmdProvider, CmdToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = cmd_agent("m")
+        defer agent.close_agent(move a)
+        let host = command_host_new(a)
+        defer command_host_close(move host)
+        host.has_clear = true
+        host.has_fork = true
+        let cleared: CommandResult = run_command(host, "clear", "", 1000u64)?
+        assert cleared.text == .Some("cleared: the context stays")
+        assert cleared.clear
+        assert CmdActionsCtl.clear_calls() == 1u64
+        let helped: CommandResult = run_command(host, "help", "", 1000u64)?
+        let help_text: str = helped.text ?? ""
+        assert help_text.contains("/fork  Move the session head back one message")
+        let forked: CommandResult = run_command(host, "fork", "", 1000u64)?
+        assert forked.text == .Some("fork: head moved")
+        assert forked.reset
+    }
+}
+
+test "profile: lists profiles and applies the chosen one" {
+    provide {
+        CmdActionsCtl.Mem, CmdActions, CmdCatalogCtl.Mem, CmdCatalogOps, CmdProvider, CmdToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = cmd_agent("m")
+        defer agent.close_agent(move a)
+        CmdCatalogCtl.reset()
+        CmdCatalogCtl.set_entries(CatalogFlavor.Extensions, [
+            entry("permission-gate", "asks", true, .Some(true)),
+            entry("check-early", "checks", true, .Some(true)),
+        ])
+        CmdCatalogCtl.set_entries(CatalogFlavor.Skills, [])
+        let host = command_host_new(a)
+        defer command_host_close(move host)
+        host.home = "/home"
+        host.extensions = .Some(fake_cat(EXTENSIONS.clone()))
+        host.skills = .Some(fake_cat(SKILLS.clone()))
+        host.has_thinking = true
+        host.has_told = true
+        let chosen: CommandResult = run_command(host, "profile", "mycena", 1000u64)?
+        assert chosen.title == .Some("Profiles")
+        assert chosen.text == .Some("Mycena: nothing to switch; thinking low")
+        let told: Vec<str> = CmdActionsCtl.told()
+        assert told.len() == 1u64 && (told.get_cloned(0u64) ?? "") == "profile Mycena: nothing to switch; thinking low"
+        let items: Vec<CommandItem> = chosen.items ?? []
+        let current_name: str = loop (i: u64 = 0u64) {
+            if i >= items.len() { break "" }
+            let it: CommandItem = items.get_cloned(i) ?? CommandItem { name: "", description: "" }
+            if it.current == .Some(true) { break it.name.clone() }
+            continue(i + 1u64)
+        }
+        assert current_name == "mycena"
+    }
+}
+
+test "through rpc: get_commands and command; no host refuses" {
+    provide {
+        CmdOutCtl.Mem, CmdWriter.Test, CmdActionsCtl.Mem, CmdActions, CmdCatalogCtl.Mem, CmdCatalogOps,
+        CmdProvider, CmdToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = cmd_agent("m")
+        defer agent.close_agent(move a)
+        CmdActionsCtl.set_thinking_current(.Some("low"))
+        let host = command_host_new(a)
+        host.has_thinking = true
+        let commands: Option<CommandHost> = .Some(host)
+        let rpc = rpc_new_full(a, move commands, .Some("m"), .None, .None)
+        defer rpc_release(move rpc)
+        let get_commands = c_cmd("get_commands", .Some("c"))
+        let _ = rpc_dispatch(rpc, core.jsonx.stringify(get_commands.finish()))
+        let r0: std.json.Value = c_reply_by_id("c") ?? .Null
+        let cnames: Vec<str> = []
+        for c in core.jsonx.array_elems(core.jsonx.object_get(r0, "commands") ?? .Null) ?? [] {
+            cnames.push(core.jsonx.object_get_str(c, "name") ?? "")
+        }
+        assert cnames == ["compact", "thinking", "models", "clear", "help"]
+        let command = c_cmd("command", .Some("t"))
+        command.push("name", core.jsonx.str_value("thinking"))
+        command.push("arg", core.jsonx.str_value("medium"))
+        let _ = rpc_dispatch(rpc, core.jsonx.stringify(command.finish()))
+        let rt: std.json.Value = c_reply_by_id("t") ?? .Null
+        assert c_type_of(rt) == "ok"
+        let result: std.json.Value = core.jsonx.object_get(rt, "result") ?? .Null
+        assert (core.jsonx.object_get_str(result, "text") ?? "") == "thinking: medium"
+        let bare: RpcHost = rpc_new(a)
+        defer rpc_release(move bare)
+        let command2 = c_cmd("command", .Some("x"))
+        command2.push("name", core.jsonx.str_value("new"))
+        let _ = rpc_dispatch(bare, core.jsonx.stringify(command2.finish()))
+        let rx: std.json.Value = c_reply_by_id("x") ?? .Null
+        assert (core.jsonx.object_get_str(rx, "detail") ?? "") == "no commands here"
+    }
+}
+
+test "jobs: the shells, running first; one of them is its output; stop #id" {
+    provide {
+        CmdOutCtl.Mem, CmdWriter.Test, CmdActionsCtl.Mem, CmdActions, CmdCatalogCtl.Mem, CmdCatalogOps,
+        CmdProvider, CmdToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let dir: str = "/tmp/opencode/kinoko-cmd-jobs-${std.sync.next_unique_id()}"
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        let jobs = agent.jobs_new(dir)
+        let a = cmd_agent("m")
+        let host = CommandHost {
+            agent: std.sync.Shared.share(a),
+            home: "/home",
+            jobs: .Some(std.sync.Shared.share(jobs)),
+        }
+        defer command_host_close(move host)
+        defer agent.close_agent(move a)
+        let mut_names: Vec<str> = []
+        for c in command_list(host) { mut_names.push(c.name.clone()) }
+        assert mut_names.contains("jobs")
+        let empty: CommandResult = run_command(host, "jobs", "", 1000u64) ?? CommandResult { text: .Some("FAILED") }
+        assert (empty.hint ?? "").contains("no shells yet")
+        let quick = agent.jobs_start(jobs, r"printf 'one\ntwo\n'", dir)
+        let _ = agent.jobs_wait_ended(jobs, quick.id, 5000u64)
+        let one: CommandResult = run_command(host, "jobs", "", 1000u64) ?? CommandResult { text: .Some("FAILED") }
+        let one_title: str = one.title ?? ""
+        assert one_title.starts_with("#1 · done after")
+        assert one.text == .Some("one\ntwo")
+        assert one.hint == .Some("$ printf 'one\\ntwo\\n'")
+        let slow = agent.jobs_start(jobs, "sleep 30", dir)
+        let list: CommandResult = run_command(host, "jobs", "", 1000u64) ?? CommandResult { text: .Some("FAILED") }
+        assert list.title == .Some("Shells")
+        let items: Vec<CommandItem> = list.items ?? []
+        assert items.len() == 2u64
+        let i0: CommandItem = items.get_cloned(0u64) ?? CommandItem { name: "", description: "" }
+        assert i0.name == "#2" && i0.current == .Some(true)
+        assert i0.description.starts_with("sleep 30 · running")
+        let i1: CommandItem = items.get_cloned(1u64) ?? CommandItem { name: "", description: "" }
+        assert i1.name == "#1" && i1.current == .Some(false)
+        let win: CommandResult = run_command(host, "jobs", "#2", 1000u64) ?? CommandResult { text: .Some("FAILED") }
+        assert (win.title ?? "").starts_with("#2 · running")
+        assert win.text == .Some("(nothing printed yet)")
+        let none: CommandResult = run_command(host, "jobs", "#9", 1000u64) ?? CommandResult { text: .Some("FAILED") }
+        assert none.text == .Some("no shell #9")
+        let stopped: CommandResult = run_command(host, "jobs", "stop #2", 1000u64) ?? CommandResult { text: .Some("FAILED") }
+        assert (stopped.title ?? "").starts_with("#2 · killed after")
+        let _ = agent.jobs_wait_ended(jobs, slow.id, 5000u64)
+        let mut_state: agent.JobState = agent.JobState.Done
+        for j in agent.jobs_list(jobs) { if j.id == slow.id { mut_state = j.state } }
+        assert mut_state is agent.JobState.Killed
+        let stopped2: CommandResult = run_command(host, "jobs", "stop #2", 1000u64) ?? CommandResult { text: .Some("FAILED") }
+        assert (stopped2.title ?? "").starts_with("#2 · killed after")
+        let none2: CommandResult = run_command(host, "jobs", "stop #9", 1000u64) ?? CommandResult { text: .Some("FAILED") }
+        assert none2.text == .Some("no shell #9")
+        agent.jobs_kill_all(jobs)
+        let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        std.sync.Shared.release_mutex(move jobs)
+    }
+}

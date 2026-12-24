@@ -1,0 +1,82 @@
+/// Copying text out of kinoko: OSC 52 to the terminal, plus wl-copy (Wayland) or xclip (X11)
+/// fallback when available. Ported from clipboard.ts.
+namespace kterm;
+
+/// OSC 52 asking the terminal to put base64 UTF-8 `text` on the clipboard.
+pub fn osc52(text: str) -> str {
+    let out: str = std.text.with_capacity(text.len * 2u64 + 16u64)
+    out.push("\u{1b}]52;c;")
+    let bytes: [u8] = text
+    std.enc.push_base64(mut out, bytes, bytes.len, std.enc.Base64.Standard)
+    out.push("\u{07}")
+    out
+}
+
+pub struct CopyPlan {
+    pub osc52: str
+    /// Empty when neither Wayland nor X11 is present; otherwise program + args.
+    pub tool_args: Vec<str>
+}
+
+pub fn copy_plan(text: str, wayland: bool, x11: bool) -> CopyPlan {
+    let args: Vec<str> = []
+    if wayland {
+        args.push("wl-copy")
+    } else if x11 {
+        args.push("xclip")
+        args.push("-selection")
+        args.push("clipboard")
+    }
+    CopyPlan { osc52: osc52(text), tool_args: args }
+}
+
+pub struct CopyResult {
+    pub osc52: str
+    pub took: bool
+}
+
+/// Runs a tool with `input` on stdin: true when it exited 0.
+pub fn feed(args: Vec<str>, input: str) -> bool needs { std.sys.Process } {
+    if args.len() == 0u64 { return false }
+    let cmd: std.sys.Command = std.sys.command(args[0].clone())
+    for i in 1..args.len() { std.sys.arg(mut cmd, args[i].clone()) }
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let child_opt: Option<std.sys.PipeChild> = try { Option.Some(std.sys.spawn_stdin(cmd)?) } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let child: std.sys.PipeChild = match child_opt {
+        .Some(c) => c,
+        .None => return false,
+    }
+    let wrote: bool = try { std.sys.PipeChild.write_all(mut child, input)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let output_opt: Option<std.sys.Output> = close_child(move child)
+    if !wrote { return false }
+    match output_opt {
+        .Some(output) => output.status is std.sys.Exit.Code { code } && code == 0u8,
+        .None => false,
+    }
+}
+
+priv fn close_child(move c: std.sys.PipeChild) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let res: Option<std.sys.Output> = try { Option.Some(std.sys.PipeChild.close(move c)?) } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    res
+}
+
+/// Sends OSC 52 (returned to write to the terminal), then hands text to wl-copy/xclip if present.
+pub fn copy_text(text: str, wayland: bool, x11: bool) -> CopyResult needs { std.sys.Process } {
+    let plan: CopyPlan = copy_plan(text, wayland, x11)
+    let took: bool = if plan.tool_args.len() == 0u64 { false } else { feed(plan.tool_args, text) }
+    CopyResult { osc52: plan.osc52, took }
+}
+
+/// Same as copy_text with an injectable runner (for tests/custom transports).
+pub fn copy_text_with(text: str, wayland: bool, x11: bool, run: (Vec<str>, str) -> bool) -> CopyResult {
+    let plan: CopyPlan = copy_plan(text, wayland, x11)
+    let took: bool = if plan.tool_args.len() == 0u64 { false } else { run(plan.tool_args, text) }
+    CopyResult { osc52: plan.osc52, took }
+}

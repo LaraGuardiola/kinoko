@@ -1,0 +1,210 @@
+// The hub's voice and voice.json helpers (src/serve/speech.ts + the voice extension's backends):
+// - voice.json parsing of "tts" and "stt" (OpenAI-compatible HTTP or command backends)
+// - TTS: JSON POST (Bearer key, raw PCM bytes), command stdin->stdout, cloned-voice teaching/retry
+// - STT: multipart/form-data upload (/v1/audio/transcriptions) or command with {wav}/{ac}
+// - raw 16-bit mono PCM, 24 kHz unless "rate" says otherwise; streaming helpers deliver chunks
+namespace integrations.speech
+
+pub const DEFAULT_RATE: u64 = 24_000
+pub const MAX_TEXT: u64 = 2_000
+
+@derive(std.Eq, std.Show)
+pub struct SpeechError {
+    pub status: u16,
+    pub message: str,
+}
+
+@derive(std.Json, std.Eq)
+pub struct TtsConfig {
+    pub http: Option<str> = .None,
+    pub key: Option<str> = .None,
+    pub command: Option<Vec<str>> = .None,
+    pub voice: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub language: Option<str> = .None,
+    pub temperature: Option<f64> = .None,
+    pub rate: Option<u64> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct SttConfig {
+    pub http: Option<str> = .None,
+    pub key: Option<str> = .None,
+    pub command: Option<Vec<str>> = .None,
+    pub model: Option<str> = .None,
+    pub language: Option<str> = .None,
+}
+
+pub struct VoiceConfig {
+    pub tts: Option<TtsConfig> = .None,
+    pub stt: Option<SttConfig> = .None,
+}
+
+priv fn has_command(command: Option<Vec<str>>) -> bool {
+    match command {
+        .Some(cmd) => cmd.len() > 0,
+        .None => false,
+    }
+}
+
+/// Parses `voice.json` like Kinoko's readTts, returning the same style of explanation on refusal.
+pub fn parse_tts_config(raw: str, file: str) -> Result<TtsConfig, str> {
+    let bytes: [u8] = raw
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let tts_cursor: Option<std.json.Cursor> = try {
+        root.opt_field("tts")?
+    } catch {
+        std.json.Bad { .. } => return .Err("${file} is not JSON"),
+    }
+    let c = match tts_cursor {
+        .Some(c) => c,
+        .None => return .Err("no \"tts\" in ${file}"),
+    }
+    let cfg: TtsConfig = try {
+        c.decode<TtsConfig>()?
+    } catch {
+        std.json.Bad { .. } => return .Err("\"tts\" in ${file} has neither \"http\" nor \"command\""),
+    }
+    if !(cfg.http is .Some) && !has_command(cfg.command.clone()) {
+        return .Err("\"tts\" in ${file} has neither \"http\" nor \"command\"")
+    }
+    .Ok(cfg)
+}
+
+/// Parses the voice extension's `stt` block: a command argv or an HTTP endpoint.
+pub fn parse_stt_config(raw: str, file: str) -> Result<SttConfig, str> {
+    let bytes: [u8] = raw
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let stt_cursor: Option<std.json.Cursor> = try {
+        root.opt_field("stt")?
+    } catch {
+        std.json.Bad { .. } => return .Err("${file} is not JSON"),
+    }
+    let needs: str = "${file} needs \"stt\": a \"command\" or an \"http\" endpoint"
+    let c = match stt_cursor {
+        .Some(c) => c,
+        .None => return .Err(needs),
+    }
+    let cfg: SttConfig = try {
+        c.decode<SttConfig>()?
+    } catch {
+        std.json.Bad { .. } => return .Err(needs),
+    }
+    if !(cfg.http is .Some) && !has_command(cfg.command.clone()) {
+        return .Err(needs)
+    }
+    .Ok(cfg)
+}
+
+/// Both optional blocks of voice.json (`tts` and `stt`), each validated if present.
+pub fn parse_voice_config(raw: str, file: str) -> Result<VoiceConfig, str> {
+    if core.jsonx.parse_opt(raw.clone()) is .None { return .Err("${file} is not JSON") }
+    let tts: Option<TtsConfig> = match parse_tts_config(raw.clone(), file.clone()) {
+        .Ok(t) => .Some(t),
+        .Err(why) => {
+            if why == "no \"tts\" in ${file}" { .None } else { return .Err(why) }
+        },
+    }
+    let stt: Option<SttConfig> = match parse_stt_config(raw, file.clone()) {
+        .Ok(s) => .Some(s),
+        .Err(why) => {
+            if why == "${file} needs \"stt\": a \"command\" or an \"http\" endpoint" {
+                // An absent stt is fine for a speak-only voice.json; a present-but-unusable one is not.
+                let bytes: [u8] = raw
+                let root = std.json.Cursor.new(bytes)
+                let present: bool = try { root.opt_field("stt")? is .Some } catch { std.json.Bad { .. } => false }
+                if present { return .Err(why) }
+                .None
+            } else {
+                return .Err(why)
+            }
+        },
+    }
+    .Ok(VoiceConfig { tts, stt })
+}
+
+/// Reads `tts` from a voice.json file, or "no <path>" when the file cannot be read.
+pub fn read_tts_config(path: str) -> Result<TtsConfig, str> needs { std.sys.Fs } {
+    let raw: str = std.sys.Fs.read_text(path) ?? return .Err("no ${path}")
+    parse_tts_config(raw, path)
+}
+
+/// Reads both `tts` and `stt` from a voice.json file.
+pub fn read_voice_config(path: str) -> Result<VoiceConfig, str> needs { std.sys.Fs } {
+    let raw: str = std.sys.Fs.read_text(path) ?? return .Err("no ${path}")
+    parse_voice_config(raw, path)
+}
+
+/// Reads the speech availability from a voice.json path (`None` means the hub has no voice place).
+pub fn read_availability(place: Option<str>) -> SpeechAvailability needs { std.sys.Fs } {
+    match place {
+        .None => SpeechAvailability { available: false, voice: .None, language: .None, why: "no voice set up for the hub" },
+        .Some(path) => availability(read_tts_config(path)),
+    }
+}
+
+/// ~/.kinoko/voices: where cloned voices live beside voice.json.
+pub fn voices_dir(home: str) -> str {
+    std.path.join(std.path.join(home, ".kinoko"), "voices")
+}
+
+/// What GET /v1/speech reports.
+pub struct SpeechAvailability {
+    pub available: bool,
+    pub voice: Option<str>,
+    pub language: Option<str>,
+    pub why: str,
+}
+
+pub fn availability(cfg: Result<TtsConfig, str>) -> SpeechAvailability {
+    match cfg {
+        .Ok(t) => SpeechAvailability { available: true, voice: t.voice.clone(), language: t.language.clone(), why: "" },
+        .Err(why) => SpeechAvailability { available: false, voice: .None, language: .None, why: why.clone() },
+    }
+}
+
+/// The PCM sample rate from the config ("rate"), 24000 unless set.
+pub fn rate_of(t: TtsConfig) -> u64 {
+    t.rate ?? DEFAULT_RATE
+}
+
+/// The response content type for a TTS config's PCM: `audio/pcm; rate=<rate>`.
+pub fn pcm_content_type(t: TtsConfig) -> str {
+    "audio/pcm; rate=${rate_of(t)}"
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "/"
+}
+
+/// `~` and `~/x` expanded to `home`; anything else unchanged (Kinoko's dirs.expandHome shape).
+pub fn expand_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") || path.starts_with("~\\") {
+        return std.path.join(home, path[2..].clone())
+    }
+    path.clone()
+}
+
+pub fn command_args(cmd_args: Vec<str>, home: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(cmd_args.len())
+    for a in cmd_args {
+        out.push(expand_home(a, home))
+    }
+    out
+}
+
+/// The sentence trimmed and cut to 2000 characters; 400 when empty.
+pub fn sentence_text(text: str) -> Result<str, SpeechError> {
+    let trimmed: str = std.text.trim(text)
+    let spoken: str = if trimmed.len() > MAX_TEXT {
+        trimmed[0..trimmed.floor_char_boundary(MAX_TEXT)].clone()
+    } else {
+        trimmed
+    }
+    if spoken.len() == 0 {
+        return .Err(SpeechError { status: 400u16, message: "text: the sentence to speak" })
+    }
+    .Ok(spoken)
+}
+

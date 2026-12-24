@@ -1,0 +1,375 @@
+/// RPC mode slash-command actions (new session, catalogs, thinking, models, fork, session).
+namespace kinoko;
+
+pub struct RpcActionState {
+    pub agent: std.sync.Shared<std.sync.Mutex<agent.AgentState>>
+    pub session: Option<store.session.Session>
+    pub home: str
+    pub cwd: str
+    pub extensions: Catalog
+    pub skills: Catalog
+    pub thinking_name: Option<str>
+    pub budgets: bool
+    pub saved: Vec<core.SavedModel>
+    pub provider: core.ProviderOptions
+    pub loaded_extensions: Vec<str>
+    pub skills_entries: Vec<agent.SkillEntry>
+    pub route: store.session.SessionRouteOptions
+}
+
+pub fn rpc_actions_new(
+    move agent_h: std.sync.Shared<std.sync.Mutex<agent.AgentState>>,
+    session: Option<store.session.Session>,
+    home: str,
+    cwd: str,
+    extensions: Catalog,
+    skills: Catalog,
+    thinking_name: Option<str>,
+    budgets: bool,
+    saved: Vec<core.SavedModel>,
+    provider: core.ProviderOptions,
+    loaded_extensions: Vec<str>,
+    skills_entries: Vec<agent.SkillEntry>,
+    route: store.session.SessionRouteOptions,
+) -> std.sync.Shared<std.sync.Mutex<RpcActionState>> {
+    std.sync.Shared.new_mutex<RpcActionState>(RpcActionState {
+        agent: move agent_h,
+        session: session.clone(),
+        home: home.clone(),
+        cwd: cwd.clone(),
+        extensions: extensions.clone(),
+        skills: skills.clone(),
+        thinking_name: thinking_name.clone(),
+        budgets,
+        saved: saved.clone(),
+        provider: provider.clone(),
+        loaded_extensions: loaded_extensions.clone(),
+        skills_entries: skills_entries.clone(),
+        route: route.clone(),
+    })
+}
+
+priv fn rpc_actions_drop(move st: RpcActionState) {
+    match move st.session {
+        .Some(s) => store.session.Session.close(s),
+        .None => (),
+    }
+    std.sync.Shared.release_mutex(move st.agent)
+}
+
+priv fn rpc_actions_release(move state: std.sync.Shared<std.sync.Mutex<RpcActionState>>) {
+    std.sync.Shared.release_mutex_with<RpcActionState>(move state, |move st: RpcActionState| {
+        rpc_actions_drop(move st)
+    })
+}
+
+priv fn rpc_skill_apply(
+    mut st: RpcActionState,
+    name: str,
+    change: CatalogChange,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, agent.Extensions, agent.Events } {
+    let on: bool = change is CatalogChange.Install || change is CatalogChange.Enable
+    let removed: bool = change is CatalogChange.Remove
+    if on {
+        let path: str = root_skill_path(st.home.clone(), name.clone())
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        let text: str = text_opt ?? ""
+        let fm: agent.Frontmatter = agent.frontmatter(text)
+        let meta_name: str = fm.name ?? name.clone()
+        let meta_desc: str = fm.description ?? ""
+        agent.note(st.agent, agent.skill_available_note(path, meta_name, meta_desc))
+    } else {
+        agent.note(st.agent, agent.skill_gone_note(name.clone(), removed))
+    }
+    st.skills_entries = agent.discover_skills(st.cwd.clone(), .Some(st.home.clone()))
+    Result.Ok("the model hears of it with your next message")
+}
+
+priv fn rpc_extension_apply(
+    mut st: RpcActionState,
+    name: str,
+    change: CatalogChange,
+) -> Result<str, str> needs {
+    ExtHost,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    agent.Extensions,
+    agent.Events,
+} {
+    let before: str = root_tool_names()
+    let on: bool = change is CatalogChange.Install || change is CatalogChange.Enable
+    if on {
+        let path: str = root_extension_path(st.home.clone(), name.clone())
+        match kinoko.load_one(path) {
+            .Some(err) => return Result.Err(err),
+            .None => {
+                if !st.loaded_extensions.contains(name.clone()) { st.loaded_extensions.push(name.clone()) }
+            },
+        }
+    } else {
+        let _ = ExtHost.unload(name.clone())
+        let next: Vec<str> = []
+        for x in st.loaded_extensions.clone() { if x != name { next.push(x.clone()) } }
+        st.loaded_extensions = next
+    }
+    root_sync_agent_tools(st.agent)
+    let after: str = root_tool_names()
+    let done: str = if on { "loaded" } else { "unloaded" }
+    if after != before {
+        Result.Ok("${done}; its tools change the prompt, so the next request reads it all again")
+    } else {
+        Result.Ok(done)
+    }
+}
+
+pub layer CommandActions.Rpc(move state: std.sync.Shared<std.sync.Mutex<RpcActionState>>): CommandActions needs {
+    agent.Provider,
+    agent.ToolHost,
+    agent.Extensions,
+    agent.Events,
+    agent.UsageHook,
+    ExtHost,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+    ktools.TrackerStore,
+} {
+    defer rpc_actions_release(move state)
+
+    fn new_session() -> Result<(), str> {
+        std.sync.Shared.with_mutex<RpcActionState, Result<(), str>>(state, |mut st: RpcActionState| -> Result<(), str> {
+            if agent.agent_state(st.agent) is agent.AgentRunState.Running {
+                return Result.Err("a run is going: stop it first, then /new")
+            }
+            let last: Option<store.session.Session> = std.mem.take(mut st.session)
+            let model: str = agent.agent_model(st.agent)
+            let made: Result<store.session.Session, str> = root_session_create(st.home.clone(), st.cwd.clone(), model.clone(), st.route.clone())
+            let new_sess: store.session.Session = match made {
+                .Ok(s) => s,
+                .Err(why) => {
+                    st.session = last
+                    return Result.Err(why)
+                },
+            }
+            ktools.tracker_reset()
+            let restarted: Result<(), agent.AgentError> = try {
+                agent.restart(st.agent, .Some(new_sess.clone()))?;
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            match restarted {
+                .Ok(_) => (),
+                .Err(err) => {
+                    st.session = last
+                    store.session.Session.close(new_sess)
+                    return Result.Err("could not start the new session")
+                },
+            }
+            let fresh_skills: Vec<agent.SkillEntry> = agent.discover_skills(st.cwd.clone(), .Some(st.home.clone()))
+            st.skills_entries = fresh_skills.clone()
+            std.sync.Shared.with_mutex<agent.AgentState, ()>(st.agent, |mut ast: agent.AgentState| {
+                ast.skills = fresh_skills.clone()
+            })
+            match last {
+                .Some(old) => {
+                    if store.session.Session.is_empty(old) { let _ = root_session_delete_empty(old.clone()) }
+                    store.session.Session.close(old)
+                },
+                .None => (),
+            }
+            st.session = .Some(new_sess)
+            Result.Ok(())
+        })
+    }
+
+    fn apply(kind: store.Toggleable, name: str, change: CatalogChange) -> Result<str, str> {
+        std.sync.Shared.with_mutex<RpcActionState, Result<str, str>>(state, |mut st: RpcActionState| -> Result<str, str> {
+            if kind is store.Toggleable.Skills {
+                rpc_skill_apply(mut st, name.clone(), change)
+            } else {
+                rpc_extension_apply(mut st, name.clone(), change)
+            }
+        })
+    }
+
+    fn thinking_current() -> Option<str> {
+        std.sync.Shared.with_mutex<RpcActionState, Option<str>>(state, |mut st: RpcActionState| -> Option<str> {
+            st.thinking_name.clone()
+        })
+    }
+
+    fn thinking_set(name: str) -> str {
+        std.sync.Shared.with_mutex<RpcActionState, str>(state, |mut st: RpcActionState| -> str {
+            let typed: str = std.text.trim(name.clone())
+            let chosen: Option<ThinkingProfile> = .None
+            for p in thinking_profiles() { if p.name == typed { chosen = .Some(p.clone()) } }
+            match chosen {
+                .None => "no thinking profile ${typed}",
+                .Some(tp) => {
+                    agent.set_thinking(st.agent, tp.effort.clone(), if st.budgets { .Some(tp.budget) } else { .None })
+                    st.thinking_name = .Some(tp.name.clone())
+                    let _ = try { store.config.save_thinking(st.home.clone(), tp.name.clone())?; true } catch { std.sys.IoError { .. } => false }
+                    "thinking: ${tp.name} from the next request"
+                },
+            }
+        })
+    }
+
+    fn models_list(timeout_ms: u64) -> Vec<CommandItem> {
+        std.sync.Shared.with_mutex<RpcActionState, Vec<CommandItem>>(state, |mut st: RpcActionState| -> Vec<CommandItem> {
+            let cur: str = agent.agent_model(st.agent)
+            let items: Vec<CommandItem> = []
+            for m in st.saved.clone() {
+                let desc: str = match m.label { .Some(l) => l.clone(), .None => m.base_url.clone() }
+                items.push(CommandItem { name: m.model.clone(), description: desc, current: .Some(m.model == cur) })
+            }
+            let ids: Vec<str> = agent.models(st.agent, timeout_ms)
+            for id in ids {
+                let seen: bool = false
+                for it in items.clone() { if it.name == id { seen = true } }
+                if !seen {
+                    items.push(CommandItem { name: id.clone(), description: "", current: .Some(id.clone() == cur) })
+                }
+            }
+            items
+        })
+    }
+
+    fn models_set(name: str) -> str {
+        std.sync.Shared.with_mutex<RpcActionState, str>(state, |mut st: RpcActionState| -> str {
+            let typed: str = std.text.trim(name.clone())
+            let found: Option<core.SavedModel> = .None
+            for m in st.saved.clone() { if m.model == typed { found = .Some(m.clone()) } }
+            match found {
+                .Some(entry) => {
+                    let next: core.ProviderOptions = core.ProviderOptions {
+                        base_url: entry.base_url.clone(),
+                        api_key: entry.api_key.clone(),
+                        reasoning_effort: st.provider.reasoning_effort.clone(),
+                        max_output_tokens: st.provider.max_output_tokens,
+                        thinking_budget: st.provider.thinking_budget,
+                        thinking_replay: st.provider.thinking_replay,
+                    }
+                    agent.set_provider(st.agent, next.clone(), entry.context_window)
+                    agent.set_model(st.agent, entry.model.clone())
+                    st.provider = next
+                    let sm: core.SessionModel = core.SessionModel { model: entry.model.clone(), base_url: entry.base_url.clone(), context_window: entry.context_window }
+                    match st.session {
+                        .Some(s) => {
+                            let _ = try {
+                                store.session.Session.set_model(mut s.clone(), sm)?;
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                                store.session.SessionError.BadId { .. } => false,
+                                store.session.SessionError.BadMessage { .. } => false,
+                                store.session.SessionError.NotASession { .. } => false,
+                                store.session.SessionError.SessionNotFound { .. } => false,
+                                store.session.SessionError.MissingMessage { .. } => false,
+                                store.session.SessionError.AlreadyExists { .. } => false,
+                                store.session.SessionError.DbUnavailable { .. } => false,
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => agent.set_model(st.agent, typed.clone()),
+            }
+            "model: ${agent.model_name(typed)} from the next request"
+        })
+    }
+
+    fn clear() {}
+
+    fn fork() -> Result<str, str> {
+        std.sync.Shared.with_mutex<RpcActionState, Result<str, str>>(state, |mut st: RpcActionState| -> Result<str, str> {
+            let cur_opt: Option<store.session.Session> = std.sync.Shared.with_mutex<agent.AgentState, Option<store.session.Session>>(
+                st.agent,
+                |mut ast: agent.AgentState| -> Option<store.session.Session> {
+                    std.mem.take(mut ast.session)
+                },
+            )
+            let .Some(sess) = cur_opt else { return Result.Err("fork: no session to fork") }
+            let branch: Vec<core.Message> = store.session.Session.active_branch(sess.clone())
+            if branch.len() == 0u64 {
+                std.sync.Shared.with_mutex<agent.AgentState, ()>(st.agent, |mut ast: agent.AgentState| { ast.session = .Some(sess.clone()) })
+                st.session = .Some(sess)
+                return Result.Err("fork: the session is empty")
+            }
+            let head: core.Message = branch[branch.len() - 1u64].clone()
+            let target: core.Message = if branch.len() >= 2u64 { branch[branch.len() - 2u64].clone() } else { head.clone() }
+            if target.id == head.id {
+                std.sync.Shared.with_mutex<agent.AgentState, ()>(st.agent, |mut ast: agent.AgentState| { ast.session = .Some(sess.clone()) })
+                st.session = .Some(sess)
+                return Result.Err("fork: already at the oldest message of this branch")
+            }
+            let moved: bool = try {
+                store.session.Session.set_head(mut sess.clone(), target.id.clone())?;
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+                store.session.SessionError.BadId { .. } => false,
+                store.session.SessionError.BadMessage { .. } => false,
+                store.session.SessionError.NotASession { .. } => false,
+                store.session.SessionError.SessionNotFound { .. } => false,
+                store.session.SessionError.MissingMessage { .. } => false,
+                store.session.SessionError.AlreadyExists { .. } => false,
+                store.session.SessionError.DbUnavailable { .. } => false,
+            }
+            if !moved {
+                std.sync.Shared.with_mutex<agent.AgentState, ()>(st.agent, |mut ast: agent.AgentState| { ast.session = .Some(sess.clone()) })
+                st.session = .Some(sess)
+                return Result.Err("fork: could not move the session head")
+            }
+            let restarted: bool = try {
+                agent.restart(st.agent, .Some(sess.clone()))?;
+                true
+            } catch {
+                agent.AgentError.AlreadyRunning => false,
+                agent.AgentError.Session { .. } => false,
+                agent.AgentError.MissingClient => false,
+            }
+            if !restarted {
+                std.sync.Shared.with_mutex<agent.AgentState, ()>(st.agent, |mut ast: agent.AgentState| { ast.session = .Some(sess.clone()) })
+                st.session = .Some(sess)
+                return Result.Err("fork: could not reload the session")
+            }
+            ktools.tracker_reset()
+            let _ = ktools.restore_tracker(agent.agent_messages(st.agent), st.cwd.clone())
+            let after: u64 = branch.len() - 1u64
+            let note: str = "fork: head moved from ${core.role_name(head.role)} to ${core.role_name(target.role)} (${branch.len()} -> ${after} messages)"
+            st.session = .Some(sess)
+            Result.Ok(note)
+        })
+    }
+
+    fn session_info() -> str {
+        std.sync.Shared.with_mutex<RpcActionState, str>(state, |mut st: RpcActionState| -> str {
+            let sid: str = match st.session { .Some(s) => store.session.Session.id(s), .None => "" }
+            "id ${sid}\nmessages ${agent.agent_messages(st.agent).len()}\nmodel ${agent.agent_model(st.agent)}"
+        })
+    }
+
+    fn told(note: str) {
+        let _ = note
+    }
+}
+
+pub layer RpcLifecycle.Kinoko(move agent_h: std.sync.Shared<std.sync.Mutex<agent.AgentState>>): RpcLifecycle {
+    defer rpc_lifecycle_release(move agent_h)
+    fn on_close() {
+        agent.abort(agent_h)
+    }
+}
+
+priv fn rpc_lifecycle_release(move agent_h: std.sync.Shared<std.sync.Mutex<agent.AgentState>>) {
+    std.sync.Shared.release_mutex(move agent_h)
+}

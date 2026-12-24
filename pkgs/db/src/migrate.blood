@@ -1,0 +1,192 @@
+/// Idempotent importer for legacy `~/.kinoko/sessions/<project-hash>/<id>.jsonl` logs.
+namespace kinoko_db
+
+@derive(std.Json)
+priv struct JsonSessionMeta {
+    id: str,
+    created: i64,
+    cwd: str,
+    model: str,
+}
+
+@derive(std.Json)
+priv struct JsonMessage {
+    id: str,
+    role: str,
+    content: str = "",
+    @std.Json(rename: "parentId") parent_id: Option<str> = .None,
+    thinking: Option<str> = .None,
+    @std.Json(rename: "toolCalls") tool_calls: Option<std.json.Value> = .None,
+    @std.Json(rename: "toolCallId") tool_call_id: Option<str> = .None,
+    images: Option<std.json.Value> = .None,
+    diff: Option<str> = .None,
+    code: Option<str> = .None,
+    stop: Option<str> = .None,
+    usage: Option<std.json.Value> = .None,
+    replay: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+priv struct JsonlRecord {
+    @std.Json(rename: "type") kind: str,
+    meta: Option<JsonSessionMeta> = .None,
+    message: Option<JsonMessage> = .None,
+    at: Option<i64> = .None,
+    id: Option<str> = .None,
+    summary: Option<str> = .None,
+    @std.Json(rename: "keepFrom") keep_from: Option<str> = .None,
+    model: Option<str> = .None,
+    @std.Json(rename: "baseUrl") base_url: Option<str> = .None,
+    @std.Json(rename: "contextWindow") context_window: Option<i64> = .None,
+}
+
+priv struct LegacyCompaction {
+    summary: str,
+    keep_from: str,
+}
+
+fn parse_jsonl_record(line: str) -> Option<JsonlRecord> {
+    try { .Some(std.json.decode<JsonlRecord>(line)?) } catch { std.json.Bad { .. } => Option<JsonlRecord>.None }
+}
+
+fn json_to_text(v: Option<std.json.Value>) -> Option<str> {
+    match v {
+        .Some(value) => .Some(std.json.encode<std.json.Value>(value)),
+        .None => .None,
+    }
+}
+
+fn list_session_files(sessions_root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = Vec.new<str>()
+    let dirs = std.sys.Fs.list(sessions_root)?
+    for dir in dirs {
+        if dir.kind is std.sys.FileKind.Dir {
+            let project_dir: str = std.path.join(sessions_root, dir.name)
+            let children = std.sys.Fs.list(project_dir)?
+            for child in children {
+                if child.kind is std.sys.FileKind.File && child.name.ends_with(".jsonl") {
+                    out.push(std.path.join(project_dir, child.name))
+                }
+            }
+        }
+    }
+    out
+}
+
+fn import_one_session(move records: Vec<JsonlRecord>, move meta: JsonSessionMeta) -> i64 needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            let _ = create_session(CreateSessionInput { id: meta.id.clone(), cwd: meta.cwd.clone(), model: meta.model.clone(), created_at: meta.created })?
+            let imported: i64 = 0i64
+            let last_id: Option<str> = .None
+            let head_id: Option<str> = .None
+            let last_model: Option<str> = .None
+            let last_base_url: Option<str> = .None
+            let last_context: Option<i64> = .None
+            let seen: Vec<str> = Vec.new<str>()
+            let compactions: Vec<LegacyCompaction> = Vec.new<LegacyCompaction>()
+
+            for rec in move records {
+                if rec.kind == "message" {
+                    let .Some(jm) = rec.message else { continue }
+                    let parent: Option<str> = match jm.parent_id {
+                        .Some(p) => .Some(p.clone()),
+                        .None => last_id.clone(),
+                    }
+                    let at: i64 = match rec.at { .Some(v) => v, .None => meta.created }
+                    let id: str = jm.id.clone()
+                    let _ = append_message(meta.id.clone(), MessageInput {
+                        id: jm.id.clone(),
+                        parent_id: parent,
+                        role: jm.role.clone(),
+                        content: jm.content.clone(),
+                        thinking: jm.thinking.clone(),
+                        tool_calls_json: json_to_text(jm.tool_calls),
+                        tool_call_id: jm.tool_call_id.clone(),
+                        images_json: json_to_text(jm.images),
+                        diff: jm.diff.clone(),
+                        code: jm.code.clone(),
+                        stop_reason: jm.stop.clone(),
+                        usage_json: json_to_text(jm.usage),
+                        replay_json: json_to_text(jm.replay),
+                    }, .None, at)?
+                    seen.push(id.clone())
+                    last_id = .Some(id.clone())
+                    head_id = .Some(id)
+                    imported += 1i64
+                } else if rec.kind == "head" {
+                    if rec.id is .Some(hid) { head_id = .Some(hid.clone()) }
+                } else if rec.kind == "compaction" {
+                    if rec.summary is .Some(summary) && rec.keep_from is .Some(keep_from) {
+                        compactions.push(LegacyCompaction { summary: summary.clone(), keep_from: keep_from.clone() })
+                    }
+                } else if rec.kind == "model" {
+                    if rec.model is .Some(m) { last_model = .Some(m.clone()) }
+                    if rec.base_url is .Some(b) { last_base_url = .Some(b.clone()) }
+                    if rec.context_window is .Some(c) { last_context = .Some(c) }
+                }
+            }
+
+            for comp in compactions {
+                if seen.contains(comp.summary) {
+                    let _ = add_compaction(meta.id.clone(), comp.summary, comp.keep_from, .None, .None, meta.created)?
+                }
+            }
+            if last_model is .Some(m) && last_base_url is .Some(b) {
+                set_session_model(meta.id, m, b, last_context, meta.created)?
+            }
+            if head_id is .Some(hid) {
+                set_session_head(meta.id.clone(), hid, .None, meta.created)?
+            }
+            imported
+        }
+    })?
+}
+
+/// Walk `~/.kinoko/sessions/<hash>/<id>.jsonl`, import each session idempotently, and
+/// optionally delete the legacy plaintext files after successful import.
+pub fn migrate_jsonl(home: str, wipe_plaintext: bool) -> MigrationResult needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { sql.Error, std.sys.IoError, std.os.Errno, std.Malformed } {
+    let sessions_root: str = std.path.join(std.path.join(home, ".kinoko"), "sessions")
+    let result = MigrationResult { files_scanned: 0i64, sessions_imported: 0i64, messages_imported: 0i64, skipped: 0i64 }
+    if !std.sys.Fs.exists(sessions_root)? { return result }
+    let files = list_session_files(sessions_root)?
+    result.files_scanned = files.len().to_i64()
+    let to_wipe: Vec<str> = Vec.new<str>()
+
+    for file_path in files {
+        let raw: str = std.sys.Fs.read_text(file_path)?
+        if raw.trim().is_empty() {
+            result.skipped += 1i64
+            continue
+        }
+        let records: Vec<JsonlRecord> = Vec.new<JsonlRecord>()
+        for line in raw.lines() {
+            if line.trim().is_empty() { continue }
+            if parse_jsonl_record(line) is .Some(rec) { records.push(rec) }
+        }
+        if records.len() == 0u64 || records[0u64].kind != "session" {
+            result.skipped += 1i64
+            continue
+        }
+        let first_meta: Option<JsonSessionMeta> = records[0u64].meta.clone()
+        let .Some(meta) = first_meta else { result.skipped += 1i64; continue }
+        let session_id: str = meta.id.clone()
+        let exists: Option<str> = sql.scalar_opt<str>("SELECT id FROM sessions WHERE id = ? AND deleted_at IS NULL", [sql.text(session_id)])?
+        if exists is .Some(_) {
+            result.skipped += 1i64
+            if wipe_plaintext { to_wipe.push(file_path.clone()) }
+            continue
+        }
+        let imported: i64 = import_one_session(move records, move meta)?
+        result.sessions_imported += 1i64
+        result.messages_imported += imported
+        if wipe_plaintext { to_wipe.push(file_path.clone()) }
+    }
+
+    if wipe_plaintext {
+        for path in to_wipe {
+            std.sys.Fs.remove(path)?
+        }
+    }
+    result
+}

@@ -1,0 +1,403 @@
+namespace store.session_tests;
+
+fn mk_scope(home: str, cwd: str, model: str) -> store.session.SessionScope {
+    store.session.SessionScope { home: home.clone(), cwd: cwd.clone(), model: model.clone() }
+}
+
+fn msg(id: str, role: core.Role, content: str) -> core.Message {
+    core.Message { id: id.clone(), role, content: content.clone() }
+}
+
+fn msg_with_parent(id: str, parent: str, role: core.Role, content: str) -> core.Message {
+    core.Message { id: id.clone(), parent_id: .Some(parent.clone()), role, content: content.clone() }
+}
+
+fn ids(msgs: Vec<core.Message>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(msgs.len())
+    for m in msgs { out.push(m.id.clone()) }
+    out
+}
+
+test "create, append with parent linking, reload, resume, find and latest" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s: store.session.Session = store.session.Session.create(mk_scope("/home", "/proj", "model-a"), "sess-1", 1000)?
+        assert s.path.starts_with("/home/.kinoko/sessions/")
+        assert s.path.ends_with("/sess-1.jsonl")
+        let _ = store.session.Session.append(mut s, msg("m1", core.Role.User, "hello"), .Some(10))?
+        let a2: core.Message = store.session.Session.append(mut s, msg("m2", core.Role.Assistant, "hi"), .Some(11))?
+        assert a2.parent_id == .Some("m1")
+        assert !store.session.Session.is_empty(s)
+        assert store.session.Session.message_count(s) == 2u64
+
+        let loaded: store.session.Session = store.session.Session.load(s.path)?
+        assert loaded.meta.id == "sess-1" && loaded.meta.cwd == "/proj" && loaded.meta.model == "model-a"
+        assert loaded.meta.created == 1000
+        assert loaded.head == .Some("m2")
+        let hist: Vec<core.Message> = store.session.Session.history(loaded)
+        assert ids(hist) == ["m1", "m2"]
+        let branch: Vec<core.Message> = store.session.Session.active_branch(loaded)
+        assert ids(branch) == ["m1", "m2"]
+
+        let second: store.session.Session = store.session.Session.create(mk_scope("/home", "/proj", "model-a"), "sess-2", 2000)?
+        let _ = store.session.Session.append(mut second, msg("x1", core.Role.User, "other"), .Some(20))?
+        let found: str = store.session.find_session("/home", "/proj", "sess-1") ?? ""
+        assert found == s.path
+        assert store.session.find_session("/home", "/proj", "nope") is .None
+        assert store.session.find_session("/home", "/proj", "sess-.jsonl") is .None
+        let resumed: store.session.Session = store.session.Session.resume("/home", "/proj", "sess-2")?
+        assert resumed.meta.id == "sess-2"
+        let latest: str = store.session.latest_session("/home", "/proj") ?? ""
+        assert latest.ends_with(".jsonl")
+        assert latest == s.path || latest == second.path
+    }
+}
+
+test "prefix find, whitespace and extension handling, per-directory scope" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let a: store.session.Session = store.session.Session.create(mk_scope("/home", "/proj", "m"), "abcdef-1", 1)?
+        let b: store.session.Session = store.session.Session.create(mk_scope("/home", "/proj", "m"), "abcdef-2", 2)?
+        assert store.session.find_session("/home", "/proj", "abcdef-1") == .Some(a.path)
+        assert store.session.find_session("/home", "/proj", " abcdef-2.jsonl ") == .Some(b.path)
+        assert store.session.find_session("/home", "/proj", "abcde") is .None
+        let unique_prefix: str = store.session.project_hash("/proj")
+        let _ = unique_prefix
+        let other: Option<str> = store.session.find_session("/home", "/elsewhere", "abcdef-1")
+        assert other is .None
+        let _ = store.session.find_session("/home", "/proj", "")
+    }
+}
+
+test "session directory hashes cwd in base36 and follows project boundaries" {
+    let h: str = store.session.project_hash("/proj")
+    assert h.len() > 0u64 && h.len() <= 13u64
+    assert h == "3q6wgqbeggngd"
+    let dir: str = store.session.session_dir("/proj", "/home")
+    assert dir == "/home/.kinoko/sessions/${h}"
+    assert store.session.session_dir("/other", "/home") != dir
+}
+
+test "branching by parentId and head; compaction view and replay" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s: store.session.Session = store.session.Session.create(mk_scope("/home", "/proj", "m"), "branch", 5)?
+        let _ = store.session.Session.append(mut s, msg("m1", core.Role.User, "one"), .None)?
+        let _ = store.session.Session.append(mut s, msg_with_parent("m2", "m1", core.Role.Assistant, "two"), .None)?
+        let _ = store.session.Session.append(mut s, msg_with_parent("m3", "m1", core.Role.User, "three"), .None)?
+        let _ = store.session.Session.set_head(mut s, "m2")?
+        assert ids(store.session.Session.active_branch(s)) == ["m1", "m2"]
+        let _ = store.session.Session.set_head(mut s, "m3")?
+        assert ids(store.session.Session.active_branch(s)) == ["m1", "m3"]
+
+        let _ = store.session.Session.set_head(mut s, "m2")?
+        let rich: core.Message = core.Message {
+            id: "m4", parent_id: .Some("m2"), role: core.Role.Assistant, content: "four",
+            replay: .Some(core.jsonx.bool_value(true)),
+            usage: .Some(core.Usage { input: 1u64, output: 2u64 }),
+        }
+        let _ = store.session.Session.append(mut s, rich, .None)?
+        assert ids(store.session.Session.active_branch(s)) == ["m1", "m2", "m4"]
+        let summary: core.Message = msg("sum1", core.Role.Assistant, "summary")
+        let _ = store.session.Session.mark_compaction(mut s, summary, "m2")?
+        assert store.session.Session.compactions(s) == 1u64
+        let view: Vec<core.Message> = store.session.Session.view(s)
+        assert ids(view) == ["sum1", "m2", "m4"]
+        assert view[1].replay is .None
+        assert view[1].usage is .None
+        let _ = store.session.Session.set_model(mut s, core.SessionModel { model: "m2-model", base_url: "http://local", context_window: .Some(8192u64) })?
+        let loaded: store.session.Session = store.session.Session.load(s.path)?
+        assert loaded.head == .Some("sum1")
+        assert store.session.Session.compactions(loaded) == 1u64
+        assert ids(store.session.Session.view(loaded)) == ["sum1", "m2", "m4"]
+        if store.session.Session.model(loaded) is .Some(m) {
+            assert m.model == "m2-model" && m.context_window == .Some(8192u64)
+        } else { assert false }
+        assert store.session.Session.compaction_records(loaded).len() == 1u64
+    }
+}
+
+test "multiple compactions replay in order and keep everything after last" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s: store.session.Session = store.session.Session.create(mk_scope("/home", "/proj", "m"), "multi", 1)?
+        for id in ["a1", "a2", "a3", "a4", "a5", "a6"] {
+            let _ = store.session.Session.append(mut s, msg(id, core.Role.User, "body ${id}"), .None)?
+        }
+        let _ = store.session.Session.mark_compaction(mut s, msg("c1", core.Role.User, "<compacted_summary>one"), "a4")?
+        let a7: core.Message = core.Message {
+            id: "a7", role: core.Role.User, content: "body a7",
+            usage: .Some(core.Usage { input: 1u64, output: 2u64 }),
+        }
+        let _ = store.session.Session.append(mut s, a7, .None)?
+        let _ = store.session.Session.append(mut s, msg("a8", core.Role.Assistant, "body a8"), .None)?
+        let _ = store.session.Session.mark_compaction(mut s, msg("c2", core.Role.User, "<compacted_summary>two"), "a6")?
+        let _ = store.session.Session.append(mut s, msg("a9", core.Role.User, "body a9"), .None)?
+        let _ = store.session.Session.append(mut s, msg("a10", core.Role.Assistant, "body a10"), .None)?
+        let loaded: store.session.Session = store.session.Session.load(s.path)?
+        let view: Vec<core.Message> = store.session.Session.view(loaded)
+        assert ids(view) == ["c2", "a6", "a7", "a8", "a9", "a10"]
+        assert view[0].content == "<compacted_summary>two"
+        assert view[2].usage is .None
+        assert store.session.Session.history(loaded).len() == 12u64
+        let _ = store.session.Session.set_head(mut loaded, "a3")?
+        assert ids(store.session.Session.view(loaded)) == ["a1", "a2", "a3"]
+    }
+}
+
+test "messages keep images, tool calls, thinking, stop, usage, diff, code and replay" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s: store.session.Session = store.session.Session.create(mk_scope("/home", "/proj", "m"), "rich", 1)?
+        let args: std.json.Value = core.jsonx.parse("{\"path\":\"a.txt\"}")?
+        let call: core.ToolCall = core.ToolCall { id: "c1", name: "read", args: args }
+        let rich: core.Message = core.Message {
+            id: "m1",
+            role: core.Role.Assistant,
+            content: "see [Image #1]",
+            thinking: .Some("hmm"),
+            tool_calls: [call],
+            tool_call_id: .Some("call-9"),
+            images: [core.Image { mime: "image/png", data: "iVBORw0KGgo=" }],
+            diff: .Some("--- a\n+++ b"),
+            code: .Some("rust"),
+            stop: .Some(core.StopReason.ToolUse),
+            usage: .Some(core.Usage { input: 10u64, output: 20u64, cache_read: .Some(3u64), cache_write: .Some(4u64), cost: .Some(0.5) }),
+            replay: .Some(core.jsonx.str_value("opaque")),
+        }
+        let _ = store.session.Session.append(mut s, rich, .Some(42))?
+        let loaded: store.session.Session = store.session.Session.load(s.path)?
+        let msgs: Vec<core.Message> = store.session.Session.history(loaded)
+        assert msgs.len() == 1u64
+        let m: core.Message = msgs[0]
+        assert m.id == "m1" && m.content == "see [Image #1]"
+        assert m.thinking == .Some("hmm")
+        assert m.tool_calls.len() == 1u64 && m.tool_calls[0].name == "read" && m.tool_calls[0].id == "c1"
+        assert core.jsonx.object_get_str(m.tool_calls[0].args, "path") == .Some("a.txt")
+        assert m.tool_call_id == .Some("call-9")
+        assert m.images.len() == 1u64 && m.images[0].mime == "image/png" && m.images[0].data == "iVBORw0KGgo="
+        assert m.diff == .Some("--- a\n+++ b") && m.code == .Some("rust")
+        assert m.stop == .Some(core.StopReason.ToolUse)
+        if m.usage is .Some(u) {
+            assert u.input == 10u64 && u.output == 20u64 && u.cache_read == .Some(3u64) && u.cache_write == .Some(4u64) && u.cost == .Some(0.5)
+        } else { assert false }
+        assert m.replay is .Some(_)
+        let stored: Vec<store.session.StoredMessage> = store.session.Session.stored_history(loaded)
+        assert stored[0].at == .Some(42i64)
+        let _ = core.jsonx.stringify(core.message_to_json(m))
+    }
+}
+
+test "fork copies log, compaction and model with a chosen head" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s: store.session.Session = store.session.Session.create(mk_scope("/home", "/proj", "m"), "orig", 7)?
+        let _ = store.session.Session.append(mut s, msg("m1", core.Role.User, "one"), .Some(1))?
+        let _ = store.session.Session.append(mut s, msg("m2", core.Role.Assistant, "two"), .Some(2))?
+        let _ = store.session.Session.append(mut s, msg("m3", core.Role.User, "three"), .Some(3))?
+        let _ = store.session.Session.mark_compaction(mut s, msg("sum", core.Role.Assistant, "sum"), "m1")?
+        let _ = store.session.Session.set_model(mut s, core.SessionModel { model: "mm", base_url: "http://x", context_window: .None })?
+        let fork: store.session.Session = store.session.Session.fork(s, mk_scope("/home", "/proj2", "m"), "forked", .Some("m2"), 99)?
+        assert fork.meta.id == "forked" && fork.meta.cwd == "/proj2" && fork.meta.created == 99
+        assert fork.head == .Some("m2")
+        assert store.session.Session.message_count(fork) == 4u64
+        assert ids(store.session.Session.active_branch(fork)) == ["m1", "m2"]
+        assert store.session.Session.compactions(fork) == 1u64
+        if store.session.Session.model(fork) is .Some(fm) {
+            assert fm.model == "mm" && fm.base_url == "http://x"
+        } else { assert false }
+        let dup: bool = try {
+            let _ = store.session.Session.fork(s, mk_scope("/home", "/proj2", "m"), "forked", .None, 100)?
+            false
+        } catch {
+            store.session.SessionError.AlreadyExists { .. } => true,
+            store.session.SessionError.BadId { .. }
+                | store.session.SessionError.BadMessage { .. }
+                | store.session.SessionError.NotASession { .. }
+                | store.session.SessionError.SessionNotFound { .. }
+                | store.session.SessionError.MissingMessage { .. }
+                | store.session.SessionError.DbUnavailable { .. } => false,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert dup
+        let fork2: store.session.Session = store.session.Session.fork(s, mk_scope("/home", "/proj3", "m"), "forked2", .None, 100)?
+        assert fork2.head == .Some("sum")
+    }
+}
+
+test "malformed and partial lines are skipped; not-a-session fails" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s: store.session.Session = store.session.Session.create(mk_scope("/home", "/proj", "m"), "torn", 1)?
+        let _ = store.session.Session.append(mut s, msg("m1", core.Role.User, "ok"), .None)?
+        let good_text: str = std.sys.Fs.read_text(s.path)?
+        let torn_text: str = "{not json\n${good_text}{\"type\":\"message\",\"message\":{\"id\":\"half"
+        std.sys.Fs.write_atomic(s.path, torn_text)?
+        let loaded: store.session.Session = store.session.Session.load(s.path)?
+        assert store.session.Session.message_count(loaded) == 1u64
+        assert loaded.head == .Some("m1")
+        let _ = store.session.Session.append(mut loaded, msg("m2", core.Role.Assistant, "after tear"), .None)?
+        let reloaded: store.session.Session = store.session.Session.load(s.path)?
+        assert store.session.Session.message_count(reloaded) == 2u64
+        assert ids(store.session.Session.history(reloaded)) == ["m1", "m2"]
+
+        std.sys.Fs.make_dir_all("/home/.kinoko/sessions")?
+        std.sys.Fs.write_atomic("/home/.kinoko/sessions/bad.jsonl", "[1,2,3]\n")?
+        let failed: bool = try {
+            let _ = store.session.Session.load("/home/.kinoko/sessions/bad.jsonl")?
+            false
+        } catch {
+            store.session.SessionError.NotASession { .. } => true,
+            store.session.SessionError.BadId { .. }
+                | store.session.SessionError.BadMessage { .. }
+                | store.session.SessionError.SessionNotFound { .. }
+                | store.session.SessionError.MissingMessage { .. }
+                | store.session.SessionError.AlreadyExists { .. }
+                | store.session.SessionError.DbUnavailable { .. } => false,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert failed
+    }
+}
+
+test "empty sessions delete themselves and non-empty ones do not" (seed: u64) {
+    let _ = seed
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s: store.session.Session = store.session.Session.create(mk_scope("/home", "/proj", "m"), "empty", 1)?
+        assert store.session.Session.is_empty(s)
+        assert store.session.Session.delete_if_empty(mut s)?
+        assert !std.sys.Fs.exists(s.path)?
+        let s2: store.session.Session = store.session.Session.create(mk_scope("/home", "/proj", "m"), "nonempty", 2)?
+        let _ = store.session.Session.append(mut s2, msg("u", core.Role.User, "hi"), .None)?
+        assert !store.session.Session.delete_if_empty(mut s2)?
+        assert std.sys.Fs.exists(s2.path)?
+        let disk: store.session.Session = store.session.Session.create(mk_scope("/home", "/proj", "m"), "nested", 3)?
+        let _ = store.session.Session.delete_if_empty_sync(mut disk)?
+    }
+}
+
+test "memory backend and route_backend mirror src/session.ts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let mem: store.session.Session = store.session.Session.create_memory(mk_scope("/home", "/proj", "m"), "mem1", 5)?
+        assert mem.backend == store.session.SessionBackend.Memory
+        assert mem.path == "memory://mem1"
+        let a: core.Message = store.session.Session.append(mut mem, msg("m1", core.Role.User, "hi"), .Some(1))?
+        assert a.parent_id is .None
+        let b: core.Message = store.session.Session.append(mut mem, msg("m2", core.Role.Assistant, "yo"), .None)?
+        assert b.parent_id == .Some("m1")
+        assert ids(store.session.Session.active_branch(mem)) == ["m1", "m2"]
+        let _ = store.session.Session.set_head(mut mem, "m1")?
+        assert ids(store.session.Session.active_branch(mem)) == ["m1"]
+        let _ = store.session.Session.set_model(mut mem, core.SessionModel { model: "mm", base_url: "http://x", context_window: .Some(1024u64) })?
+        assert store.session.Session.model(mem) is .Some(_)
+        let _ = store.session.Session.mark_compaction(mut mem, msg("sum", core.Role.Assistant, "sum"), "m1")?
+        assert store.session.Session.compactions(mem) == 1u64
+        assert !store.session.Session.delete_if_empty(mut mem)?
+        let empty_mem: store.session.Session = store.session.Session.create_memory(mk_scope("/home", "/proj", "m"), "mem2", 6)?
+        assert store.session.Session.delete_if_empty(mut empty_mem)?
+
+        let auto_db: store.session.SessionRouteOptions = store.session.SessionRouteOptions {
+            store: .Auto, ephemeral: false,
+            db: store.session.SessionDbOptions { has_db: false, native_db: true, db_path: .None, db_mode: .None, env_db: true },
+        }
+        assert store.session.route_backend(auto_db) == store.session.SessionBackend.Db
+        let auto_jsonl: store.session.SessionRouteOptions = store.session.SessionRouteOptions {
+            store: .Auto, ephemeral: false,
+            db: store.session.SessionDbOptions { has_db: false, native_db: false, db_path: .None, db_mode: .None, env_db: true },
+        }
+        assert store.session.route_backend(auto_jsonl) == store.session.SessionBackend.Jsonl
+        let forced_jsonl: store.session.SessionRouteOptions = store.session.SessionRouteOptions {
+            store: .Jsonl, ephemeral: false,
+            db: store.session.SessionDbOptions { has_db: true, native_db: true, db_path: .None, db_mode: .None, env_db: true },
+        }
+        assert store.session.route_backend(forced_jsonl) == store.session.SessionBackend.Jsonl
+        let forced_db: store.session.SessionRouteOptions = store.session.SessionRouteOptions {
+            store: .Db, ephemeral: false,
+            db: store.session.SessionDbOptions { has_db: false, native_db: false, db_path: .None, db_mode: .None, env_db: false },
+        }
+        assert store.session.route_backend(forced_db) == store.session.SessionBackend.Db
+        let ephemeral_mem: store.session.SessionRouteOptions = store.session.SessionRouteOptions {
+            store: .Auto, ephemeral: true,
+            db: store.session.SessionDbOptions { has_db: false, native_db: false, db_path: .None, db_mode: .None, env_db: false },
+        }
+        assert store.session.route_backend(ephemeral_mem) == store.session.SessionBackend.Memory
+        let ephemeral_db: store.session.SessionRouteOptions = store.session.SessionRouteOptions {
+            store: .Auto, ephemeral: true,
+            db: store.session.SessionDbOptions { has_db: true, native_db: false, db_path: .None, db_mode: .None, env_db: false },
+        }
+        assert store.session.route_backend(ephemeral_db) == store.session.SessionBackend.Db
+
+        let made_mem: store.session.Session = store.session.Session.create_routed(mk_scope("/home", "/proj", "m"), "rmem", 1, ephemeral_mem)?
+        assert made_mem.backend == store.session.SessionBackend.Memory
+        let db_failed: bool = try {
+            let _ = store.session.Session.create_routed(mk_scope("/home", "/proj", "m"), "rdb", 1, forced_db)?
+            false
+        } catch {
+            store.session.SessionError.DbUnavailable { .. } => true,
+            store.session.SessionError.BadId { .. }
+                | store.session.SessionError.BadMessage { .. }
+                | store.session.SessionError.NotASession { .. }
+                | store.session.SessionError.SessionNotFound { .. }
+                | store.session.SessionError.MissingMessage { .. }
+                | store.session.SessionError.AlreadyExists { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+        assert db_failed
+    }
+}
+
+test "TempDir disk: O_APPEND prefix stable, private modes, load fixes loose mode" (seed: u64) {
+    let _ = seed
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kinoko-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home: str = std.r#test.TempDir.join(dir, "home")?
+        let cwd: str = std.r#test.TempDir.join(dir, "proj")?
+        let s: store.session.Session = store.session.Session.create(mk_scope(home, cwd, "disk-model"), "disk1", 42)?
+        let _ = store.session.Session.append(mut s, msg("m1", core.Role.User, "first"), .Some(100))?
+        let _ = store.session.Session.append(mut s, msg("m2", core.Role.Assistant, "second"), .Some(101))?
+        let before: str = std.sys.Fs.read_text(s.path)?
+        assert before.ends_with("\n")
+        let stat: std.sys.Stat = std.sys.Fs.stat(s.path)?
+        assert (stat.mode & 511u16) == 384u16
+        let dir_path: str = std.path.parent(s.path) ?? "."
+        let dstat: std.sys.Stat = std.sys.Fs.stat(dir_path)?
+        assert (dstat.mode & 511u16) == 448u16
+
+        let loaded: store.session.Session = store.session.Session.load(s.path)?
+        let _ = store.session.Session.append(mut loaded, msg("m3", core.Role.User, "third"), .Some(102))?
+        let after: str = std.sys.Fs.read_text(s.path)?
+        assert after.starts_with(before)
+        assert after.len() > before.len()
+        let line_count: u64 = 0u64
+        for line in after.split("\n") { if line.len > 0u64 { line_count += 1u64 } }
+        assert line_count == 4u64
+
+        let again: store.session.Session = store.session.Session.resume(home, cwd, "disk1")?
+        assert ids(store.session.Session.history(again)) == ["m1", "m2", "m3"]
+        assert again.head == .Some("m3")
+
+        let fd: std.os.Fd = std.sys.Fs.open(s.path, std.sys.OpenHow.ReadWrite)?
+        let mode_ok: bool = try {
+            std.sys.set_file_mode(fd, 420u32)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.Fs.close_quiet(move fd)
+        assert mode_ok
+        let loosened: std.sys.Stat = std.sys.Fs.stat(s.path)?
+        assert (loosened.mode & 511u16) == 420u16
+        let reloaded: store.session.Session = store.session.Session.load(s.path)?
+        let fixed: std.sys.Stat = std.sys.Fs.stat(reloaded.path)?
+        assert (fixed.mode & 511u16) == 384u16
+        let dfixed: std.sys.Stat = std.sys.Fs.stat(dir_path)?
+        assert (dfixed.mode & 511u16) == 448u16
+
+        let first_json_line: str = core.jsonx.stringify(core.message_to_json(msg("probe", core.Role.User, "same")))
+        let second_json_line: str = core.jsonx.stringify(core.message_to_json(msg("probe", core.Role.User, "same")))
+        assert first_json_line == second_json_line
+    }
+}

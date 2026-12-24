@@ -1,0 +1,117 @@
+namespace sse
+
+// Port of kinoko/src/providers/think-split.ts: splits think tags out of content
+// deltas, including tags straddling chunk boundaries.
+
+priv const THINK_OPEN: str = "\u{3C}think\u{3E}"
+priv const THINK_CLOSE: str = "\u{3C}/think\u{3E}"
+
+priv fn partial_tag(s: str, tag: str) -> u64 {
+    let max_k: u64 = std.num.min<u64>(s.len(), tag.len() - 1u64)
+    loop (k: u64 = max_k) {
+        if k == 0u64 { break 0u64 }
+        if s.ends_with(tag[0..k]) { break k }
+        continue(k - 1u64)
+    }
+}
+
+priv fn find_from(src: str, needle: str, from: u64) -> u64 {
+    try {
+        std.text.find_from(src, needle, from)?
+    } catch {
+        NotFound { .. } => src.len(),
+    }
+}
+
+pub struct ThinkSplit {
+    buf: str,
+    in_think: bool = false,
+    armed: bool = false,
+}
+
+pub fn ThinkSplit.new() -> ThinkSplit {
+    ThinkSplit { buf: "" }
+}
+
+pub fn ThinkSplit.push(mut t: ThinkSplit, content: str) -> Vec<ThinkPart> {
+    let joined: str = t.buf.clone()
+    joined.push(content)
+    t.buf = ""
+    if !t.armed && !joined.contains(THINK_OPEN) {
+        let hold: u64 = partial_tag(joined, THINK_OPEN)
+        if hold > 0u64 {
+            t.buf = joined[joined.len() - hold..joined.len()].clone()
+        }
+        let head_len: u64 = joined.len() - hold
+        if head_len > 0u64 {
+            let out: Vec<ThinkPart> = []
+            out.push(ThinkPart { kind: .Text, delta: joined[0..head_len].clone() })
+            return out
+        }
+        return []
+    }
+    t.armed = true
+    t.split(joined)
+}
+
+pub fn ThinkSplit.flush(mut t: ThinkSplit) -> Vec<ThinkPart> {
+    let rest: str = t.buf.clone()
+    t.buf = ""
+    if rest.len() == 0u64 { return [] }
+    let out: Vec<ThinkPart> = []
+    out.push(ThinkPart { kind: if t.in_think { .Thinking } else { .Text }, delta: rest })
+    out
+}
+
+priv fn ThinkSplit.split(mut t: ThinkSplit, s: str) -> Vec<ThinkPart> {
+    let out: Vec<ThinkPart> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        if t.in_think {
+            let close: u64 = find_from(s, THINK_CLOSE, i)
+            if close >= s.len() {
+                let hold: u64 = partial_tag(s[i..s.len()], THINK_CLOSE)
+                let end: u64 = s.len() - hold
+                if end > i {
+                    out.push(ThinkPart { kind: .Thinking, delta: s[i..end].clone() })
+                }
+                t.buf = s[end..s.len()].clone()
+                break
+            }
+            if close > i {
+                out.push(ThinkPart { kind: .Thinking, delta: s[i..close].clone() })
+            }
+            i = close + THINK_CLOSE.len()
+            t.in_think = false
+            continue
+        }
+        let open: u64 = find_from(s, THINK_OPEN, i)
+        if open >= s.len() {
+            let hold: u64 = partial_tag(s[i..s.len()], THINK_OPEN)
+            let end: u64 = s.len() - hold
+            if end > i {
+                out.push(ThinkPart { kind: .Text, delta: s[i..end].clone() })
+            }
+            t.buf = s[end..s.len()].clone()
+            break
+        }
+        if open > i {
+            out.push(ThinkPart { kind: .Text, delta: s[i..open].clone() })
+        }
+        i = open + THINK_OPEN.len()
+        t.in_think = true
+    }
+    out
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ThinkKind {
+    Text,
+    Thinking,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ThinkPart {
+    pub kind: ThinkKind,
+    pub delta: str,
+}

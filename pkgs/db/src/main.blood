@@ -1,0 +1,330 @@
+/// CLI for Kinoko's Blood persistence layer: db/memory/session/vault commands.
+namespace kinoko_db
+
+fn out(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(s) ?? ()
+}
+
+fn err_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn flag_value(args: [str], name: str) -> Option<str> {
+    for i in 0u64..args.len() {
+        if args[i] == name && i + 1u64 < args.len() {
+            return Option<str>.Some { value: args[i + 1u64].clone() }
+        }
+    }
+    Option<str>.None
+}
+
+fn has_flag(args: [str], name: str) -> bool {
+    for a in args { if a == name { return true } }
+    false
+}
+
+fn contains_str(xs: [str], s: str) -> bool {
+    for x in xs { if x == s { return true } }
+    false
+}
+
+fn from_index(xs: [str], start: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i in start..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+fn positionals(args: [str], value_flags: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        let a: str = args[i]
+        if a.starts_with("--") {
+            if contains_str(value_flags, a) && i + 1u64 < args.len() {
+                continue(i + 2u64)
+            }
+            continue(i + 1u64)
+        }
+        out.push(a.clone())
+        continue(i + 1u64)
+    }
+    out
+}
+
+fn resolve_home_flag(args: [str]) -> str needs { std.sys.Env } {
+    match flag_value(args, "--home") {
+        .Some(h) => h,
+        .None => std.sys.Env.var("HOME") ?? ".",
+    }
+}
+
+fn default_db_path(home: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("KINOKO_DB_PATH") is .Some(p) { return p }
+    std.path.join(kinoko_dir(home), "kinoko.kdb")
+}
+
+fn parse_cipher_flag(args: [str]) -> DbCipher {
+    match flag_value(args, "--cipher") {
+        .Some(v) => if v == "chacha20-poly1305" || v == "chacha" { .Chacha20Poly1305 } else { .Aes256Gcm },
+        .None => .Aes256Gcm,
+    }
+}
+
+fn build_open_options(args: [str], home: str) -> DbOpenOptions {
+    let passphrase: str = flag_value(args, "--passphrase") ?? ""
+    let mut_mode: DbPrivacyMode = .PrivatePq
+    if has_flag(args, "--ephemeral") { mut_mode = .Ephemeral }
+    else if has_flag(args, "--plain") { mut_mode = .Plain }
+    else if !passphrase.is_empty() { mut_mode = .Passphrase }
+    let iterations_val: i64 = std.num.parse_i64(flag_value(args, "--iterations") ?? "100000") ?? 100_000i64
+    let iterations: u32 = if iterations_val < 1i64 { 1u32 } else { iterations_val.to_u32() }
+    DbOpenOptions {
+        mode: mut_mode,
+        passphrase,
+        iterations,
+        cipher: parse_cipher_flag(args),
+        home: home.clone(),
+        identity: Option<core.PqIdentity>.None,
+    }
+}
+
+fn parse_path(args: [str], home: str) -> str needs { std.sys.Env } {
+    flag_value(args, "--db") ?? default_db_path(home)
+}
+
+fn cmd_db_stats(path: str, opts: DbOpenOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    try {
+        provide { Open(path, opts) } {
+            apply_schema(now_ms())?
+            let s = stats(path)?
+            let c = s.counts
+            let text: str = "{\n  \"dbPath\": ${std.json.encode<str>(s.path)},\n  \"mode\": ${std.json.encode<str>(mode_name(opts.mode))},\n  \"encrypted\": ${if s.encrypted { "true" } else { "false" }},\n  \"cipher\": ${std.json.encode<str>(s.cipher)},\n  \"keyMode\": ${std.json.encode<str>(s.key_mode)},\n  \"pqAlgorithm\": ${std.json.encode<str>(s.pq_algorithm)},\n  \"sqliteVersion\": ${std.json.encode<str>(s.sqlite_version)},\n  \"stmtCacheLen\": ${s.stmt_cache_len},\n  \"stmtCacheHits\": ${s.stmt_cache_hits},\n  \"stmtCacheMisses\": ${s.stmt_cache_misses},\n  \"schemaVersion\": ${s.schema_version},\n  \"sessions\": ${c.sessions},\n  \"memories\": ${c.memories},\n  \"counts\": { \"projects\": ${c.projects}, \"sessions\": ${c.sessions}, \"messages\": ${c.messages}, \"compactions\": ${c.compactions}, \"memories\": ${c.memories}, \"toolAudit\": ${c.tool_audit}, \"kvStore\": ${c.kv_store} }\n}\n"
+            out(text)
+            0u8
+        }
+    } catch { e => { err_line("db stats: ${e}"); 1u8 } }
+}
+
+fn cmd_db_migrate(path: str, opts: DbOpenOptions, home: str, wipe: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    try {
+        provide { Open(path, opts) } {
+            apply_schema(now_ms())?
+            let m: MigrationResult = try {
+                migrate_jsonl(home, wipe)?
+            } catch {
+                _ => fail sql.Error.Internal,
+            }
+            out("{\"filesScanned\": ${m.files_scanned}, \"sessionsImported\": ${m.sessions_imported}, \"messagesImported\": ${m.messages_imported}, \"skipped\": ${m.skipped}}\n")
+            0u8
+        }
+    } catch { e => { err_line("db migrate: ${e}"); 1u8 } }
+}
+
+fn cmd_db_backup(path: str, opts: DbOpenOptions, dest: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    try {
+        provide { Open(path, opts) } {
+            apply_schema(now_ms())?
+            let n: u64 = try {
+                backup(path, dest)?
+            } catch {
+                _ => fail sql.Error.Internal,
+            }
+            out("backed up $n bytes to ${dest}\n")
+            0u8
+        }
+    } catch { e => { err_line("db backup: ${e}"); 1u8 } }
+}
+
+fn cmd_db_rekey(path: str, home: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let new_cipher: Option<DbCipher> = match flag_value(args, "--cipher") {
+        .Some(v) => .Some(if v == "chacha20-poly1305" || v == "chacha" { .Chacha20Poly1305 } else { .Aes256Gcm }),
+        .None => Option<DbCipher>.None,
+    }
+    let timer = std.time.Timer.start()
+    let res: Result<core.PqIdentity, sql.Error> = try {
+        .Ok(rekey_pq(path, home, new_cipher)?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(identity) => {
+            let ms: u64 = std.time.Timer.elapsed_ms(timer)
+            let key_path: str = pq_identity_path(home)
+            out("{\n  \"pqAlgorithm\": ${std.json.encode<str>(identity.algorithm)},\n  \"latencyMs\": ${ms},\n  \"keyPath\": ${std.json.encode<str>(key_path)}\n}\n")
+            0u8
+        },
+        .Err(e) => { err_line("db rekey: ${e}"); 1u8 },
+    }
+}
+
+fn cmd_db_studio(path: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let bin: str = match std.sys.which("mycelium", .BinaryOnly) {
+        .Some(p) => p,
+        .None => { err_line("kinoko db studio: `mycelium` executable not found in PATH"); return 1u8 },
+    }
+    let port: str = flag_value(args, "--port") ?? "4200"
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(5u64)
+    let b0 = std.bytes.Bytes.new(); b0.push_str(bin); argv.push(move b0)
+    let b1 = std.bytes.Bytes.new(); b1.push_str("studio"); argv.push(move b1)
+    let b2 = std.bytes.Bytes.new(); b2.push_str("--port"); argv.push(move b2)
+    let b3 = std.bytes.Bytes.new(); b3.push_str(port); argv.push(move b3)
+    let b4 = std.bytes.Bytes.new(); b4.push_str(path); argv.push(move b4)
+    let raw = std.sys.RawCommand.new(move argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    match (try { std.sys.run_raw_inherit(raw, opts)? } catch { std.sys.IoError { .. } => { err_line("db studio failed to start"); return 1u8 } }) {
+        .Code { code } => code,
+        .Signal { number } => 128u8 + number,
+        .Unknown => 1u8,
+    }
+}
+
+fn cmd_memory(sub: str, rest: [str], path: str, opts: DbOpenOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    try {
+        provide { Open(path, opts) } {
+            apply_schema(now_ms())?
+            let kind: Option<str> = flag_value(rest, "--kind")
+            if sub == "list" {
+                let items = memory_list(ListMemoriesOptions { kind: kind.clone(), limit: 100i64 })?
+                if items.len() == 0u64 {
+                    out("no memories stored\n")
+                } else {
+                    for m in items {
+                        let tags: str = if m.tags.len() > 0u64 { " [${std.text.join(m.tags, ", ")}]" } else { "" }
+                        out("${m.id}  [${m.kind}] ${m.title}${tags}: ${m.content}\n")
+                    }
+                }
+                0u8
+            } else if sub == "search" {
+                let pos = positionals(rest, ["--db", "--home", "--kind", "--limit", "--passphrase", "--iterations", "--cipher"])
+                let query: str = std.text.join(pos, " ").trim()
+                if query.is_empty() {
+                    err_line("memory search requires <query>")
+                    2u8
+                } else {
+                    let limit: i64 = std.num.parse_i64(flag_value(rest, "--limit") ?? "10") ?? 10i64
+                    let hits = memory_search(query, SearchMemoriesOptions { kind: kind.clone(), limit })?
+                    if hits.len() == 0u64 {
+                        out("no matching memories\n")
+                    } else {
+                        for hit in hits {
+                            let sim: str = match hit.memory.embedding_model {
+                                .Some(m) => "${m} score ${hit.score}",
+                                .None => "score ${hit.score}",
+                            }
+                            out("${hit.memory.id}  [${hit.memory.kind}] ${hit.memory.title}: ${hit.memory.content}  (${sim})\n")
+                        }
+                    }
+                    0u8
+                }
+            } else if sub == "save" {
+                let pos = positionals(rest, ["--db", "--home", "--kind", "--tags", "--passphrase", "--iterations", "--cipher"])
+                if pos.len() < 2u64 {
+                    err_line("memory save requires <title> <content>")
+                    2u8
+                } else {
+                    let title: str = pos[0u64].clone()
+                    let content: str = pos[1u64].clone()
+                    let tags_raw: str = flag_value(rest, "--tags") ?? ""
+                    let tags: Vec<str> = Vec.new<str>()
+                    if !tags_raw.is_empty() {
+                        for t in tags_raw.split(",") {
+                            let trimmed: str = t.trim()
+                            if !trimmed.is_empty() { tags.push(trimmed.clone()) }
+                        }
+                    }
+                    let saved = try { memory_save(MemoryInput { kind: kind ?? "fact", title, content, tags }, 0i64)? } catch { _ => fail sql.Error.Internal }
+                    out("saved ${saved.id} [${saved.kind}] ${saved.title}\n")
+                    0u8
+                }
+            } else if sub == "pinned" {
+                let items = memory_pinned(.None)?
+                for m in items {
+                    out("${m.id}  [${m.kind}] ${m.title}: ${m.content}\n")
+                }
+                0u8
+            } else if sub == "delete" {
+                let pos = positionals(rest, ["--db", "--home", "--passphrase", "--iterations", "--cipher"])
+                if pos.len() < 1u64 {
+                    err_line("memory delete requires <id>")
+                    2u8
+                } else {
+                    let id = pos[0u64].clone()
+                    if memory_delete(id)? {
+                        out("deleted ${pos[0u64]}\n")
+                        0u8
+                    } else {
+                        err_line("memory not found: ${pos[0u64]}")
+                        1u8
+                    }
+                }
+            } else {
+                err_line("unknown memory command: $sub")
+                2u8
+            }
+        }
+    } catch { e => { err_line("memory: ${e}"); 1u8 } }
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if args.len() == 0u64 {
+        out("usage: kinoko-db db stats|migrate|rekey|backup|studio|kv-*|audit | memory list|search|save|pinned|delete | session ... | vault seal|open\n")
+        return 2u8
+    }
+    let cmd: str = args[0u64]
+    let rest: Vec<str> = from_index(args, 1u64)
+    let home: str = resolve_home_flag(rest.view_of())
+    let db_path: str = parse_path(rest.view_of(), home)
+    if cmd == "db" {
+        if rest.len() == 0u64 { return 2u8 }
+        let sub: str = rest[0u64]
+        let tail: Vec<str> = from_index(rest.view_of(), 1u64)
+        let opts: DbOpenOptions = build_open_options(rest.view_of(), home)
+        if sub == "stats" { return cmd_db_stats(db_path, opts) }
+        if sub == "migrate" {
+            return cmd_db_migrate(db_path, opts, home, has_flag(tail.view_of(), "--wipe"))
+        }
+        if sub == "backup" {
+            let pos = positionals(tail.view_of(), ["--db", "--home", "--passphrase", "--iterations", "--cipher"])
+            if pos.len() < 1u64 { err_line("db backup requires <dest>"); return 2u8 }
+            return cmd_db_backup(db_path, opts, pos[0u64].clone())
+        }
+        if sub == "rekey" { return cmd_db_rekey(db_path, home, tail.view_of()) }
+        if sub == "studio" { return cmd_db_studio(db_path, tail.view_of()) }
+        if sub == "kv-get" || sub == "kv-set" || sub == "kv-delete" || sub == "audit" || sub == "vacuum" || sub == "checkpoint" {
+            return cmd_db_aux(sub, tail.view_of(), db_path, opts)
+        }
+        err_line("unknown db command: $sub")
+        2u8
+    } else if cmd == "memory" {
+        if rest.len() == 0u64 { return 2u8 }
+        let sub: str = rest[0u64]
+        let tail: Vec<str> = from_index(rest.view_of(), 1u64)
+        let opts: DbOpenOptions = build_open_options(rest.view_of(), home)
+        cmd_memory(sub, tail.view_of(), db_path, opts)
+    } else if cmd == "session" {
+        if rest.len() == 0u64 { return 2u8 }
+        let sub: str = rest[0u64]
+        let tail: Vec<str> = from_index(rest.view_of(), 1u64)
+        let opts: DbOpenOptions = build_open_options(rest.view_of(), home)
+        cmd_session(sub, tail.view_of(), db_path, opts)
+    } else if cmd == "vault" {
+        if rest.len() == 0u64 { return 2u8 }
+        let sub: str = rest[0u64]
+        let tail: Vec<str> = from_index(rest.view_of(), 1u64)
+        cmd_vault(sub, tail.view_of())
+    } else {
+        err_line("unknown command: $cmd")
+        2u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}

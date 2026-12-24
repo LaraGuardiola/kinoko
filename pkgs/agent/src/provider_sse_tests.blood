@@ -1,0 +1,70 @@
+namespace agent
+
+test "Provider.Sse streams an agent reply through a live loopback server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup, Provider.Sse, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None } {
+        scope {
+            let listener: std.os.Fd = std.sys.Net.listen(
+                std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+                std.sys.ListenOptions { backlog: 8i32 },
+            )?
+            let port: u16 = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => 0u16 }
+            let base: str = "http://127.0.0.1:$port/v1"
+            let server = fork {
+                try {
+                    sse.serve_events_once(listener, [
+                        r#"{"choices":[{"delta":{"content":"hello"}}]}"#,
+                        r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":1}}}"#,
+                        "[DONE]",
+                    ])?
+                } catch {
+                    err => "server error: $err",
+                }
+            }
+            let a = new_agent(AgentOptions {
+                model: "demo",
+                provider: core.ProviderOptions {
+                    base_url: base.clone(),
+                    api_key: "test-key",
+                    reasoning_effort: .None,
+                    max_output_tokens: .None,
+                    thinking_budget: .None,
+                    thinking_replay: core.ThinkingReplay.Turn,
+                },
+                system: .Some("sys"),
+                tools: default_test_tools(),
+                max_turns: 10u64,
+                max_cost: 100.0,
+                cwd: "/proj",
+                date: "2026-10-07",
+            })
+            defer close_agent(move a)
+            let r_res: Result<core.RunResult, AgentError> = try {
+                Result<core.RunResult, AgentError>.Ok(prompt(a, "hi", [])?)
+            } catch {
+                e => Result<core.RunResult, AgentError>.Err(e)
+            }
+            let request_text: str = std.tasks.Task.join_ok(move server)
+            std.sys.Net.close_quiet(move listener)
+            let r: core.RunResult = r_res?
+            assert r.reason is core.RunReason.Done
+            let last: core.Message = last_assistant(a) ?? core.Message { id: "", role: core.Role.Assistant }
+            assert last.content == "hello"
+            let lu: Option<UsageInfo> = last_usage(a)
+            assert lu is .Some(info) && info.usage.input == 3u64 && info.usage.output == 2u64 && info.usage.cache_read == .Some(1u64)
+            assert request_text.contains("POST /v1/chat/completions HTTP/1.1")
+            assert request_text.contains("Authorization: Bearer test-key")
+        }
+    }
+}
+
+test "agent models lists provider model ids" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.set_models(["alpha", "beta"])
+        let ids: Vec<str> = models(a, 1000u64)
+        assert ids.len() == 2u64
+        assert (ids.get_cloned(0u64) ?? "") == "alpha"
+        assert (ids.get_cloned(1u64) ?? "") == "beta"
+    }
+}

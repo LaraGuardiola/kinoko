@@ -1,0 +1,97 @@
+namespace sse
+
+test "think splitter holds partial tags across chunk boundaries and flushes" {
+    let open: str = "\u{3C}think\u{3E}"
+    let close: str = "\u{3C}/think\u{3E}"
+    let ts = ThinkSplit.new()
+    let p1: Vec<ThinkPart> = ts.push("before ")
+    assert p1.len() == 1u64 && p1[0].kind is .Text && p1[0].delta == "before "
+    let p2: Vec<ThinkPart> = ts.push(open[0..2].clone())
+    assert p2.len() == 0u64
+    let piece: str = open[2..open.len()].clone()
+    piece.push("deep ")
+    piece.push(close[0..3].clone())
+    let p3: Vec<ThinkPart> = ts.push(piece)
+    assert p3.len() == 1u64 && p3[0].kind is .Thinking && p3[0].delta == "deep "
+    let piece2: str = close[3..close.len()].clone()
+    piece2.push(" after")
+    let p4: Vec<ThinkPart> = ts.push(piece2)
+    assert p4.len() == 1u64 && p4[0].kind is .Text && p4[0].delta == " after"
+    let ts2 = ThinkSplit.new()
+    let _ = ts2.push("hi")
+    let mid: str = open.clone()
+    mid.push("cut off")
+    let before_flush: Vec<ThinkPart> = ts2.push(mid)
+    assert before_flush.len() == 1u64
+    assert before_flush[0].kind is .Thinking && before_flush[0].delta == "cut off"
+    assert ts2.flush().len() == 0u64
+    let ts3 = ThinkSplit.new()
+    let partial: str = close[0..3].clone()
+    let held: Vec<ThinkPart> = ts3.push(partial)
+    assert held.len() == 1u64 && held[0].kind is .Text
+    let ts4 = ThinkSplit.new()
+    let _ = ts4.push(open)
+    let partial_close: str = "x"
+    partial_close.push(close[0..3].clone())
+    let held_think: Vec<ThinkPart> = ts4.push(partial_close)
+    assert held_think.len() == 1u64 && held_think[0].kind is .Thinking && held_think[0].delta == "x"
+    let flushed_think: Vec<ThinkPart> = ts4.flush()
+    assert flushed_think.len() == 1u64 && flushed_think[0].kind is .Thinking && flushed_think[0].delta == close[0..3]
+}
+
+test "partial args watcher reports each field the moment its closing quote arrives" {
+    let json: str = r#"{"path": "src/a.ts", "content": "say \"hi\"\nbye", "n": 3}"#
+    let aw = ArgsWatcher.new()
+    let reports: u64 = 0u64
+    let path_at: u64 = 9999u64
+    let content_at: u64 = 9999u64
+    let path_seen: str = ""
+    let content_seen: str = ""
+    for i in 0..json.len() {
+        if aw.push(json[i..i + 1u64]) is .Some(fields) {
+            reports = reports + 1u64
+            if fields.contains("path") && path_at == 9999u64 {
+                path_at = i
+                path_seen = fields.get("path") ?? ""
+            }
+            if fields.contains("content") && content_at == 9999u64 {
+                content_at = i
+                content_seen = fields.get("content") ?? ""
+            }
+        }
+    }
+    assert reports == 2u64
+    let marker: u64 = std.text.find(json, ".ts\"")? + 3u64
+    assert path_at == marker
+    assert path_seen == "src/a.ts"
+    assert content_seen == "say \"hi\"\nbye"
+    assert content_at > path_at
+}
+
+test "partial args watcher does not end a value at an escaped quote" {
+    let aw = ArgsWatcher.new()
+    let none1: Option<Map<str, str>> = aw.push("{\"command\": \"echo \\\"")
+    assert none1 is .None
+    let some1: Option<Map<str, str>> = aw.push("x\\\" done\"}")
+    let fields: Map<str, str> = match some1 {
+        .Some(f) => f,
+        .None => Map.new<str, str>(),
+    }
+    assert (fields.get("command") ?? "") == "echo \"x\" done"
+}
+
+test "partial args watcher extracts complete string fields across fragments" {
+    let aw = ArgsWatcher.new()
+    let none1: Option<Map<str, str>> = aw.push(r#"{"path": "src/ma"#)
+    assert none1 is .None
+    let some1: Option<Map<str, str>> = aw.push(r#"in.ts", "content": "hi \"there\"", "count": 3"#)
+    let fields: Map<str, str> = match some1 {
+        .Some(f) => f,
+        .None => Map.new<str, str>(),
+    }
+    assert (fields.get("path") ?? "") == "src/main.ts"
+    assert (fields.get("content") ?? "") == "hi \"there\""
+    assert fields.contains("count") == false
+    let again: Option<Map<str, str>> = aw.push("}")
+    assert again is .None
+}

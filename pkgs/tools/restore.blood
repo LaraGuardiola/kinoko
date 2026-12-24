@@ -1,0 +1,122 @@
+namespace ktools;
+
+fn is_partial_label(line: str) -> bool {
+    if !line.starts_with("[lines ") { return false };
+    line.contains("-") && line.contains(" of ")
+}
+
+fn read_text_back(output: str) -> Option<str> {
+    if output.starts_with("ERROR") || output.starts_with("read:") { return Option.None };
+    let rows: Vec<str> = split_lines_keep_trailing(output);
+    if rows.len() == 0u64 { return Option.None };
+    if is_partial_label(rows[rows.len() - 1u64]) { return Option.None };
+    let out: str = "";
+    for ri in 0..rows.len() {
+        let row: str = rows[ri];
+        let i: u64 = 0u64;
+        while i < row.len && row.byte(i) == 32u8 { i += 1u64 };
+        let start_digits: u64 = i;
+        while i < row.len && row.byte(i) >= 48u8 && row.byte(i) <= 57u8 { i += 1u64 };
+        if i == start_digits || i >= row.len || row.byte(i) != 58u8 { return Option.None };
+        i += 1u64;
+        if i < row.len && row.byte(i) == 32u8 { i += 1u64 };
+        if ri > 0u64 { out.push("\n") };
+        out.push(row[i..row.len])
+    };
+    Option.Some(out)
+}
+
+fn apply_edits(content: str, edits: std.json.Value) -> Option<str> {
+    let items: Vec<std.json.Value> = match core.jsonx.array_elems(edits) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let out: str = content.clone();
+    for i in 0..items.len() {
+        let old: str = match core.jsonx.object_get_str(items[i], "old") { .Some(v) => v, .None => return Option.None };
+        let repl: str = match core.jsonx.object_get_str(items[i], "new") { .Some(v) => v, .None => return Option.None };
+        let at: Option<u64> = if old.len == 0u64 {
+            Option.Some(0u64)
+        } else {
+            let hits: Vec<u64> = find_all(out, old);
+            if hits.len() == 0u64 { Option.None } else { Option.Some(hits[0]) }
+        };
+        let at_v: u64 = match at { .Some(v) => v, .None => return Option.None };
+        out = replace_range(out, at_v, at_v + old.len, repl)
+    };
+    Option.Some(out)
+}
+
+fn body(text: str) -> str {
+    let lf: str = std.text.replace(text, "\r\n", "\n");
+    if lf.len > 0u64 && lf.byte(lf.len - 1u64) == 10u8 { lf[0..lf.len - 1u64].clone() } else { lf }
+}
+
+/// Rebuilds read-before-change state from session history for files whose last known content
+/// still matches disk exactly. Returns how many files were restored.
+pub fn restore_tracker(messages: Vec<core.Message>, cwd: str) -> u64 needs { std.sys.Fs, TrackerStore } {
+    let results: Map<str, str> = Map.new<str, str>();
+    for mi in 0..messages.len() {
+        let m: core.Message = messages[mi];
+        if m.role is core.Role.Tool {
+            if m.tool_call_id is .Some(id) {
+                let _ = results.insert(id.clone(), m.content.clone())
+            }
+        }
+    };
+    let known: Map<str, str> = Map.new<str, str>();
+    for mi in 0..messages.len() {
+        let m: core.Message = messages[mi];
+        for ci in 0..m.tool_calls.len() {
+            let call: core.ToolCall = m.tool_calls[ci];
+            let path: str = match core.jsonx.object_get_str(call.args, "path") { .Some(v) => v, .None => continue };
+            let out: str = results.lookup(call.id) ?? "";
+            let abs: str = resolve_path(cwd, path);
+            if call.name == "write" && out.starts_with("wrote") {
+                if core.jsonx.object_get_str(call.args, "content") is .Some(content) {
+                    let _ = known.insert(abs.clone(), content)
+                }
+            } else if call.name == "read" {
+                if read_text_back(out) is .Some(content) {
+                    let _ = known.insert(abs.clone(), content)
+                }
+            } else if call.name == "edit" && out.starts_with("edited") {
+                match known.lookup(abs.clone()) {
+                    .Some(before) => {
+                        match core.jsonx.object_get(call.args, "edits") {
+                            .Some(edits) => match apply_edits(before, edits) {
+                                .Some(after) => { let _ = known.insert(abs.clone(), after) },
+                                .None => { let _ = known.remove(abs.clone()) },
+                            },
+                            .None => { let _ = known.remove(abs.clone()) },
+                        }
+                    },
+                    .None => { let _ = known.remove(abs.clone()) },
+                }
+            }
+        }
+    };
+    let keys: Vec<str> = known.keys_view().to_vec();
+    let restored: u64 = 0u64;
+    for ki in 0..keys.len() {
+        let path: str = keys[ki];
+        let content: str = match known.lookup(path.clone()) { .Some(v) => v, .None => continue };
+        let disk_opt: Option<str> = try {
+            Option.Some { value: std.sys.Fs.read_text(path)? }
+        } catch {
+            std.sys.IoError { .. } => Option.None {},
+            std.Malformed { .. } => Option.None {},
+        };
+        let disk: str = match disk_opt { .Some(v) => v, .None => continue };
+        if body(disk) != body(content) { continue };
+        let st_opt: Option<std.sys.Stat> = try {
+            Option.Some { value: std.sys.Fs.stat(path)? }
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        };
+        let st: std.sys.Stat = match st_opt { .Some(v) => v, .None => continue };
+        tracker_record(path, FileState { mtime: st.modified, size: st.len, hash: hash_of(disk) });
+        restored += 1u64
+    };
+    restored
+}

@@ -1,0 +1,537 @@
+/// Layered config, saved models, thinking, resume-model and private file helpers for ~/.kinoko.
+namespace store.config;
+
+pub fn defaults(api_key: str) -> core.Config {
+    core.Config {
+        provider: "openai-compat",
+        base_url: "https://api.openai.com/v1",
+        api_key: api_key.clone(),
+        model: "gpt-4o-mini",
+        max_turns: 500u64,
+        max_cost: 5.0,
+        context_window: 128_000u64,
+        max_output_tokens: 8192u64,
+        reasoning_effort: .None,
+        thinking_budget: .None,
+        label: .None,
+        thinking_replay: .None,
+        retries: .None,
+        approval_timeout_ms: .None,
+        extensions_repo: .None,
+        skills_repo: .None,
+        project_extensions: false,
+    }
+}
+
+priv fn is_num_key(key: str) -> bool {
+    key == "maxTurns"
+        || key == "maxCost"
+        || key == "contextWindow"
+        || key == "maxOutputTokens"
+        || key == "thinkingBudget"
+        || key == "retries"
+        || key == "approvalTimeoutMs"
+}
+
+priv fn is_bool_key(key: str) -> bool {
+    key == "projectExtensions"
+}
+
+priv fn is_file_key(key: str) -> bool {
+    is_num_key(key)
+        || is_bool_key(key)
+        || key == "provider"
+        || key == "baseUrl"
+        || key == "apiKey"
+        || key == "model"
+        || key == "reasoningEffort"
+        || key == "label"
+        || key == "thinkingReplay"
+        || key == "extensionsRepo"
+        || key == "skillsRepo"
+}
+
+priv fn valid_string_key(key: str, value: str) -> bool {
+    if key == "reasoningEffort" {
+        value == "off" || value == "low" || value == "medium" || value == "high"
+    } else if key == "provider" {
+        value == "openai-compat"
+    } else if key == "thinkingReplay" {
+        value == "turn" || value == "none"
+    } else {
+        true
+    }
+}
+
+/// Keeps only known keys with the right primitive type and allowed enum values.
+pub fn sanitize(raw: std.json.Value) -> std.json.Value {
+    let out: std.json.ObjectBuilder = core.jsonx.builder()
+    match raw {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let key: str = keys.get(i)
+                let value: std.json.Value = values.get(i).clone()
+                if !is_file_key(key) { continue }
+                if is_num_key(key) {
+                    if value.is_number() && value.as_f64() is .Some(nv) {
+                        if std.f64.is_finite(nv) { out.push(key, value) }
+                    }
+                } else if is_bool_key(key) {
+                    if value.is_bool() { out.push(key, value) }
+                } else if value.as_str() is .Some(sv) {
+                    if valid_string_key(key, sv) { out.push(key, value) }
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    out.finish()
+}
+
+/// Overlays `patch` object fields onto a copy of `base` (later layers win).
+pub fn overlay(base: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    let out: std.json.Value = base.clone()
+    match patch {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let _ = core.jsonx.set_field(mut out, keys.get(i), values.get(i).clone())
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    out
+}
+
+pub fn read_json_file(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.exists(path)? {
+            let text: str = std.sys.Fs.read_text(path)?
+            core.jsonx.parse_opt(text)
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn as_u64_val(v: std.json.Value) -> Option<u64> {
+    if v.as_u64() is .Some(n) { return .Some(n) }
+    if v.as_i64() is .Some(n) { if n >= 0i64 { return .Some(n.to_u64()) } }
+    if v.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) && f >= 0.0 { return .Some(f.to_u64()) }
+    }
+    .None
+}
+
+priv fn as_i64_val(v: std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    if v.as_u64() is .Some(n) {
+        if n <= 9223372036854775807u64 { return .Some(n.to_i64()) }
+    }
+    if v.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) { return .Some(f.to_i64()) }
+    }
+    .None
+}
+
+priv fn as_f64_val(v: std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(f) { return .Some(f) }
+    if v.as_i64() is .Some(n) { return .Some(n.to_f64()) }
+    if v.as_u64() is .Some(n) { return .Some(n.to_f64()) }
+    .None
+}
+
+priv fn from_flag(key: str, value: str) -> Option<std.json.Value> {
+    if !is_file_key(key) { return .None }
+    if is_num_key(key) {
+        let int_val: Option<i64> = try {
+            .Some(std.num.parse_i64(value)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if int_val is .Some(iv) {
+            let b: std.json.ObjectBuilder = core.jsonx.builder()
+            b.push(key, core.jsonx.i64_value(iv))
+            return .Some(b.finish())
+        }
+        let parsed: Option<f64> = try {
+            let n: f64 = std.num.parse_f64(value)?
+            if std.f64.is_finite(n) { .Some(n) } else { .None }
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let .Some(n) = parsed else { return .None }
+        let b: std.json.ObjectBuilder = core.jsonx.builder()
+        b.push(key, core.jsonx.f64_value(n))
+        .Some(b.finish())
+    } else if is_bool_key(key) {
+        let .Some(flag) = core.jsonx.parse_bool_text(value) else { return .None }
+        let b: std.json.ObjectBuilder = core.jsonx.builder()
+        b.push(key, core.jsonx.bool_value(flag))
+        .Some(b.finish())
+    } else if key == "reasoningEffort" || key == "provider" || key == "thinkingReplay" {
+        if !valid_string_key(key, value) { return .None }
+        let b: std.json.ObjectBuilder = core.jsonx.builder()
+        b.push(key, core.jsonx.str_value(value))
+        .Some(b.finish())
+    } else {
+        let b: std.json.ObjectBuilder = core.jsonx.builder()
+        b.push(key, core.jsonx.str_value(value))
+        .Some(b.finish())
+    }
+}
+
+/// Applies one sanitized JSON layer onto a core.Config.
+pub fn apply_patch(base: core.Config, patch: std.json.Value) -> core.Config {
+    let cfg: core.Config = base.clone()
+    if core.jsonx.object_get_str(patch, "provider") is .Some(v) { cfg.provider = v }
+    if core.jsonx.object_get_str(patch, "baseUrl") is .Some(v) { cfg.base_url = v }
+    if core.jsonx.object_get_str(patch, "apiKey") is .Some(v) { cfg.api_key = v }
+    if core.jsonx.object_get_str(patch, "model") is .Some(v) { cfg.model = v }
+    if core.jsonx.object_get(patch, "maxTurns") is .Some(v) {
+        if as_u64_val(v) is .Some(n) { cfg.max_turns = n }
+    }
+    if core.jsonx.object_get(patch, "maxCost") is .Some(v) {
+        if as_f64_val(v) is .Some(n) { cfg.max_cost = n }
+    }
+    if core.jsonx.object_get(patch, "contextWindow") is .Some(v) {
+        if as_u64_val(v) is .Some(n) { cfg.context_window = n }
+    }
+    if core.jsonx.object_get(patch, "maxOutputTokens") is .Some(v) {
+        if as_u64_val(v) is .Some(n) { cfg.max_output_tokens = n }
+    }
+    if core.jsonx.object_get_str(patch, "reasoningEffort") is .Some(v) { cfg.reasoning_effort = .Some(v) }
+    if core.jsonx.object_get(patch, "thinkingBudget") is .Some(v) {
+        if as_i64_val(v) is .Some(n) { cfg.thinking_budget = .Some(n) }
+    }
+    if core.jsonx.object_get_str(patch, "label") is .Some(v) { cfg.label = .Some(v) }
+    if core.jsonx.object_get_str(patch, "thinkingReplay") is .Some(v) { cfg.thinking_replay = .Some(v) }
+    if core.jsonx.object_get(patch, "retries") is .Some(v) {
+        if as_u64_val(v) is .Some(n) { cfg.retries = .Some(n) }
+    }
+    if core.jsonx.object_get(patch, "approvalTimeoutMs") is .Some(v) {
+        if as_u64_val(v) is .Some(n) { cfg.approval_timeout_ms = .Some(n) }
+    }
+    if core.jsonx.object_get_str(patch, "extensionsRepo") is .Some(v) { cfg.extensions_repo = .Some(v) }
+    if core.jsonx.object_get_str(patch, "skillsRepo") is .Some(v) { cfg.skills_repo = .Some(v) }
+    if core.jsonx.object_get_bool(patch, "projectExtensions") is .Some(v) { cfg.project_extensions = v }
+    cfg
+}
+
+/// Defaults < ~/.kinoko/config.json < ./.kinoko/config.json < CLI flags.
+pub fn load_config(home: str, cwd: str, flags: Vec<(str, str)>) -> core.Config needs { std.sys.Env, std.sys.Fs } {
+    let api_key: str = std.sys.Env.var("KINOKO_API_KEY") ?? ""
+    let cfg: core.Config = defaults(api_key)
+    if home.len() > 0u64 {
+        if read_json_file(store.home.config_path(home)) is .Some(raw) {
+            cfg = apply_patch(cfg, sanitize(raw))
+        }
+    }
+    if cwd.len() > 0u64 {
+        if read_json_file(store.home.project_kinoko_path(cwd, "config.json")) is .Some(raw) {
+            cfg = apply_patch(cfg, sanitize(raw))
+        }
+    }
+    for pair in flags {
+        let k: str = pair.0
+        let v: str = pair.1
+        if from_flag(k, v) is .Some(single) {
+            cfg = apply_patch(cfg, single)
+        }
+    }
+    cfg
+}
+
+/// Serializes a core.Config to Kinoko's camelCase config.json shape.
+pub fn config_to_json(cfg: core.Config) -> std.json.Value {
+    let b: std.json.ObjectBuilder = core.jsonx.builder()
+    b.push("provider", core.jsonx.str_value(cfg.provider))
+    b.push("baseUrl", core.jsonx.str_value(cfg.base_url))
+    b.push("apiKey", core.jsonx.str_value(cfg.api_key))
+    b.push("model", core.jsonx.str_value(cfg.model))
+    b.push("maxTurns", core.jsonx.u64_value(cfg.max_turns))
+    b.push("maxCost", core.jsonx.f64_value(cfg.max_cost))
+    b.push("contextWindow", core.jsonx.u64_value(cfg.context_window))
+    b.push("maxOutputTokens", core.jsonx.u64_value(cfg.max_output_tokens))
+    if cfg.reasoning_effort is .Some(v) { b.push("reasoningEffort", core.jsonx.str_value(v)) }
+    if cfg.thinking_budget is .Some(v) { b.push("thinkingBudget", core.jsonx.i64_value(v)) }
+    if cfg.label is .Some(v) { b.push("label", core.jsonx.str_value(v)) }
+    if cfg.thinking_replay is .Some(v) { b.push("thinkingReplay", core.jsonx.str_value(v)) }
+    if cfg.retries is .Some(v) { b.push("retries", core.jsonx.u64_value(v)) }
+    if cfg.approval_timeout_ms is .Some(v) { b.push("approvalTimeoutMs", core.jsonx.u64_value(v)) }
+    if cfg.extensions_repo is .Some(v) { b.push("extensionsRepo", core.jsonx.str_value(v)) }
+    if cfg.skills_repo is .Some(v) { b.push("skillsRepo", core.jsonx.str_value(v)) }
+    b.push("projectExtensions", core.jsonx.bool_value(cfg.project_extensions))
+    b.finish()
+}
+
+/// Builds a core.Config from a JSON object over defaults.
+pub fn config_from_json(raw: std.json.Value) -> core.Config {
+    apply_patch(defaults(""), sanitize(raw))
+}
+
+/// The thinking level as the TUI shows it: "LOW · 2048", "OFF", or "DEFAULT".
+pub fn thinking_label(effort: Option<str>, budget: Option<i64>) -> str {
+    let level_raw: str = match effort {
+        .Some(e) => std.text.upper(e),
+        .None => "DEFAULT",
+    }
+    let is_off: bool = match effort {
+        .Some(e) => e == "off",
+        .None => false,
+    }
+    match budget {
+        .Some(b) => if b != 0i64 && !is_off { "${level_raw} · ${b}" } else { level_raw },
+        .None => level_raw,
+    }
+}
+
+priv fn saved_model_to_json(m: core.SavedModel) -> std.json.Value {
+    let b: std.json.ObjectBuilder = core.jsonx.builder()
+    b.push("model", core.jsonx.str_value(m.model))
+    b.push("baseUrl", core.jsonx.str_value(m.base_url))
+    b.push("apiKey", core.jsonx.str_value(m.api_key))
+    if m.provider is .Some(p) { b.push("provider", core.jsonx.str_value(p)) }
+    if m.context_window is .Some(cw) { b.push("contextWindow", core.jsonx.u64_value(cw)) }
+    if m.label is .Some(l) { b.push("label", core.jsonx.str_value(l)) }
+    if m.created != 0i64 { b.push("created", core.jsonx.i64_value(m.created)) }
+    if m.rotated_at is .Some(r) { b.push("rotatedAt", core.jsonx.i64_value(r)) }
+    b.finish()
+}
+
+priv fn saved_model_from_json(v: std.json.Value) -> Option<core.SavedModel> {
+    let .Some(model) = core.jsonx.object_get_str(v, "model") else { return .None }
+    let .Some(base_url) = core.jsonx.object_get_str(v, "baseUrl") else { return .None }
+    let .Some(api_key) = core.jsonx.object_get_str(v, "apiKey") else { return .None }
+    let provider: Option<str> = core.jsonx.object_get_str(v, "provider")
+    let context_window: Option<u64> = core.jsonx.object_get_u64(v, "contextWindow")
+    if context_window is .None {
+        if core.jsonx.object_get(v, "contextWindow") is .Some(cv) {
+            if as_u64_val(cv) is .Some(cn) {
+                return finish_saved_model(model, base_url, api_key, provider, .Some(cn), core.jsonx.object_get_str(v, "label"), core.jsonx.object_get_i64(v, "created") ?? 0i64, core.jsonx.object_get_i64(v, "rotatedAt"))
+            }
+        }
+    }
+    finish_saved_model(model, base_url, api_key, provider, context_window, core.jsonx.object_get_str(v, "label"), core.jsonx.object_get_i64(v, "created") ?? 0i64, core.jsonx.object_get_i64(v, "rotatedAt"))
+}
+
+priv fn finish_saved_model(
+    model: str,
+    base_url: str,
+    api_key: str,
+    provider: Option<str>,
+    context_window: Option<u64>,
+    label: Option<str>,
+    created: i64,
+    rotated_at: Option<i64>,
+) -> Option<core.SavedModel> {
+    .Some(core.SavedModel {
+        model: model.clone(),
+        base_url: base_url.clone(),
+        api_key: api_key.clone(),
+        provider: match provider { .Some(p) => .Some(p.clone()), .None => .None },
+        context_window,
+        label: match label { .Some(l) => .Some(l.clone()), .None => .None },
+        created,
+        rotated_at,
+    })
+}
+
+/// Writes a private (0600 when newly created; chmod on native fs) text file.
+pub fn write_private_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(parent)?
+    let os_path: std.path.OsPath = std.path.OsPath.from_str(path)
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.Truncate, 384u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+    let _mode_ok: bool = try {
+        std.sys.set_file_mode(fd, 384u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Atomically replaces `path` with private mode 0600 via a sibling AtomicFile + rename.
+pub fn write_atomic_private_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(parent)?
+    let staged: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 384u32)?
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, text)?
+        Option.None
+    } catch {
+        e => Option.Some { value: e },
+    }
+    match write_err {
+        Option.Some { value: e } => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        },
+        Option.None {} => std.sys.AtomicFile.commit(move staged)?,
+    }
+}
+
+priv fn file_lacks_trailing_newline(path: str) -> bool needs { std.sys.Fs } {
+    let maybe: Option<bool> = try {
+        if !std.sys.Fs.exists(path)? {
+            .Some(false)
+        } else {
+            let st: std.sys.Stat = std.sys.Fs.stat(path)?
+            if st.len == 0u64 {
+                .Some(false)
+            } else {
+                let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+                let got: u64 = std.sys.Fs.read_at(fd, st.len - 1u64, 1u64, mut buf)?
+                .Some(got == 1u64 && buf.byte(0u64) != '\n')
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    maybe ?? false
+}
+
+/// Appends text with O_APPEND (mode 0600 on new files; chmod on native fs). If an existing
+/// file ends without a newline (a partial torn line), a newline is appended first so the new
+/// record stays on its own line.
+pub fn append_private_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(parent)?
+    let sep: str = if file_lacks_trailing_newline(path) { "\n" } else { "" }
+    let os_path: std.path.OsPath = std.path.OsPath.from_str(path)
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.Append, 384u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if sep.len() > 0u64 { std.sys.Fs.write_all(fd, sep)? }
+    std.sys.Fs.write_all(fd, text)?
+    let _mode_ok: bool = try {
+        std.sys.set_file_mode(fd, 384u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn load_saved_models(home: str) -> Vec<core.SavedModel> needs { std.sys.Fs } {
+    let out: Vec<core.SavedModel> = Vec.new<core.SavedModel>()
+    match read_json_file(store.home.models_path(home)) {
+        .Some(v) => if core.jsonx.array_elems(v) is .Some(elems) {
+            for item in elems {
+                if saved_model_from_json(item) is .Some(m) { out.push(m) }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn write_saved_models(home: str, move all: Vec<core.SavedModel>) -> Vec<core.SavedModel> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let arr: std.json.Value = core.jsonx.array()
+    for m in all {
+        let _ = core.jsonx.push_item(mut arr, saved_model_to_json(m))
+    }
+    let text: str = "${core.jsonx.stringify_pretty(arr)}\n"
+    write_private_text(store.home.models_path(home), text)?
+    all
+}
+
+/// Adds (or replaces: same endpoint and model) one entry, returning the list as now saved.
+pub fn save_model(home: str, entry: core.SavedModel) -> Vec<core.SavedModel> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<core.SavedModel> = Vec.new<core.SavedModel>()
+    for m in load_saved_models(home) {
+        if !(m.base_url == entry.base_url && m.model == entry.model) { all.push(m.clone()) }
+    }
+    all.push(entry.clone())
+    write_saved_models(home, move all)?
+}
+
+/// Removes the entry with this endpoint and model, returning the list as now saved.
+pub fn remove_model(home: str, entry: core.SavedModel) -> Vec<core.SavedModel> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<core.SavedModel> = Vec.new<core.SavedModel>()
+    for m in load_saved_models(home) {
+        if !(m.base_url == entry.base_url && m.model == entry.model) { all.push(m.clone()) }
+    }
+    write_saved_models(home, move all)?
+}
+
+/// Makes `entry` the model new sessions start with, keeping the rest of config.json (0600).
+pub fn set_default_model(home: str, entry: core.SavedModel) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = store.home.config_path(home)
+    let raw: std.json.Value = match read_json_file(path) {
+        .Some(v) => if v.is_object() { v } else { core.jsonx.object() },
+        .None => core.jsonx.object(),
+    }
+    let _ = core.jsonx.set_field(mut raw, "model", core.jsonx.str_value(entry.model))
+    let _ = core.jsonx.set_field(mut raw, "baseUrl", core.jsonx.str_value(entry.base_url))
+    let _ = core.jsonx.set_field(mut raw, "apiKey", core.jsonx.str_value(entry.api_key))
+    match entry.provider {
+        .Some(p) => { let _ = core.jsonx.set_field(mut raw, "provider", core.jsonx.str_value(p)) },
+        .None => { let _ = core.jsonx.remove_field(mut raw, "provider") },
+    }
+    match entry.context_window {
+        .Some(cw) => { let _ = core.jsonx.set_field(mut raw, "contextWindow", core.jsonx.u64_value(cw)) },
+        .None => { let _ = core.jsonx.remove_field(mut raw, "contextWindow") },
+    }
+    match entry.label {
+        .Some(l) => { let _ = core.jsonx.set_field(mut raw, "label", core.jsonx.str_value(l)) },
+        .None => { let _ = core.jsonx.remove_field(mut raw, "label") },
+    }
+    write_private_text(path, "${core.jsonx.stringify_pretty(raw)}\n")?
+}
+
+pub fn load_saved_thinking(home: str) -> Option<str> needs { std.sys.Fs } {
+    match read_json_file(store.home.thinking_path(home)) {
+        .Some(v) => match core.jsonx.object_get_str(v, "name") {
+            .Some(name) => if name.len() > 0u64 { .Some(name) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn save_thinking(home: str, name: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b: std.json.ObjectBuilder = core.jsonx.builder()
+    b.push("name", core.jsonx.str_value(name))
+    write_private_text(store.home.thinking_path(home), "${core.jsonx.stringify(b.finish())}\n")?
+}
+
+/// The entry a resumed session starts with: the session's last model, with the key and provider
+/// of a known entry at that endpoint (the exact model first). None when never switched or gone.
+pub fn resume_model(last: Option<core.SessionModel>, known: Vec<core.SavedModel>) -> Option<core.SavedModel> {
+    let .Some(want) = last else { return .None }
+    let exact: Option<core.SavedModel> = .None
+    let endpoint: Option<core.SavedModel> = .None
+    for m in known {
+        if m.base_url == want.base_url {
+            if m.model == want.model { exact = .Some(m.clone()) }
+            if endpoint is .None { endpoint = .Some(m.clone()) }
+        }
+    }
+    let same: Option<core.SavedModel> = match exact {
+        .Some(m) => .Some(m.clone()),
+        .None => match endpoint { .Some(m) => .Some(m.clone()), .None => .None },
+    }
+    let .Some(chosen) = same else { return .None }
+    let cw: Option<u64> = match want.context_window {
+        .Some(w) => if w != 0u64 { .Some(w) } else { .None },
+        .None => match exact {
+            .Some(e) => match e.context_window {
+                .Some(ec) => if ec != 0u64 { .Some(ec) } else { .None },
+                .None => .None,
+            },
+            .None => .None,
+        },
+    }
+    let out: core.SavedModel = chosen.clone()
+    out.model = want.model.clone()
+    out.context_window = cw
+    .Some(out)
+}

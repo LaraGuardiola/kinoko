@@ -1,0 +1,215 @@
+namespace sse
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ConfigError {
+    BadJson,
+}
+
+priv fn valid_effort(s: str) -> bool {
+    s == "off" || s == "low" || s == "medium" || s == "high"
+}
+
+priv fn valid_replay(s: str) -> bool {
+    s == "turn" || s == "none"
+}
+
+priv fn number_u64(v: std.json.Value) -> Option<u64> {
+    if !v.is_number() { return Option.None }
+    match std.json.Value.as_u64(v) {
+        .Some(n) => Option.Some(n),
+        .None => match std.json.Value.as_f64(v) {
+            .Some(f) => if std.f64.is_finite(f) && f >= 0.0 { Option.Some(f.to_u64()) } else { Option.None },
+            .None => Option.None,
+        },
+    }
+}
+
+priv fn number_i64(v: std.json.Value) -> Option<i64> {
+    if !v.is_number() { return Option.None }
+    match std.json.Value.as_i64(v) {
+        .Some(n) => Option.Some(n),
+        .None => match std.json.Value.as_f64(v) {
+            .Some(f) => if std.f64.is_finite(f) { Option.Some(f.to_i64()) } else { Option.None },
+            .None => Option.None,
+        },
+    }
+}
+
+priv fn apply_config(mut out: core.Config, key: str, value: std.json.Value) {
+    if key == "baseUrl" {
+        if value.as_str() is .Some(sv) { out.base_url = sv }
+        return
+    }
+    if key == "apiKey" {
+        if value.as_str() is .Some(sv) { out.api_key = sv }
+        return
+    }
+    if key == "model" {
+        if value.as_str() is .Some(sv) { out.model = sv }
+        return
+    }
+    if key == "provider" {
+        if value.as_str() is .Some(sv) && sv == "openai-compat" { out.provider = "openai-compat" }
+        return
+    }
+    if key == "maxTurns" {
+        if number_u64(value) is .Some(n) { out.max_turns = n }
+        return
+    }
+    if key == "maxCost" {
+        if value.is_number() {
+            if value.as_f64() is .Some(f) && std.f64.is_finite(f) { out.max_cost = f }
+        }
+        return
+    }
+    if key == "contextWindow" {
+        if number_u64(value) is .Some(n) { out.context_window = n }
+        return
+    }
+    if key == "maxOutputTokens" {
+        if number_u64(value) is .Some(n) { out.max_output_tokens = n }
+        return
+    }
+    if key == "reasoningEffort" {
+        if value.as_str() is .Some(sv) && valid_effort(sv) { out.reasoning_effort = Option.Some(sv) }
+        return
+    }
+    if key == "thinkingBudget" {
+        if number_i64(value) is .Some(n) { out.thinking_budget = Option.Some(n) }
+        return
+    }
+    if key == "label" {
+        if value.as_str() is .Some(sv) { out.label = Option.Some(sv) }
+        return
+    }
+    if key == "thinkingReplay" {
+        if value.as_str() is .Some(sv) && valid_replay(sv) { out.thinking_replay = Option.Some(sv) }
+        return
+    }
+    if key == "retries" {
+        if number_u64(value) is .Some(n) { out.retries = Option.Some(n) }
+        return
+    }
+    if key == "approvalTimeoutMs" {
+        if number_u64(value) is .Some(n) { out.approval_timeout_ms = Option.Some(n) }
+        return
+    }
+    if key == "extensionsRepo" {
+        if value.as_str() is .Some(sv) { out.extensions_repo = Option.Some(sv) }
+        return
+    }
+    if key == "skillsRepo" {
+        if value.as_str() is .Some(sv) { out.skills_repo = Option.Some(sv) }
+        return
+    }
+    if key == "projectExtensions" {
+        if value.as_bool() is .Some(b) { out.project_extensions = b }
+        return
+    }
+}
+
+/// Sanitizes arbitrary dynamic JSON into core.Config with Kinoko's defaults; unknown keys and
+/// wrong-typed values are ignored and non-objects yield the defaults (matching config.ts).
+pub fn config_from_value(v: std.json.Value) -> core.Config {
+    let out: core.Config = core.Config {}
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                apply_config(mut out, keys.get(i), values.get(i).clone())
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => (),
+    }
+    out
+}
+
+pub fn parse_config(text: str) -> Result<core.Config, ConfigError> {
+    let v: std.json.Value = try {
+        core.jsonx.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return Result.Err(ConfigError.BadJson),
+    }
+    Result.Ok(config_from_value(v))
+}
+
+pub fn provider_options(c: core.Config) -> core.ProviderOptions {
+    let replay: core.ThinkingReplay = match c.thinking_replay {
+        .Some(mode) => if mode == "none" { core.ThinkingReplay.None } else { core.ThinkingReplay.Turn },
+        .None => core.ThinkingReplay.Turn,
+    }
+    core.ProviderOptions {
+        base_url: c.base_url.clone(),
+        api_key: c.api_key.clone(),
+        reasoning_effort: c.reasoning_effort.clone(),
+        max_output_tokens: Option.Some(c.max_output_tokens),
+        thinking_budget: c.thinking_budget,
+        thinking_replay: replay,
+    }
+}
+
+priv fn url_host(url: str) -> str {
+    let trimmed: str = url.trim()
+    let scheme_at: Option<u64> = try {
+        Option.Some(std.text.find(trimmed, "://")?)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+    let start: u64 = match scheme_at {
+        .Some(at) => at + 3u64,
+        .None => 0u64,
+    }
+    let slash: Option<u64> = try {
+        Option.Some(std.text.find_from(trimmed, "/", start)?)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+    let end: u64 = match slash {
+        .Some(at) => at,
+        .None => trimmed.len(),
+    }
+    let authority: str = trimmed[start..end].clone()
+    if authority.starts_with("[") {
+        let close: u64 = try {
+            std.text.find(authority, "]")?
+        } catch {
+            NotFound { .. } => authority.len(),
+        }
+        return authority[0..close + 1u64].clone()
+    }
+    let colon: Option<u64> = try {
+        Option.Some(std.text.rfind(authority, ":")?)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+    match colon {
+        .Some(at) => authority[0..at].clone(),
+        .None => authority,
+    }
+}
+
+pub fn is_local(url: str) -> bool {
+    let host: str = url_host(url)
+    if host == "localhost" || host == "::1" || host == "[::1]" { return true }
+    if host.starts_with("127.") || host.starts_with("10.") || host.starts_with("192.168.") { return true }
+    if host.starts_with("172.") {
+        let rest: view str = host[4..host.len()]
+        let dot: Option<u64> = try {
+            Option.Some(std.text.find(rest, ".")?)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        if dot is .Some(at) {
+            let second: Option<u64> = try {
+                Option.Some(std.num.parse_u64(rest[0..at])?)
+            } catch {
+                std.Overflow { .. } => Option.None,
+                std.Malformed { .. } => Option.None,
+            }
+            if second is .Some(n) {
+                return n >= 16u64 && n <= 31u64
+            }
+        }
+    }
+    false
+}

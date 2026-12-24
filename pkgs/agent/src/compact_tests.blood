@@ -1,0 +1,339 @@
+namespace agent
+
+priv fn rep(n: u64, ch: str) -> str {
+    let out: str = ""
+    for _ in 0..n { out.push(ch) }
+    out
+}
+
+priv fn user(id: str, chars: u64) -> core.Message {
+    core.Message { id: id.clone(), role: core.Role.User, content: "${id} ${rep(chars, "x")}" }
+}
+
+priv fn history() -> Vec<core.Message> {
+    [
+        user("u1", 60_000u64),
+        core.Message { id: "a1", role: core.Role.Assistant, content: "early answer" },
+        user("u2", 40_000u64),
+        user("u3", 4000u64),
+        core.Message { id: "u4", role: core.Role.User, content: "the most recent question" },
+    ]
+}
+
+priv fn base_opts(move cancel: std.tasks.CancelToken, tail: Option<u64>) -> CompactOptions {
+    CompactOptions {
+        provider_options: core.default_provider_options(""),
+        model: "m",
+        system: "sys",
+        cancel: cancel,
+        tail_tokens: tail,
+    }
+}
+
+test "compaction fires late and context basis uses newest reply usage" {
+    assert !should_compact([user("a", 4000u64)], 100_000u64)
+    let window: u64 = history_tokens(history()) + RESERVE
+    assert !should_compact(history(), window)
+    assert should_compact(history(), window - 1u64)
+    assert !should_compact([], 0u64)
+    let answered: core.Message = core.Message {
+        id: "a",
+        role: core.Role.Assistant,
+        content: "ok",
+        usage: .Some(core.Usage { input: 90_000u64, output: 500u64 }),
+    }
+    let after: core.Message = user("t", 4000u64)
+    assert context_tokens([user("u", 40u64), answered.clone(), after.clone()]) == 90_500u64 + history_tokens([after.clone()])
+    assert should_compact([user("u", 40u64), answered, after], 100_000u64)
+}
+
+test "compactHistory keeps the tail verbatim and replaces the head with a summary" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        FakeCtl.script([answer_turn("Objective: x\nDecisions: y\nWork State: z\nNext Step: w\nRelevant Files: f.ts")])
+        let messages: Vec<core.Message> = history()
+        let result: Option<core.CompactResult> = compact_history(messages.clone(), base_opts(move src.token(), .Some(5000u64)), |p: CompactProgress| -> () { let _ = p })
+        assert result is .Some(_)
+        let r: core.CompactResult = result ?? core.CompactResult { view: [], summary: core.Message { id: "", role: core.Role.User }, keep_from: "" }
+        assert r.view.len() >= 2u64
+        let head: core.Message = r.view.get_cloned(0u64) ?? core.Message { id: "", role: core.Role.User }
+        assert head.content.starts_with(SUMMARY_HEADING)
+        assert head.role is core.Role.User
+        let idx: u64 = loop (i: u64 = 0u64) {
+            if i >= messages.len() { break 0u64 }
+            let m: core.Message = messages.get_cloned(i) ?? core.Message { id: "", role: core.Role.User }
+            if m.id == r.keep_from { break i }
+            continue(i + 1u64)
+        }
+        let tail: Vec<core.Message> = []
+        for i in idx..messages.len() {
+            let m: core.Message = messages.get_cloned(i) ?? core.Message { id: "", role: core.Role.User }
+            tail.push(m)
+        }
+        assert r.view.len() == tail.len() + 1u64
+        for i in 0..tail.len() {
+            let got: core.Message = r.view.get_cloned(i + 1u64) ?? core.Message { id: "", role: core.Role.User }
+            let want: core.Message = tail.get_cloned(i) ?? core.Message { id: "", role: core.Role.User }
+            assert got.id == want.id && got.content == want.content && got.role == want.role
+        }
+        let has_recent: bool = false
+        for m in r.view { if m.content == "the most recent question" { has_recent = true } }
+        assert has_recent
+    }
+}
+
+test "compaction drops usage from kept tail; progress phases reported" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let msgs: Vec<core.Message> = history()
+        let used: core.Message = core.Message { id: "u2x", role: core.Role.User, content: "${user("u2x", 10u64).content}", usage: .Some(core.Usage { input: 200_000u64, output: 10u64 }) }
+        let all: Vec<core.Message> = [user("u1", 60_000u64), { let a: core.Message = core.Message { id: "a1", role: core.Role.Assistant, content: "early" }; a.usage = .Some(core.Usage { input: 200_000u64, output: 5u64 }); a }, user("u2", 40_000u64), user("u3", 4000u64), used, user("u5", 100u64)]
+        FakeCtl.script([answer_turn("Objective: x")])
+        let result: Option<core.CompactResult> = compact_history(all, base_opts(move src.token(), .Some(100u64)), |p: CompactProgress| -> () { let _ = p })
+        let r: core.CompactResult = result ?? core.CompactResult { view: [], summary: core.Message { id: "", role: core.Role.User }, keep_from: "" }
+        for m in r.view.clone() { assert m.usage is .None }
+        let _ = msgs
+    }
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let summary_text: str = rep(10u64, "Objective: x")
+        let steps: Vec<core.StreamEvent> = [
+            core.StreamEvent.Progress { done: 500u64, total: 1000u64 },
+            core.StreamEvent.Progress { done: 1000u64, total: 1000u64 },
+        ]
+        let p_turn: FakeTurn = FakeTurn { steps: [] }
+        let _ = p_turn
+        let provider_options: core.ProviderOptions = core.default_provider_options("")
+        // Provider.Fake answers via script; progress comes from a scripted turn.
+        FakeCtl.script([turn([
+            core.StreamEvent.Progress { done: 500u64, total: 1000u64 },
+            core.StreamEvent.Progress { done: 1000u64, total: 1000u64 },
+            core.StreamEvent.Text { delta: summary_text.clone() },
+            core.StreamEvent.Done { stop: core.StopReason.End, usage: .None },
+        ])])
+        let seen: Vec<CompactProgress> = []
+        let result: Option<core.CompactResult> = compact_history(history(), base_opts(move src.token(), .Some(5000u64)), |p: CompactProgress| -> () {
+            seen.push(p)
+        })
+        assert result is .Some(_)
+        assert seen.len() >= 3u64
+        let p0: CompactProgress = seen.get_cloned(0u64) ?? CompactProgress { phase: core.CompactPhase.Reading, done: 0u64 }
+        assert p0.phase is core.CompactPhase.Reading
+        assert (p0.total ?? 0u64) > 0u64
+        let p1: CompactProgress = seen.get_cloned(1u64) ?? CompactProgress { phase: core.CompactPhase.Reading, done: 0u64 }
+        assert p1.phase is core.CompactPhase.Reading && p1.done == 500u64 && p1.total == .Some(1000u64)
+        let p2: CompactProgress = seen.get_cloned(2u64) ?? CompactProgress { phase: core.CompactPhase.Reading, done: 0u64 }
+        assert p2.phase is core.CompactPhase.Reading && p2.done == 1000u64 && p2.total == .Some(1000u64)
+        let last_p: CompactProgress = seen.get_cloned(seen.len() - 1u64) ?? CompactProgress { phase: core.CompactPhase.Writing, done: 0u64 }
+        assert last_p.phase is core.CompactPhase.Writing && last_p.done == 30u64
+        let _ = steps
+        let _ = provider_options
+    }
+}
+
+test "compaction drops replayed thinking from the kept tail" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let mut_msgs: Vec<core.Message> = history()
+        let a2: core.Message = core.Message {
+            id: "a2",
+            role: core.Role.Assistant,
+            content: "kept",
+            replay: .Some(core.jsonx.bool_value(true)),
+        }
+        let fixed: Vec<core.Message> = [
+            user("u1", 60_000u64),
+            core.Message { id: "a1", role: core.Role.Assistant, content: "early answer" },
+            user("u2", 40_000u64),
+            a2,
+            core.Message { id: "u4", role: core.Role.User, content: "the most recent question" },
+        ]
+        FakeCtl.script([answer_turn("summary")])
+        let result: Option<core.CompactResult> = compact_history(fixed, base_opts(move src.token(), .Some(5000u64)), |p: CompactProgress| -> () { let _ = p })
+        let r: core.CompactResult = result ?? core.CompactResult { view: [], summary: core.Message { id: "", role: core.Role.User }, keep_from: "" }
+        let mut_kept: Option<core.Message> = .None
+        for m in r.view { if m.id == "a2" { mut_kept = .Some(m.clone()) } }
+        assert mut_kept is .Some(m) && m.content == "kept" && m.replay is .None
+        let _ = mut_msgs
+    }
+}
+
+test "a previous summary is passed in to be merged" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let messages: Vec<core.Message> = [
+            core.Message { id: "s0", role: core.Role.User, content: "${SUMMARY_HEADING}\nObjective: old goal\n</compacted_summary>" },
+            user("u1", 60_000u64),
+            user("u2", 30_000u64),
+            user("u3", 4000u64),
+            user("u4", 2000u64),
+        ]
+        FakeCtl.script([answer_turn("Objective: new goal")])
+        let result: Option<core.CompactResult> = compact_history(messages, base_opts(move src.token(), .Some(4000u64)), |p: CompactProgress| -> () { let _ = p })
+        let r: core.CompactResult = result ?? core.CompactResult { view: [], summary: core.Message { id: "", role: core.Role.User }, keep_from: "" }
+        let req0: FakeReq = FakeCtl.requests().get_cloned(0u64) ?? FakeReq { model: "", system: "" }
+        let asked: str = (req0.messages.get_cloned(0u64) ?? core.Message { id: "", role: core.Role.User }).content
+        assert asked.contains("<previous_summary>")
+        assert asked.contains("Objective: old goal")
+        assert asked.contains("Merge it")
+        let head: core.Message = r.view.get_cloned(0u64) ?? core.Message { id: "", role: core.Role.User }
+        assert head.content == "${SUMMARY_HEADING}\nObjective: new goal\n</compacted_summary>"
+        let count: u64 = 0u64
+        for m in r.view { if m.content.contains(SUMMARY_HEADING) { count += 1u64 } }
+        assert count == 1u64
+    }
+}
+
+test "aborting compaction changes nothing; empty or too-small histories are no-ops" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        FakeCtl.script([wait_turn([core.StreamEvent.Text { delta: "partial" }], 500u64)])
+        let messages: Vec<core.Message> = history()
+        let before: Vec<str> = []
+        for m in messages.clone() { before.push(m.content.clone()) }
+        let result: Option<core.CompactResult> = scope {
+            let driver = fork {
+                let handle: std.tasks.CancelSource = std.tasks.CancelSource.share(src)
+                let _ = pause_ms(10u64)
+                std.tasks.CancelSource.cancel(handle)
+                std.tasks.CancelSource.close(move handle)
+            }
+            let opts: CompactOptions = base_opts(move src.token(), .Some(5000u64))
+            let res: Option<core.CompactResult> = compact_history(messages.clone(), opts, |p: CompactProgress| -> () { let _ = p })
+            let _: () = std.tasks.Task.join_ok(move driver)
+            res
+        }
+        assert result is .None
+        let after: Vec<str> = []
+        for m in messages.clone() { after.push(m.content.clone()) }
+        assert before == after
+
+        let pre: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        std.tasks.CancelSource.cancel(pre)
+        let r1: Option<core.CompactResult> = compact_history(history(), base_opts(move pre.token(), .None), |p: CompactProgress| -> () { let _ = p })
+        assert r1 is .None
+        std.tasks.CancelSource.close(move pre)
+        assert compact_history([], base_opts(move src.token(), .None), |p: CompactProgress| -> () { let _ = p }) is .None
+        assert compact_history([user("only", 100u64)], base_opts(move src.token(), .Some(5000u64)), |p: CompactProgress| -> () { let _ = p }) is .None
+    }
+}
+
+test "tail never starts with an orphaned tool result; generous tail keeps call+result" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let messages: Vec<core.Message> = [
+            user("u1", 60_000u64),
+            core.Message { id: "a1", role: core.Role.Assistant, content: "", tool_calls: [tool_call("c1", "read", obj_empty())] },
+            core.Message { id: "t1", role: core.Role.Tool, content: "tool output", tool_call_id: .Some("c1") },
+            user("u2", 2000u64),
+        ]
+        FakeCtl.script([answer_turn("Work State: read the file")])
+        let r: core.CompactResult = compact_history(messages.clone(), base_opts(move src.token(), .Some(130u64)), |p: CompactProgress| -> () { let _ = p }) ?? core.CompactResult { view: [], summary: core.Message { id: "", role: core.Role.User }, keep_from: "" }
+        assert r.keep_from == "u2"
+        let has_tool: bool = false
+        for m in r.view.clone() { if m.role is core.Role.Tool { has_tool = true } }
+        assert !has_tool
+
+        FakeCtl.script([answer_turn("Work State: read the file")])
+        let r2: core.CompactResult = compact_history(messages, base_opts(move src.token(), .Some(5000u64)), |p: CompactProgress| -> () { let _ = p }) ?? core.CompactResult { view: [], summary: core.Message { id: "", role: core.Role.User }, keep_from: "" }
+        assert r2.view.len() == 4u64
+        assert (r2.view.get_cloned(1u64) ?? core.Message { id: "", role: core.Role.User }).id == "a1"
+        assert (r2.view.get_cloned(2u64) ?? core.Message { id: "", role: core.Role.User }).id == "t1"
+        assert (r2.view.get_cloned(3u64) ?? core.Message { id: "", role: core.Role.User }).id == "u2"
+    }
+}
+
+test "context overflow errors are recognized" {
+    assert is_context_overflow("maximum context length is 8192 tokens")
+    assert is_context_overflow("This model's maximum context length is 8192 tokens")
+    assert is_context_overflow("context_length_exceeded")
+    assert !is_context_overflow("HTTP 500: internal error")
+}
+
+priv fn big_session() -> store.session.Session needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, store.session.SessionError } {
+    let loc: store.session.SessionScope = store.session.SessionScope { home: "/home", cwd: "/proj", model: "m" }
+    let s: store.session.Session = store.session.Session.create_memory(loc, "big-${std.sync.next_unique_id()}", 0i64)?
+    let _ = store.session.Session.append(mut s, user("u1", 60_000u64), .None)?
+    let _ = store.session.Session.append(mut s, core.Message { id: "a1", role: core.Role.Assistant, content: "early answer" }, .None)?
+    let _ = store.session.Session.append(mut s, user("u2", 40_000u64), .None)?
+    let _ = store.session.Session.append(mut s, user("u3", 4000u64), .None)?
+    let _ = store.session.Session.append(mut s, core.Message { id: "u4", role: core.Role.User, content: "the most recent question" }, .None)?
+    s
+}
+
+test "the Agent compacts before an oversized request; aborting mid-compaction is a no-op" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let session: store.session.Session = big_session()?
+        let big: Vec<core.Message> = store.session.Session.view(session)
+        let window: u64 = history_tokens(big)
+        let a = new_agent(AgentOptions {
+            model: "m",
+            provider: core.default_provider_options(""),
+            system: .Some("s"),
+            tools: default_test_tools(),
+            max_turns: 5u64,
+            max_cost: 10.0,
+            context_window: window,
+            session: .Some(session),
+        })
+        defer close_agent(move a)
+        FakeCtl.script([wait_turn([core.StreamEvent.Text { delta: "partial" }], 500u64)])
+        let before_ids: Vec<str> = ids_of(agent_messages(a))
+        let result: core.RunResult = scope {
+            let driver = fork {
+                let owned = std.sync.Shared.share(a)
+                let _ = pause_ms(10u64)
+                abort(owned)
+                std.sync.Shared.release_mutex(move owned)
+            }
+            let r_res: Result<core.RunResult, AgentError> = try {
+                Result<core.RunResult, AgentError>.Ok(prompt(a, "go", [])?)
+            } catch {
+                e => Result<core.RunResult, AgentError>.Err(e)
+            }
+            let _: () = std.tasks.Task.join_ok(move driver)
+            r_res?
+        }
+        assert result.reason is core.RunReason.Aborted
+        let mut_has_summary: bool = false
+        for m in agent_messages(a) { if m.content.contains(SUMMARY_HEADING) { mut_has_summary = true } }
+        assert !mut_has_summary
+        let _ = before_ids
+    }
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let session: store.session.Session = big_session()?
+        let big: Vec<core.Message> = store.session.Session.view(session)
+        let window: u64 = history_tokens(big)
+        let a = new_agent(AgentOptions {
+            model: "m",
+            provider: core.default_provider_options(""),
+            system: .Some("s"),
+            tools: default_test_tools(),
+            max_turns: 5u64,
+            max_cost: 10.0,
+            context_window: window,
+            session: .Some(session),
+        })
+        defer close_agent(move a)
+        FakeCtl.script([answer_turn("Objective: keep going"), answer_turn("answer")])
+        let r: core.RunResult = prompt(a, "go", [])?
+        assert r.reason is core.RunReason.Done
+        let count: u64 = 0u64
+        for m in agent_messages(a) { if m.content.contains(SUMMARY_HEADING) { count += 1u64 } }
+        assert count == 1u64
+        assert (last_assistant(a) ?? core.Message { id: "", role: core.Role.Assistant }).content == "answer"
+    }
+}
+
+priv fn ids_of(msgs: Vec<core.Message>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in msgs { out.push(m.id.clone()) }
+    out
+}

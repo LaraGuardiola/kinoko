@@ -1,0 +1,8 @@
+/// Kinoko core contracts: messages, tools, provider/stream events, agent events and config.
+Package {
+    name: "core"
+    version: "0.7.1"
+    src: "src"
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+}

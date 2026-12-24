@@ -1,0 +1,93 @@
+/// Event emission and stream-event helpers shared by the loop.
+namespace agent
+
+priv fn emit_event(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    event: core.AgentEvent,
+) needs { Events, Extensions } {
+    std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| {
+        st.events.push(event.clone())
+    })
+    Events.emit(event)
+    Extensions.agent_event(event)
+}
+
+priv fn notify_queue_change(a: std.sync.Shared<std.sync.Mutex<AgentState>>) needs { Events, Extensions } {
+    let (steer_texts, follow_texts): (Vec<str>, Vec<str>) = std.sync.Shared.with_mutex<AgentState, (Vec<str>, Vec<str>)>(
+        a,
+        |mut st: AgentState| -> (Vec<str>, Vec<str>) {
+            let s: Vec<str> = Vec.with_capacity(st.steer.len())
+            for q in st.steer { s.push(q.text.clone()) }
+            let f: Vec<str> = Vec.with_capacity(st.follow_up.len())
+            for q in st.follow_up { f.push(q.text.clone()) }
+            (s, f)
+        },
+    )
+    emit_event(a, core.AgentEvent.QueueChange { steer: steer_texts, follow_up: follow_texts })
+}
+
+priv fn join_of(events: Vec<core.StreamEvent>, want_text: bool) -> str {
+    let out: str = ""
+    for ev in events {
+        match ev {
+            .Text { delta } => if want_text { out.push(delta) },
+            .Thinking { delta } => if !want_text { out.push(delta) },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn calls_of(events: Vec<core.StreamEvent>) -> Vec<core.ToolCall> {
+    let out: Vec<core.ToolCall> = Vec.new<core.ToolCall>()
+    for ev in events {
+        match ev {
+            .ToolCall { call } => out.push(call.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn error_of(events: Vec<core.StreamEvent>) -> Option<str> {
+    let last: Option<str> = .None
+    for ev in events {
+        match ev {
+            .Error { message, .. } => last = .Some(message.clone()),
+            _ => (),
+        }
+    }
+    match last {
+        .Some(msg) => .Some(slice_char_len(msg, 200u64)),
+        .None => .None,
+    }
+}
+
+priv fn last_replay(events: Vec<core.StreamEvent>) -> Option<std.json.Value> {
+    let out: Option<std.json.Value> = .None
+    for ev in events {
+        match ev {
+            .Replay { data } => out = .Some(data.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn last_error_retry(events: Vec<core.StreamEvent>) -> Option<str> {
+    let last_msg: Option<str> = .None
+    let last_retry: bool = false
+    for ev in events {
+        match ev {
+            .Error { message, retry } => {
+                last_msg = .Some(message.clone())
+                last_retry = retry
+            },
+            _ => (),
+        }
+    }
+    match last_msg {
+        .Some(msg) => if last_retry { .Some(msg) } else { .None },
+        .None => .None,
+    }
+}

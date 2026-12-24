@@ -1,0 +1,136 @@
+/// Small dynamic JSON helpers for the hub protocol (JSON objects in/out, sanitized events).
+namespace server
+
+pub fn jstr(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+pub fn jbool(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+pub fn ju64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+pub fn ji64(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+pub fn jarr() -> std.json.Value {
+    .List { items: std.buf.new<std.json.Value>() }
+}
+
+pub fn jpush(mut arr: std.json.Value, value: std.json.Value) {
+    core.push_value(mut arr, value)
+}
+
+pub fn jobj() -> std.json.ObjectBuilder {
+    std.json.object()
+}
+
+pub fn encode(value: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(value)
+}
+
+pub fn parse(text: str) -> Option<std.json.Value> {
+    core.jsonx.parse_opt(text)
+}
+
+pub fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    core.jsonx.object_get(v, key)
+}
+
+pub fn field_str(v: std.json.Value, key: str) -> Option<str> {
+    core.jsonx.object_get_str(v, key)
+}
+
+pub fn field_u64(v: std.json.Value, key: str) -> Option<u64> {
+    core.jsonx.object_get_u64(v, key)
+}
+
+pub fn field_i64(v: std.json.Value, key: str) -> Option<i64> {
+    core.jsonx.object_get_i64(v, key)
+}
+
+pub fn field_bool(v: std.json.Value, key: str) -> Option<bool> {
+    core.jsonx.object_get_bool(v, key)
+}
+
+pub fn field_arr(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match core.jsonx.object_get(v, key) {
+        .Some(a) => core.jsonx.array_elems(a) ?? Vec.new<std.json.Value>(),
+        .None => Vec.new<std.json.Value>(),
+    }
+}
+
+pub fn str_or(v: std.json.Value, key: str, fallback: str) -> str {
+    core.jsonx.object_get_str(v, key) ?? fallback
+}
+
+pub fn set_field(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out: std.json.Value = v.clone()
+    let _ = core.jsonx.set_field(mut out, key, value)
+    out.clone()
+}
+
+/// Replaces image base64 payloads with empty strings in a Message JSON object.
+pub fn sanitize_message(msg: std.json.Value) -> std.json.Value {
+    let out: std.json.Value = msg.clone()
+    match core.jsonx.object_get(out, "images") {
+        .Some(images) => match core.jsonx.array_elems(images) {
+            .Some(list) => {
+                let cleaned: std.json.Value = jarr()
+                for img in list {
+                    let mime: str = core.jsonx.object_get_str(img, "mime") ?? ""
+                    let o: std.json.ObjectBuilder = jobj()
+                    o.push("mime", jstr(mime))
+                    o.push("data", jstr(""))
+                    jpush(mut cleaned, o.finish())
+                }
+                out = set_field(out, "images", cleaned)
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    out.clone()
+}
+
+/// Sanitizes an AgentEvent JSON: `message_end` loses image bytes (matching server.ts).
+pub fn sanitize_event(e: std.json.Value) -> std.json.Value {
+    let out: std.json.Value = e.clone()
+    let kind: str = core.jsonx.object_get_str(out, "type") ?? ""
+    if kind == "message_end" {
+        match core.jsonx.object_get(out, "message") {
+            .Some(msg) => {
+                let clean: std.json.Value = sanitize_message(msg)
+                out = set_field(out, "message", clean)
+            },
+            .None => (),
+        }
+    }
+    out.clone()
+}
+
+/// Removes image bytes from each Message JSON in a history array.
+pub fn sanitize_messages(arr: std.json.Value) -> std.json.Value {
+    let out: std.json.Value = jarr()
+    match core.jsonx.array_elems(arr) {
+        .Some(items) => {
+            for m in items {
+                jpush(mut out, sanitize_message(m))
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+pub fn show_err<E: std.Show>(err: E) -> str {
+    std.text.show(err)
+}

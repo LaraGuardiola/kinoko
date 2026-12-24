@@ -1,0 +1,484 @@
+/// FIPS 203 ML-KEM-768 (k=3, n=256, q=3329, eta1=2, eta2=2, du=10, dv=4) in pure Blood.
+/// SHA3/SHAKE come from std.crypto; NTT/encoding/CBD/compression are implemented here.
+namespace kinoko_db
+
+pub const MLKEM768_EK_LEN: u64 = 1184u64
+pub const MLKEM768_DK_LEN: u64 = 2400u64
+pub const MLKEM768_CT_LEN: u64 = 1088u64
+
+pub struct MlKemKeyPair {
+    pub public_key: Vec<u8>,
+    pub secret_key: Vec<u8>,
+}
+
+priv const ZETAS: [i16; 128] = [
+    1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+    296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+    289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+    2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+    17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
+    1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+    2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154,
+]
+
+priv const GAMMAS: [i16; 128] = [
+    17, 3312, 2761, 568, 583, 2746, 2649, 680, 1637, 1692, 723, 2606, 2288, 1041, 1100, 2229,
+    1409, 1920, 2662, 667, 3281, 48, 233, 3096, 756, 2573, 2156, 1173, 3015, 314, 3050, 279,
+    1703, 1626, 1651, 1678, 2789, 540, 1789, 1540, 1847, 1482, 952, 2377, 1461, 1868, 2687, 642,
+    939, 2390, 2308, 1021, 2437, 892, 2388, 941, 733, 2596, 2337, 992, 268, 3061, 641, 2688,
+    1584, 1745, 2298, 1031, 2037, 1292, 3220, 109, 375, 2954, 2549, 780, 2090, 1239, 1645, 1684,
+    1063, 2266, 319, 3010, 2773, 556, 757, 2572, 2099, 1230, 561, 2768, 2466, 863, 2594, 735,
+    2804, 525, 1092, 2237, 403, 2926, 1026, 2303, 1143, 2186, 2150, 1179, 2775, 554, 886, 2443,
+    1722, 1607, 1212, 2117, 1874, 1455, 1029, 2300, 2110, 1219, 2935, 394, 885, 2444, 2154, 1175,
+]
+
+priv fn sub32(src: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = src[at + i] }
+    out
+}
+
+priv fn vec_to_arr32(v: Vec<u8>) -> [u8; 32] fails { PqError } {
+    if v.len() != 32u64 { fail PqError.InvalidLength }
+    sub32(v.view_of(), 0u64)
+}
+
+@inline
+priv fn barrett_reduce(a: i32) -> i16 {
+    let t: i64 = (a.to_i64() * 20159i64) >> 26i64
+    let r: i32 = a - t.to_i32() * 3329i32
+    if r < 0i32 { r += 3329i32 }
+    if r >= 3329i32 { r -= 3329i32 }
+    r.to_i16()
+}
+
+priv fn poly_add(a: [i16; 256], b: [i16; 256]) -> [i16; 256] {
+    let out: [i16; 256] = [0i16; 256]
+    for i in 0..256u64 { out[i] = barrett_reduce(a[i].to_i32() + b[i].to_i32()) }
+    out
+}
+
+priv fn poly_sub(a: [i16; 256], b: [i16; 256]) -> [i16; 256] {
+    let out: [i16; 256] = [0i16; 256]
+    for i in 0..256u64 { out[i] = barrett_reduce(a[i].to_i32() - b[i].to_i32()) }
+    out
+}
+
+priv fn ntt(mut f: [i16; 256]) {
+    let i: u64 = 1u64
+    let len: u64 = 128u64
+    while len >= 2u64 {
+        let start: u64 = 0u64
+        while start < 256u64 {
+            let zeta: i32 = ZETAS[i].to_i32()
+            i += 1u64
+            for j in start..(start + len) {
+                let t: i32 = barrett_reduce(zeta * f[j + len].to_i32()).to_i32()
+                f[j + len] = barrett_reduce(f[j].to_i32() - t)
+                f[j] = barrett_reduce(f[j].to_i32() + t)
+            }
+            start += 2u64 * len
+        }
+        len >>= 1u64
+    }
+}
+
+priv fn inv_ntt(mut f: [i16; 256]) {
+    let i: u64 = 127u64
+    let len: u64 = 2u64
+    while len <= 128u64 {
+        let start: u64 = 0u64
+        while start < 256u64 {
+            let zeta: i32 = ZETAS[i].to_i32()
+            if i > 0u64 { i -= 1u64 }
+            for j in start..(start + len) {
+                let t: i32 = f[j].to_i32()
+                f[j] = barrett_reduce(t + f[j + len].to_i32())
+                f[j + len] = barrett_reduce(zeta * (f[j + len].to_i32() - t))
+            }
+            start += 2u64 * len
+        }
+        len <<= 1u64
+    }
+    for idx in 0..256u64 {
+        f[idx] = barrett_reduce(f[idx].to_i32() * 3303i32)
+    }
+}
+
+priv fn multiply_ntts(a: [i16; 256], b: [i16; 256]) -> [i16; 256] {
+    let c: [i16; 256] = [0i16; 256]
+    for i in 0..128u64 {
+        let a0: i32 = a[2u64 * i].to_i32()
+        let a1: i32 = a[2u64 * i + 1u64].to_i32()
+        let b0: i32 = b[2u64 * i].to_i32()
+        let b1: i32 = b[2u64 * i + 1u64].to_i32()
+        let gamma: i32 = GAMMAS[i].to_i32()
+        let a1b1: i32 = barrett_reduce(a1 * b1).to_i32()
+        c[2u64 * i] = barrett_reduce(a0 * b0 + a1b1 * gamma)
+        c[2u64 * i + 1u64] = barrett_reduce(a0 * b1 + a1 * b0)
+    }
+    c
+}
+
+priv fn compress(d: u64, x: i16) -> u16 {
+    let mask: u64 = (1u64 << d) - 1u64
+    let raw: i16 = x
+    let q: u64 = if raw < 0i16 { (raw.to_i32() + 3329i32).to_u64() } else { raw.to_u64() }
+    (((q * (1u64 << d) + 1664u64) / 3329u64) & mask).to_u16()
+}
+
+priv fn decompress(d: u64, y: u16) -> i16 {
+    (((y.to_u64() * 3329u64 + (1u64 << (d - 1u64))) >> d)).to_i16()
+}
+
+priv fn byte_encode(d: u64, f: [u16; 256], mut out: [u8]) {
+    let mask: u32 = (1u32 << d.to_u32()) - 1u32
+    let acc: u32 = 0u32
+    let bits: u64 = 0u64
+    let idx: u64 = 0u64
+    for i in 0..256u64 {
+        acc |= (f[i].to_u32() & mask) << bits.to_u32()
+        bits += d
+        while bits >= 8u64 {
+            out[idx] = (acc & 0xffu32).to_u8()
+            idx += 1u64
+            acc >>= 8u32
+            bits -= 8u64
+        }
+    }
+}
+
+priv fn byte_encode_poly12(f: [i16; 256], mut out: [u8]) {
+    let tmp: [u16; 256] = [0u16; 256]
+    for i in 0..256u64 {
+        let x: i16 = f[i]
+        tmp[i] = if x < 0i16 { (x.to_i32() + 3329i32).to_u16() } else { x.to_u16() }
+    }
+    byte_encode(12u64, tmp, mut out)
+}
+
+priv fn byte_decode(d: u64, input: [u8]) -> [u16; 256] {
+    let mask: u32 = (1u32 << d.to_u32()) - 1u32
+    let out: [u16; 256] = [0u16; 256]
+    let acc: u32 = 0u32
+    let bits: u64 = 0u64
+    let pos: u64 = 0u64
+    for i in 0..256u64 {
+        while bits < d {
+            acc |= input[pos].to_u32() << bits.to_u32()
+            pos += 1u64
+            bits += 8u64
+        }
+        let val: u32 = acc & mask
+        out[i] = if d == 12u64 { (val % 3329u32).to_u16() } else { val.to_u16() }
+        acc >>= d.to_u32()
+        bits -= d
+    }
+    out
+}
+
+priv fn byte_decode_poly12_checked(input: [u8]) -> [i16; 256] fails { PqError } {
+    if input.len() != 384u64 { fail PqError.InvalidLength }
+    let out: [i16; 256] = [0i16; 256]
+    let acc: u32 = 0u32
+    let bits: u64 = 0u64
+    let pos: u64 = 0u64
+    for i in 0..256u64 {
+        while bits < 12u64 {
+            acc |= input[pos].to_u32() << bits.to_u32()
+            pos += 1u64
+            bits += 8u64
+        }
+        let val: u32 = acc & 0xfffu32
+        if val >= 3329u32 { fail PqError.InvalidKey }
+        out[i] = val.to_i16()
+        acc >>= 12u32
+        bits -= 12u64
+    }
+    out
+}
+
+priv fn sample_ntt(rho: [u8; 32], i: u8, j: u8) -> [i16; 256] {
+    let seed: [u8; 34] = [0u8; 34]
+    for k in 0..32u64 { seed[k] = rho[k] }
+    seed[32] = i
+    seed[33] = j
+    let xof = std.crypto.Shake128.new()
+    std.crypto.Shake128.update(mut xof, seed)
+    let out: [i16; 256] = [0i16; 256]
+    let idx: u64 = 0u64
+    let buf: [u8; 3] = [0u8; 3]
+    while idx < 256u64 {
+        std.crypto.Shake128.squeeze(mut xof, mut buf)
+        let d1: u16 = buf[0].to_u16() | ((buf[1].to_u16() & 0x0fu16) << 8u16)
+        let d2: u16 = (buf[1].to_u16() >> 4u16) | (buf[2].to_u16() << 4u16)
+        if d1 < 3329u16 {
+            out[idx] = d1.to_i16()
+            idx += 1u64
+        }
+        if d2 < 3329u16 && idx < 256u64 {
+            out[idx] = d2.to_i16()
+            idx += 1u64
+        }
+    }
+    out
+}
+
+priv fn sample_poly_cbd2(sigma: [u8; 32], n: u8) -> [i16; 256] {
+    let input: [u8; 33] = [0u8; 33]
+    for k in 0..32u64 { input[k] = sigma[k] }
+    input[32] = n
+    let prf_out: [u8; 128] = [0u8; 128]
+    std.crypto.shake256_into(input, mut prf_out)
+    let f: [i16; 256] = [0i16; 256]
+    for k in 0..128u64 {
+        let byte: u8 = prf_out[k]
+        let d0: u8 = byte & 0x0fu8
+        let x0: i32 = (d0 & 1u8).to_i32() + ((d0 >> 1u8) & 1u8).to_i32()
+        let y0: i32 = ((d0 >> 2u8) & 1u8).to_i32() + ((d0 >> 3u8) & 1u8).to_i32()
+        let diff0: i16 = (x0 - y0).to_i16()
+        f[2u64 * k] = if diff0 < 0i16 { (diff0.to_i32() + 3329i32).to_i16() } else { diff0 }
+        let d1: u8 = (byte >> 4u8) & 0x0fu8
+        let x1: i32 = (d1 & 1u8).to_i32() + ((d1 >> 1u8) & 1u8).to_i32()
+        let y1: i32 = ((d1 >> 2u8) & 1u8).to_i32() + ((d1 >> 3u8) & 1u8).to_i32()
+        let diff1: i16 = (x1 - y1).to_i16()
+        f[2u64 * k + 1u64] = if diff1 < 0i16 { (diff1.to_i32() + 3329i32).to_i16() } else { diff1 }
+    }
+    std.mem.volatile_zero(mut input)
+    std.mem.volatile_zero(mut prf_out)
+    f
+}
+
+priv fn kpke_keygen(d: [u8; 32]) -> (Vec<u8>, Vec<u8>) {
+    let g_in: [u8; 33] = [0u8; 33]
+    for k in 0..32u64 { g_in[k] = d[k] }
+    g_in[32] = 3u8
+    let g_out: [u8; 64] = std.crypto.sha3_512(g_in)
+    let rho: [u8; 32] = sub32(g_out, 0u64)
+    let sigma: [u8; 32] = sub32(g_out, 32u64)
+    std.mem.volatile_zero(mut g_in)
+    std.mem.volatile_zero(mut g_out)
+
+    let s_hat: [[i16; 256]; 3] = [[0i16; 256]; 3]
+    let e_hat: [[i16; 256]; 3] = [[0i16; 256]; 3]
+    let n: u8 = 0u8
+    for i in 0..3u64 {
+        let p = sample_poly_cbd2(sigma, n)
+        ntt(mut p)
+        s_hat[i] = p
+        n += 1u8
+    }
+    for i in 0..3u64 {
+        let p = sample_poly_cbd2(sigma, n)
+        ntt(mut p)
+        e_hat[i] = p
+        n += 1u8
+    }
+    let t_hat: [[i16; 256]; 3] = [[0i16; 256]; 3]
+    for i in 0..3u64 {
+        let acc = e_hat[i]
+        for j in 0..3u64 {
+            let a = sample_ntt(rho, j.to_u8(), i.to_u8())
+            let prod = multiply_ntts(a, s_hat[j])
+            acc = poly_add(acc, prod)
+        }
+        t_hat[i] = acc
+    }
+    let ek: Vec<u8> = Vec.filled(1184u64, 0u8)
+    let dk_pke: Vec<u8> = Vec.filled(1152u64, 0u8)
+    for i in 0..3u64 {
+        byte_encode_poly12(t_hat[i], mut Vec.slice_mut<u8>(mut ek, 384u64 * i, 384u64 * (i + 1u64)))
+        byte_encode_poly12(s_hat[i], mut Vec.slice_mut<u8>(mut dk_pke, 384u64 * i, 384u64 * (i + 1u64)))
+    }
+    for k in 0..32u64 { ek[1152u64 + k] = rho[k] }
+    std.mem.volatile_zero(mut sigma)
+    (move ek, move dk_pke)
+}
+
+priv fn kpke_encrypt_with_decoded(t_hat: [[i16; 256]; 3], rho: [u8; 32], m: [u8; 32], r: [u8; 32]) -> Vec<u8> {
+    let y_hat: [[i16; 256]; 3] = [[0i16; 256]; 3]
+    let e1: [[i16; 256]; 3] = [[0i16; 256]; 3]
+    let n: u8 = 0u8
+    for i in 0..3u64 {
+        let p = sample_poly_cbd2(r, n)
+        ntt(mut p)
+        y_hat[i] = p
+        n += 1u8
+    }
+    for i in 0..3u64 {
+        e1[i] = sample_poly_cbd2(r, n)
+        n += 1u8
+    }
+    let e2 = sample_poly_cbd2(r, n)
+
+    let u: [[i16; 256]; 3] = [[0i16; 256]; 3]
+    for i in 0..3u64 {
+        let acc: [i16; 256] = [0i16; 256]
+        for j in 0..3u64 {
+            let a = sample_ntt(rho, i.to_u8(), j.to_u8())
+            let prod = multiply_ntts(a, y_hat[j])
+            acc = poly_add(acc, prod)
+        }
+        inv_ntt(mut acc)
+        u[i] = poly_add(acc, e1[i])
+    }
+
+    let m_bits = byte_decode(1u64, m)
+    let mu: [i16; 256] = [0i16; 256]
+    for i in 0..256u64 { mu[i] = decompress(1u64, m_bits[i]) }
+
+    let v: [i16; 256] = [0i16; 256]
+    for i in 0..3u64 {
+        let prod = multiply_ntts(t_hat[i], y_hat[i])
+        v = poly_add(v, prod)
+    }
+    inv_ntt(mut v)
+    v = poly_add(v, e2)
+    v = poly_add(v, mu)
+
+    let ct: Vec<u8> = Vec.filled(1088u64, 0u8)
+    for i in 0..3u64 {
+        let compressed: [u16; 256] = [0u16; 256]
+        for idx in 0..256u64 { compressed[idx] = compress(10u64, u[i][idx]) }
+        byte_encode(10u64, compressed, mut Vec.slice_mut<u8>(mut ct, 320u64 * i, 320u64 * (i + 1u64)))
+    }
+    let v_compressed: [u16; 256] = [0u16; 256]
+    for idx in 0..256u64 { v_compressed[idx] = compress(4u64, v[idx]) }
+    byte_encode(4u64, v_compressed, mut Vec.slice_mut<u8>(mut ct, 960u64, 1088u64))
+    move ct
+}
+
+priv fn kpke_decrypt(dk_pke: [u8], ct: [u8]) -> [u8; 32] {
+    let u: [[i16; 256]; 3] = [[0i16; 256]; 3]
+    for i in 0..3u64 {
+        let raw = byte_decode(10u64, ct[320u64 * i..320u64 * (i + 1u64)])
+        let p: [i16; 256] = [0i16; 256]
+        for idx in 0..256u64 { p[idx] = decompress(10u64, raw[idx]) }
+        ntt(mut p)
+        u[i] = p
+    }
+    let v_raw = byte_decode(4u64, ct[960u64..1088u64])
+    let v: [i16; 256] = [0i16; 256]
+    for idx in 0..256u64 { v[idx] = decompress(4u64, v_raw[idx]) }
+    let inner: [i16; 256] = [0i16; 256]
+    for i in 0..3u64 {
+        let s_hat = byte_decode_poly12_checked(dk_pke[384u64 * i..384u64 * (i + 1u64)]) ?? [0i16; 256]
+        let prod = multiply_ntts(s_hat, u[i])
+        // s_hat was validated on keygen; ignore failure fallback is unreachable for valid dk.
+        let acc = poly_add(inner, prod)
+        // assign back
+        for idx in 0..256u64 { inner[idx] = acc[idx] }
+    }
+    inv_ntt(mut inner)
+    let w = poly_sub(v, inner)
+    let m_bits: [u16; 256] = [0u16; 256]
+    for idx in 0..256u64 { m_bits[idx] = compress(1u64, w[idx]) }
+    let m: [u8; 32] = [0u8; 32]
+    byte_encode(1u64, m_bits, mut m)
+    m
+}
+
+pub fn mlkem768_keygen_internal(d: [u8; 32], z: [u8; 32]) -> (Vec<u8>, Vec<u8>) {
+    let (ek, dk_pke) = kpke_keygen(d)
+    let h_ek: [u8; 32] = std.crypto.sha3_256(ek.view_of())
+    let dk: Vec<u8> = Vec.filled(2400u64, 0u8)
+    for i in 0..1152u64 { dk[i] = dk_pke[i] }
+    for i in 0..1184u64 { dk[1152u64 + i] = ek[i] }
+    for i in 0..32u64 { dk[2336u64 + i] = h_ek[i] }
+    for i in 0..32u64 { dk[2368u64 + i] = z[i] }
+    std.mem.volatile_zero(mut h_ek)
+    (move ek, move dk)
+}
+
+pub fn mlkem768_keygen() -> MlKemKeyPair needs { std.sys.Random } fails { PqError } {
+    let dv: Vec<u8> = try { std.sys.Random.bytes(32u64)? } catch { _ => fail PqError.Random }
+    let zv: Vec<u8> = try { std.sys.Random.bytes(32u64)? } catch { _ => fail PqError.Random }
+    let d: [u8; 32] = vec_to_arr32(dv)?
+    let z: [u8; 32] = vec_to_arr32(zv)?
+    let (ek, dk) = mlkem768_keygen_internal(d, z)
+    std.mem.volatile_zero(mut d)
+    std.mem.volatile_zero(mut z)
+    MlKemKeyPair { public_key: move ek, secret_key: move dk }
+}
+
+pub fn mlkem768_encaps_internal(ek: [u8], m: [u8; 32]) -> (Vec<u8>, [u8; 32]) fails { PqError } {
+    if ek.len() != 1184u64 { fail PqError.InvalidLength }
+    let t_hat: [[i16; 256]; 3] = [[0i16; 256]; 3]
+    for i in 0..3u64 {
+        t_hat[i] = byte_decode_poly12_checked(ek[384u64 * i..384u64 * (i + 1u64)])?
+    }
+    let rho: [u8; 32] = sub32(ek, 1152u64)
+    let h_ek: [u8; 32] = std.crypto.sha3_256(ek)
+    let g_in: [u8; 64] = [0u8; 64]
+    for i in 0..32u64 { g_in[i] = m[i] }
+    for i in 0..32u64 { g_in[32u64 + i] = h_ek[i] }
+    let g_out: [u8; 64] = std.crypto.sha3_512(g_in)
+    let k: [u8; 32] = sub32(g_out, 0u64)
+    let r: [u8; 32] = sub32(g_out, 32u64)
+    let ct: Vec<u8> = kpke_encrypt_with_decoded(t_hat, rho, m, r)
+    std.mem.volatile_zero(mut g_in)
+    std.mem.volatile_zero(mut g_out)
+    (move ct, k)
+}
+
+pub fn mlkem768_encaps(ek: [u8]) -> (Vec<u8>, [u8; 32]) needs { std.sys.Random } fails { PqError } {
+    let mv: Vec<u8> = try { std.sys.Random.bytes(32u64)? } catch { _ => fail PqError.Random }
+    let m: [u8; 32] = vec_to_arr32(mv)?
+    let res = mlkem768_encaps_internal(ek, m)?
+    std.mem.volatile_zero(mut m)
+    res
+}
+
+priv fn ct_eq_mask(a: [u8], b: [u8]) -> u8 {
+    if a.len() != b.len() { return 0u8 }
+    let diff: u8 = 0u8
+    for i in 0..a.len() { diff = diff | (a[i] ^ b[i]) }
+    if diff == 0u8 { 0xffu8 } else { 0u8 }
+}
+
+pub fn mlkem768_decaps_internal(ct: [u8], dk: [u8]) -> [u8; 32] fails { PqError } {
+    if ct.len() != 1088u64 { fail PqError.InvalidLength }
+    if dk.len() != 2400u64 { fail PqError.InvalidLength }
+    let dk_pke: [u8] = dk[0..1152]
+    let ek_pke: [u8] = dk[1152..2336]
+    let h: [u8] = dk[2336..2368]
+    let z: [u8] = dk[2368..2400]
+    let computed_h: [u8; 32] = std.crypto.sha3_256(ek_pke)
+    if ct_eq_mask(computed_h, h) != 0xffu8 { fail PqError.InvalidKey }
+    let m_prime: [u8; 32] = kpke_decrypt(dk_pke, ct)
+    let g_in: [u8; 64] = [0u8; 64]
+    for i in 0..32u64 { g_in[i] = m_prime[i] }
+    for i in 0..32u64 { g_in[32u64 + i] = h[i] }
+    let g_out: [u8; 64] = std.crypto.sha3_512(g_in)
+    let k_prime: [u8; 32] = sub32(g_out, 0u64)
+    let r_prime: [u8; 32] = sub32(g_out, 32u64)
+
+    let j_in: Vec<u8> = Vec.filled(1120u64, 0u8)
+    for i in 0..32u64 { j_in[i] = z[i] }
+    for i in 0..1088u64 { j_in[32u64 + i] = ct[i] }
+    let k_bar: Vec<u8> = std.crypto.shake256(j_in.view_of(), 32u64)
+    let t_hat: [[i16; 256]; 3] = [[0i16; 256]; 3]
+    for i in 0..3u64 {
+        t_hat[i] = byte_decode_poly12_checked(ek_pke[384u64 * i..384u64 * (i + 1u64)])?
+    }
+    let rho: [u8; 32] = sub32(ek_pke, 1152u64)
+    let c_prime: Vec<u8> = kpke_encrypt_with_decoded(t_hat, rho, m_prime, r_prime)
+    let mask: u8 = ct_eq_mask(ct, c_prime.view_of())
+    let shared: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        shared[i] = (k_prime[i] & mask) | (k_bar[i] & (mask ^ 0xffu8))
+    }
+    std.mem.volatile_zero(mut m_prime)
+    std.mem.volatile_zero(mut g_in)
+    std.mem.volatile_zero(mut g_out)
+    std.mem.volatile_zero(mut k_prime)
+    std.mem.volatile_zero(mut r_prime)
+    std.mem.volatile_zero(mut j_in)
+    std.mem.volatile_zero(mut k_bar)
+    shared
+}
+
+pub fn mlkem768_decaps(ct: [u8], dk: [u8]) -> [u8; 32] fails { PqError } {
+    mlkem768_decaps_internal(ct, dk)?
+}

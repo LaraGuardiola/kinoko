@@ -1,0 +1,113 @@
+// Shared settings in ~/.kinoko/integrations.json (mode 600, written atomically): the Telegram
+// bot token, its one paired chat and the bridge switches, read again when the hub polls.
+namespace integrations.settings
+
+@derive(std.Json, std.Eq)
+pub struct TelegramSettings {
+    pub token: str,
+    pub bot: str = "",
+    @std.Json(omit_empty: true) pub chat: Option<i64> = .None,
+    @std.Json(omit_empty: true) pub name: Option<str> = .None,
+    pub notify: bool = true,
+    pub prompts: bool = true,
+    pub approvals: bool = true,
+    pub on: bool = true,
+}
+
+@derive(std.Json, std.Eq)
+pub struct Integrations {
+    @std.Json(omit_empty: true) pub telegram: Option<TelegramSettings> = .None,
+}
+
+pub fn empty_integrations() -> Integrations {
+    Integrations { telegram: .None }
+}
+
+pub fn integrations_file(home: str) -> str {
+    std.path.join(std.path.join(home, ".kinoko"), "integrations.json")
+}
+
+/// The panel's [Capabilities] line: each integration set up, and when it does not run, why.
+pub fn integrations_summary(all: Integrations) -> str {
+    match all.telegram {
+        .None => "",
+        .Some(t) => match t.chat {
+            .None => "telegram (not paired)",
+            .Some(_) => if t.on { "telegram" } else { "telegram (off)" },
+        },
+    }
+}
+
+/// Reads integrations.json tolerantly: a missing/broken file, no token or a wrong field type is
+/// not set up; absent boolean switches mean on, and every switch is true unless exactly false.
+pub fn read_integrations(home: str) -> Integrations needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(integrations_file(home)) ?? ""
+    if text.len() == 0 { return empty_integrations() }
+    let root: std.json.Value = core.jsonx.parse_opt(text) ?? return empty_integrations()
+    let tg: std.json.Value = core.jsonx.object_get(root, "telegram") ?? return empty_integrations()
+    let token: str = core.jsonx.object_get_str(tg, "token") ?? ""
+    if token.len() == 0 { return empty_integrations() }
+    let bot: str = core.jsonx.object_get_str(tg, "bot") ?? ""
+    let chat: Option<i64> = core.jsonx.object_get_i64(tg, "chat")
+    let name: Option<str> = core.jsonx.object_get_str(tg, "name")
+    let notify: bool = !(core.jsonx.object_get_bool(tg, "notify") == Option.Some(false))
+    let prompts: bool = !(core.jsonx.object_get_bool(tg, "prompts") == Option.Some(false))
+    let approvals: bool = !(core.jsonx.object_get_bool(tg, "approvals") == Option.Some(false))
+    let on: bool = !(core.jsonx.object_get_bool(tg, "on") == Option.Some(false))
+    Integrations {
+        telegram: .Some(TelegramSettings { token, bot, chat, name, notify, prompts, approvals, on }),
+    }
+}
+
+priv fn ensure_private_dir(dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    let parent: str = std.path.parent(dir) ?? ""
+    if parent.len() > 0 && !std.sys.Fs.exists(parent)? {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    try {
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .Exists => (),
+            _ => fail std.sys.io(kind, dir),
+        },
+    }
+}
+
+/// Written beside and renamed, mode 600: a crash never leaves half a token.
+pub fn write_integrations(home: str, all: Integrations) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir: str = std.path.join(home, ".kinoko")
+    ensure_private_dir(dir)?
+    let path: str = integrations_file(home)
+    let body: str = std.json.encode_pretty<Integrations>(all)
+    body.push("\n")
+    let f: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 384u32)?
+    let bytes: [u8] = body
+    let wrote: Result<(), std.sys.IoError> = try {
+        let _ = f.write_all(bytes)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    match wrote {
+        .Ok(_) => (),
+        .Err(err) => {
+            f.abort()
+            fail err
+        },
+    }
+    f.commit()?
+}
+
+/// Changes Telegram's settings (`None` forgets them: Disconnect), writes the file and returns the
+/// new value.
+pub fn set_telegram(
+    home: str,
+    change: (Option<TelegramSettings>) -> Option<TelegramSettings> from {},
+) -> Option<TelegramSettings> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Integrations = read_integrations(home)
+    let next: Option<TelegramSettings> = change(all.telegram.clone())
+    write_integrations(home, Integrations { telegram: next.clone() })?
+    next
+}

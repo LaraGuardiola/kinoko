@@ -1,0 +1,24 @@
+namespace kinoko_db
+
+test "hybrid memory search fuses FTS5 and packed-vector cosine ranking" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        provide { sql.sqlite.Memory } {
+            apply_schema(1_700_000_000_000)?
+            let v1: Vec<f32> = Vec.filled(64u64, 0.0f32)
+            v1[0u64] = 1.0f32
+            let v2: Vec<f32> = Vec.filled(64u64, 0.0f32)
+            v2[1u64] = 1.0f32
+            let _ = memory_save(MemoryInput { id: "lexical", kind: "fact", title: "Rust", content: "helix editor keybindings", vec: .Some(pack_f32_vec(v1)) }, 10i64)?
+            let _ = memory_save(MemoryInput { id: "vector", kind: "fact", title: "Bread", content: "sourdough starter", vec: .Some(pack_f32_vec(v2)) }, 11i64)?
+            let fts_hits = memory_search("helix", SearchMemoriesOptions { limit: 5i64 })?
+            assert fts_hits.len() >= 1u64
+            assert fts_hits[0u64].memory.id == "lexical"
+            let qv: Vec<f32> = Vec.filled(64u64, 0.0f32)
+            qv[1u64] = 1.0f32
+            let vec_hits = memory_search("zzzz-nomatch", SearchMemoriesOptions { limit: 5i64, query_vec: .Some(pack_f32_vec(qv)) })?
+            assert vec_hits.len() >= 1u64
+            assert vec_hits[0u64].memory.id == "vector"
+            assert vec_hits[0u64].cosine_similarity is .Some(_)
+        }
+    }
+}

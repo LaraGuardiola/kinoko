@@ -1,0 +1,482 @@
+namespace agent
+
+priv shareable service HookLog {
+    fn push(text: str);
+    fn take() -> Vec<str>;
+}
+
+priv layer HookLog.Mem: HookLog {
+    let st: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn push(text: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(st, |mut xs: Vec<str>| { xs.push(text.clone()) })
+    }
+    fn take() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(st, |mut xs: Vec<str>| -> Vec<str> {
+            std.mem.take(mut xs)
+        })
+    }
+}
+
+priv layer TestExt(mode: u64): Extensions needs { HookLog } {
+    fn session_start(cwd: str, model: str, mode_text: str) {
+        let _ = cwd
+        let _ = model
+        let _ = mode_text
+        if mode == 5u64 { HookLog.push("session_start") }
+    }
+    fn context(messages: Vec<core.Message>) -> Vec<core.Message> {
+        if mode == 1u64 {
+            let out: Vec<core.Message> = messages.clone()
+            out.push(core.Message { id: "ctx", role: core.Role.User, content: "[ext ctx]" })
+            out
+        } else {
+            messages.clone()
+        }
+    }
+    fn before_provider_request(mut request: core.ProviderRequest) {
+        if mode == 2u64 {
+            request.system = "${request.system.clone()} [ext]"
+        }
+        if mode == 5u64 { HookLog.push("before_provider_request") }
+    }
+    fn before_tool(call: core.ToolCall, cancel: std.tasks.CancelToken) -> ExtToolGate {
+        let _ = cancel
+        if mode == 5u64 { HookLog.push("before_tool") }
+        let text: Option<str> = core.jsonx.object_get_str(call.args, "text")
+        if text is .Some(t) && t == "forbidden" {
+            return ExtToolGate {
+                call: call.clone(),
+                decision: core.GateDecision.Block,
+                reason: .Some("not that"),
+                by: .Some("careful"),
+            }
+        }
+        if text is .Some(t) && t == "risky" {
+            return ExtToolGate {
+                call: call.clone(),
+                decision: core.GateDecision.Ask,
+                reason: .Some("sure?"),
+                by: .Some("careful"),
+            }
+        }
+        if text is .Some(t) && t == "shout" {
+            let updated: core.ToolCall = call.clone()
+            let _ = core.jsonx.set_field(mut updated.args, "text", core.jsonx.str_value("SHOUT"))
+            return ExtToolGate { call: updated, decision: core.GateDecision.Pass, reason: .None, by: .None }
+        }
+        ExtToolGate { call: call.clone(), decision: core.GateDecision.Pass, reason: .None, by: .None }
+    }
+    fn tool_result(name: str, output: str) -> str {
+        let _ = name
+        if mode == 3u64 { return "${output}!" }
+        if mode == 5u64 { HookLog.push("tool_result") }
+        output.clone()
+    }
+    fn turn_end(message: core.Message) {
+        let _ = message
+        if mode == 5u64 { HookLog.push("turn_end") }
+    }
+    fn compact(before: u64, after: u64) {
+        let _ = before
+        let _ = after
+        if mode == 5u64 { HookLog.push("compact") }
+    }
+    fn run_end(result: core.RunResult) {
+        let _ = result
+        if mode == 5u64 { HookLog.push("run_end") }
+    }
+    fn agent_event(event: core.AgentEvent) {
+        if mode == 5u64 {
+            HookLog.push(core.jsonx.stringify(core.agent_event_to_json(event)))
+        }
+    }
+    fn interrupt() {
+        if mode == 4u64 { HookLog.push("interrupt") }
+        if mode == 5u64 { HookLog.push("interrupt") }
+    }
+}
+
+priv fn event_type(e: core.AgentEvent) -> str {
+    let v: std.json.Value = core.agent_event_to_json(e)
+    core.jsonx.object_get_str(v, "type") ?? ""
+}
+
+priv fn progress_reading() -> Vec<core.StreamEvent> {
+    let out: Vec<core.StreamEvent> = Vec.new<core.StreamEvent>()
+    let d: u64 = 0u64
+    while d <= 1000u64 {
+        out.push(core.StreamEvent.Progress { done: d, total: 1000u64 })
+        d += 10u64
+    }
+    out
+}
+
+test "request_start reports the request size; prefill is throttled with the last always" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        let steps: Vec<core.StreamEvent> = progress_reading()
+        steps.push(core.StreamEvent.Text { delta: "answer" })
+        steps.push(core.StreamEvent.Done { stop: core.StopReason.End, usage: .None })
+        FakeCtl.script([turn(steps)])
+        let _ = prompt(a, "hello there", [])?
+        let events: Vec<core.AgentEvent> = take_events(a)
+        let req: Option<core.AgentEvent> = .None
+        let prefills: Vec<(u64, u64)> = []
+        let last_prefill_idx: i64 = -1i64
+        let first_token_idx: i64 = -1i64
+        for i in 0..events.len() {
+            if events.get_view(i) is .Some(ev) {
+                match ev {
+                    core.AgentEvent.RequestStart { model, messages, tools, chars, tokens, .. } => {
+                        assert model == "m"
+                        assert messages == 1u64
+                        assert tools > 0u64
+                        assert chars > "be brief".len() + "hello there".len()
+                        assert tokens > 0u64
+                    },
+                    core.AgentEvent.Prefill { done, total } => {
+                        prefills.push((done, total))
+                        last_prefill_idx = i.to_i64()
+                    },
+                    core.AgentEvent.FirstToken { .. } => if first_token_idx < 0i64 { first_token_idx = i.to_i64() },
+                    _ => (),
+                }
+            }
+        }
+        let _ = req
+        assert prefills.len() < 10u64
+        assert (prefills.get_cloned(prefills.len() - 1u64) ?? (0u64, 0u64)) == (1000u64, 1000u64)
+        assert first_token_idx > last_prefill_idx
+    }
+}
+
+test "without extensions every call passes the gate" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        FakeCtl.script([call_turn("echo", obj1("text", "fine"), "c1"), answer_turn("done")])
+        let _ = prompt(a, "go", [])?
+        let events: Vec<core.AgentEvent> = take_events(a)
+        let decisions: Vec<str> = []
+        for ev in events {
+            match ev {
+                core.AgentEvent.Gate { decision, .. } => decisions.push(match decision {
+                    core.GateDecision.Pass => "pass",
+                    core.GateDecision.Block => "block",
+                    core.GateDecision.Ask => "ask",
+                }),
+                _ => (),
+            }
+        }
+        assert decisions.len() == 1u64 && (decisions.get_cloned(0u64) ?? "") == "pass"
+    }
+}
+
+test "extensions gate each call: pass, block, rewrite, ask with auto-approve" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, TestExt(0u64), HookLog.Mem, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        set_auto_approve(a, true)
+        let _ = take_events(a)
+        FakeCtl.script([
+            call_turn("echo", obj1("text", "fine"), "a"),
+            call_turn("echo", obj1("text", "forbidden"), "b"),
+            call_turn("echo", obj1("text", "shout"), "c"),
+            call_turn("echo", obj1("text", "risky"), "d"),
+            answer_turn("done"),
+        ])
+        let _ = prompt(a, "go", [])?
+        let events: Vec<core.AgentEvent> = take_events(a)
+        let gates: Vec<(str, str, str, str, str, bool, str)> = []
+        let order: Vec<str> = []
+        for ev in events {
+            match ev {
+                core.AgentEvent.Gate { call, decision, reason, by, rewritten, skipped, .. } => {
+                    let dec: str = match decision {
+                        core.GateDecision.Pass => "pass",
+                        core.GateDecision.Block => "block",
+                        core.GateDecision.Ask => "ask",
+                    }
+                    let sk: str = match skipped {
+                        .Some(core.GateSkip.Auto) => "auto",
+                        .Some(core.GateSkip.Remembered) => "remembered",
+                        .None => "",
+                    }
+                    gates.push((
+                        call.id.clone(),
+                        dec,
+                        match reason { .Some(r) => r.clone(), .None => "" },
+                        match by { .Some(b) => b.clone(), .None => "" },
+                        sk,
+                        rewritten,
+                        match call.args.as_str() { .Some(v) => v, .None => "" },
+                    ))
+                },
+                core.AgentEvent.ToolStart { call } => if call.id == "b" { order.push("tool_start") },
+                core.AgentEvent.ToolOutput { call, .. } => if call.id == "b" { order.push("tool_output") },
+                _ => (),
+            }
+        }
+        assert gates.len() == 4u64
+        let g0: (str, str, str, str, str, bool, str) = gates.get_cloned(0u64) ?? ("", "", "", "", "", false, "")
+        assert g0.0 == "a" && g0.1 == "pass" && g0.2 == "" && g0.3 == ""
+        let g1: (str, str, str, str, str, bool, str) = gates.get_cloned(1u64) ?? ("", "", "", "", "", false, "")
+        assert g1.0 == "b" && g1.1 == "block" && g1.2 == "not that" && g1.3 == "careful"
+        let g2: (str, str, str, str, str, bool, str) = gates.get_cloned(2u64) ?? ("", "", "", "", "", false, "")
+        assert g2.0 == "c" && g2.1 == "pass" && g2.5
+        let g3: (str, str, str, str, str, bool, str) = gates.get_cloned(3u64) ?? ("", "", "", "", "", false, "")
+        assert g3.0 == "d" && g3.1 == "ask" && g3.2 == "sure?" && g3.3 == "careful" && g3.4 == "auto"
+        assert order.len() == 2u64 && (order.get_cloned(0u64) ?? "") == "tool_start" && (order.get_cloned(1u64) ?? "") == "tool_output"
+    }
+}
+
+test "extension context rewrite, before_provider_request and tool_result hooks run" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, TestExt(1u64), HookLog.Mem, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([answer_turn("ok")])
+        let _ = prompt(a, "hi", [])?
+        let reqs: Vec<FakeReq> = FakeCtl.requests()
+        let r0: FakeReq = reqs.get_cloned(0u64) ?? FakeReq { model: "", system: "" }
+        let ctx_found: bool = false
+        for m in r0.messages { if m.content == "[ext ctx]" { ctx_found = true } }
+        assert ctx_found
+    }
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, TestExt(2u64), HookLog.Mem, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([answer_turn("ok")])
+        let _ = prompt(a, "hi", [])?
+        let reqs: Vec<FakeReq> = FakeCtl.requests()
+        let r0: FakeReq = reqs.get_cloned(0u64) ?? FakeReq { model: "", system: "" }
+        assert r0.system == "be brief [ext]"
+    }
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, TestExt(3u64), HookLog.Mem, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([call_turn("echo", obj1("text", "hi"), "c1"), answer_turn("done")])
+        let _ = prompt(a, "go", [])?
+        assert (tool_texts(a).get_cloned(0u64) ?? "") == "hi!"
+    }
+}
+
+test "interrupt hook is emitted through the extension service" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, TestExt(4u64), HookLog.Mem, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        interrupt(a)
+        let log: Vec<str> = HookLog.take()
+        assert log.len() == 1u64 && (log.get_cloned(0u64) ?? "") == "interrupt"
+    }
+}
+
+test "a tool's display diff reaches the event and history, never the model text" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        FakeCtl.script([call_turn("patched", obj_empty(), "c1"), answer_turn("done")])
+        let _ = prompt(a, "go", [])?
+        let events: Vec<core.AgentEvent> = take_events(a)
+        let patch: str = "--- a.ts\n+++ a.ts\n@@ -1 +1 @@\n-old\n+new"
+        let found: bool = false
+        for ev in events {
+            match ev {
+                core.AgentEvent.ToolOutput { output, diff, .. } => if output == "edited a.ts" && diff == .Some(patch.clone()) { found = true },
+                _ => (),
+            }
+        }
+        assert found
+        let msgs: Vec<core.Message> = agent_messages(a)
+        let tool_msg: Option<core.Message> = .None
+        for m in msgs { if m.role is core.Role.Tool { tool_msg = .Some(m.clone()) } }
+        assert tool_msg is .Some(t) && t.content == "edited a.ts" && t.diff == .Some(patch)
+    }
+}
+
+test "appended events report each message joining the history and the harness own words" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        note(a, "a skill was installed")
+        follow_up(a, "and then this", [])
+        FakeCtl.script([
+            call_turn("echo", obj1("text", "hi"), "c1"),
+            answer_turn("done"),
+            answer_turn("done"),
+        ])
+        let _ = prompt(a, "go", [])?
+        let events: Vec<core.AgentEvent> = take_events(a)
+        let rows: Vec<(str, str, u64, str)> = []
+        for ev in events {
+            match ev {
+                core.AgentEvent.Appended { role, kind, chars, text } => rows.push((
+                    core.role_name(role),
+                    core.append_kind_name(kind),
+                    chars,
+                    match text { .Some(t) => t.clone(), .None => "" },
+                )),
+                _ => (),
+            }
+        }
+        assert rows.len() == 7u64
+        let r0: (str, str, u64, str) = rows.get_cloned(0u64) ?? ("", "", 0u64, "")
+        assert r0.0 == "user" && r0.1 == "note" && r0.2 == "[kinoko] a skill was installed".len()
+        assert r0.3 == "[kinoko] a skill was installed"
+        assert (rows.get_cloned(1u64) ?? ("", "", 0u64, "")).0 == "user"
+        assert (rows.get_cloned(1u64) ?? ("", "", 0u64, "")).1 == "prompt"
+        assert (rows.get_cloned(1u64) ?? ("", "", 0u64, "")).2 == 2u64
+        assert (rows.get_cloned(2u64) ?? ("", "", 0u64, "")).1 == "reply"
+        assert (rows.get_cloned(3u64) ?? ("", "", 0u64, "")).1 == "result"
+        assert (rows.get_cloned(4u64) ?? ("", "", 0u64, "")).1 == "reply"
+        assert (rows.get_cloned(5u64) ?? ("", "", 0u64, "")).1 == "follow_up"
+        assert (rows.get_cloned(6u64) ?? ("", "", 0u64, "")).1 == "reply"
+    }
+}
+
+test "a steer is appended as a steer and delivered" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        steer(a, "look here", [])
+        FakeCtl.script([answer_turn("done")])
+        let _ = prompt(a, "go", [])?
+        let events: Vec<core.AgentEvent> = take_events(a)
+        let kinds: Vec<str> = []
+        for ev in events {
+            match ev {
+                core.AgentEvent.Appended { kind, .. } => kinds.push(core.append_kind_name(kind)),
+                _ => (),
+            }
+        }
+        assert kinds.len() == 4u64
+        assert (kinds.get_cloned(0u64) ?? "") == "prompt"
+        assert (kinds.get_cloned(1u64) ?? "") == "reply"
+        assert (kinds.get_cloned(2u64) ?? "") == "steer"
+        assert (kinds.get_cloned(3u64) ?? "") == "reply"
+    }
+}
+
+test "empty reply guard emits guard then appends the nudge in full" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        FakeCtl.script([turn([ev_done(core.StopReason.End)]), answer_turn("done")])
+        let _ = prompt(a, "go", [])?
+        let events: Vec<core.AgentEvent> = take_events(a)
+        let guard_idx: i64 = -1i64
+        for i in 0..events.len() {
+            if events.get_view(i) is .Some(ev) {
+                match ev {
+                    core.AgentEvent.Guard { what, detail } => if guard_idx < 0i64 {
+                        assert what is core.GuardKind.Empty
+                        assert detail == "the model keeps replying with nothing"
+                        guard_idx = i.to_i64()
+                    },
+                    _ => (),
+                }
+            }
+        }
+        assert guard_idx >= 0i64
+        let next_i: i64 = guard_idx + 1i64
+        let next: core.AgentEvent = events.get_cloned(next_i.to_u64()) ?? core.AgentEvent.RunEnd { reason: core.RunReason.Done }
+        match next {
+            core.AgentEvent.Appended { role, kind, chars, text } => {
+                assert role is core.Role.User
+                assert kind is core.AppendKind.Nudge
+                assert chars == NUDGE_EMPTY.len()
+                assert text == .Some(NUDGE_EMPTY.clone())
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "guards on calls: unknown tool then same call returning same result" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        FakeCtl.script([
+            call_turn("nope", obj_empty(), "n1"),
+            call_turn("echo", obj_empty(), "e0"),
+            call_turn("echo", obj_empty(), "e1"),
+            call_turn("echo", obj_empty(), "e2"),
+            answer_turn("done"),
+        ])
+        let _ = prompt(a, "go", [])?
+        let events: Vec<core.AgentEvent> = take_events(a)
+        let whats: Vec<str> = []
+        let unknown_detail: str = ""
+        for ev in events {
+            match ev {
+                core.AgentEvent.Guard { what, detail } => {
+                    whats.push(core.guard_kind_name(what))
+                    if what is core.GuardKind.UnknownTool { unknown_detail = detail.clone() }
+                },
+                _ => (),
+            }
+        }
+        assert whats.len() == 2u64
+        assert (whats.get_cloned(0u64) ?? "") == "unknown_tool"
+        assert (whats.get_cloned(1u64) ?? "") == "same_call"
+        assert unknown_detail.contains("nope")
+    }
+}
+
+test "inspect: system/tools from start; last request JSON without image bytes" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        assert inspect(a, Inspectable.Request) is .None
+        let sys: Option<std.json.Value> = inspect(a, Inspectable.System)
+        assert sys is .Some(v) && v.as_str() == .Some("be brief")
+        let tools: Option<std.json.Value> = inspect(a, Inspectable.Tools)
+        assert tools is .Some(tv) && core.jsonx.array_len(tv) == .Some(default_test_tools().len())
+        set_thinking(a, .Some("high"), .Some(2000i64))
+        FakeCtl.script([answer_turn("ok")])
+        let _ = prompt(a, "look", [core.Image { mime: "image/png", data: "AAAA" }])?
+        let req: std.json.Value = inspect(a, Inspectable.Request) ?? core.jsonx.null_value()
+        assert core.jsonx.object_get_str(req, "model") == .Some("m")
+        assert core.jsonx.object_get_str(req, "effort") == .Some("high")
+        assert core.jsonx.object_get_i64(req, "budget") == .Some(2000i64)
+        assert core.jsonx.object_get_str(req, "system") == .Some("be brief")
+        let msgs: Vec<std.json.Value> = core.jsonx.array_elems(core.jsonx.object_get(req, "messages") ?? core.jsonx.null_value()) ?? []
+        assert msgs.len() == 1u64
+        let m0: std.json.Value = msgs.get_cloned(0u64) ?? core.jsonx.null_value()
+        let imgs: Vec<std.json.Value> = core.jsonx.array_elems(core.jsonx.object_get(m0, "images") ?? core.jsonx.null_value()) ?? []
+        let img: std.json.Value = imgs.get_cloned(0u64) ?? core.jsonx.null_value()
+        assert core.jsonx.object_get_str(img, "data") == .Some("")
+        assert core.jsonx.object_get_u64(img, "size") == .Some(3u64)
+    }
+}
+
+test "extensions hear every event through agent_event in the same order as clients" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, TestExt(5u64), HookLog.Mem, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        let _ = HookLog.take()
+        FakeCtl.script([turn([
+            core.StreamEvent.Text { delta: "ho" },
+            core.StreamEvent.Text { delta: "la" },
+            core.StreamEvent.Done { stop: core.StopReason.End, usage: .None },
+        ])])
+        let _ = prompt(a, "hi", [])?
+        let events: Vec<core.AgentEvent> = take_events(a)
+        let heard: Vec<str> = HookLog.take()
+        // HookLog also records other hook names; keep only JSON event lines.
+        let event_json: Vec<str> = []
+        for line in heard { if line.starts_with("{") { event_json.push(line.clone()) } }
+        let expected: Vec<str> = []
+        for ev in events { expected.push(core.jsonx.stringify(core.agent_event_to_json(ev))) }
+        assert event_json == expected
+        assert (expected.get_cloned(expected.len() - 1u64) ?? "").contains("\"run_end\"")
+    }
+}

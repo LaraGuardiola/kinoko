@@ -1,0 +1,340 @@
+/// Markdown tables drawn as box grids, with column shrinking and wrapped cells.
+namespace render
+
+const BORDER: str = "\x1b[38;2;92;98;124m"
+const HEAD: str = "\x1b[1m\x1b[38;2;238;222;186m"
+
+@derive(Copy)
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+priv fn has_char(s: str, ch: u8) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == ch {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Cells of one pipe-table row, trimming cells and unescaping `\|`.
+pub fn cells_of(line: str) -> Vec<str> {
+    let body: str = std.text.trim(line)
+    let start: u64 = if body.len() > 0u64 && body.byte(0u64) == '|' { 1u64 } else { 0u64 }
+    let end: u64 = body.len()
+    if end > start && body.byte(end - 1u64) == '|' {
+        if end < 2u64 || body.byte(end - 2u64) != '\\' {
+            end -= 1u64
+        }
+    }
+    let cells: Vec<str> = Vec.new<str>()
+    let cur: str = ""
+    let i: u64 = start
+    while i < end {
+        let b: u8 = body.byte(i)
+        if b == '\\' && i + 1u64 < end && body.byte(i + 1u64) == '|' {
+            cur.push("|")
+            i += 2u64
+            continue
+        }
+        if b == '|' {
+            cells.push(std.text.trim(cur).clone())
+            cur = ""
+            i += 1u64
+            continue
+        }
+        let cl: std.text.Cluster = std.text.cluster_at(body, i)
+        let next: u64 = if cl.end > i { cl.end } else { i + 1u64 }
+        cur.push(body[i..next].clone())
+        i = next
+    }
+    cells.push(std.text.trim(cur).clone())
+    cells
+}
+
+priv fn is_separator(line: str, want_pipe: bool) -> bool {
+    let t: str = std.text.trim(line)
+    if t.len() == 0u64 {
+        return false
+    }
+    if want_pipe && !has_char(t, '|') {
+        return false
+    }
+    let cells: Vec<str> = cells_of(t)
+    if cells.len() == 0u64 {
+        return false
+    }
+    let dashes: u64 = 0u64
+    for cell in cells {
+        if cell.len() == 0u64 {
+            return false
+        }
+        let first: u8 = cell.byte(0u64)
+        let last: u8 = cell.byte(cell.len() - 1u64)
+        let core_start: u64 = if first == ':' { 1u64 } else { 0u64 }
+        let core_end: u64 = if last == ':' && cell.len() > core_start { cell.len() - 1u64 } else { cell.len() }
+        if core_end <= core_start {
+            return false
+        }
+        let k: u64 = core_start
+        while k < core_end {
+            let b: u8 = cell.byte(k)
+            if b != '-' {
+                return false
+            }
+            dashes += 1u64
+            k += 1u64
+        }
+    }
+    dashes > 0u64
+}
+
+/// Whether `lines[i]` starts a header + separator markdown table.
+pub fn is_table_start(lines: [str], i: u64) -> bool {
+    if i + 1u64 >= lines.len() {
+        return false
+    }
+    let head: str = lines[i]
+    let sep: str = lines[i + 1u64]
+    has_char(head, '|') && is_separator(sep, true)
+}
+
+priv fn align_of(spec: str, c: u64) -> Align {
+    let cells: Vec<str> = cells_of(spec)
+    if c >= cells.len() {
+        return .Left
+    }
+    let cell: str = cells[c]
+    if cell.len() == 0u64 {
+        return .Left
+    }
+    let left: bool = cell.byte(0u64) == ':'
+    let right: bool = cell.byte(cell.len() - 1u64) == ':'
+    if left && right {
+        return .Center
+    }
+    if right {
+        return .Right
+    }
+    .Left
+}
+
+priv fn pad_cell(text: str, width: u64, how: Align) -> str {
+    let w: u64 = visible_length(text)
+    let gap: u64 = if width > w { width - w } else { 0u64 }
+    if how is .Right {
+        let out: str = " ".repeat(gap)
+        out.push(text)
+        return out
+    }
+    if how is .Center {
+        let l: u64 = gap / 2u64
+        let out: str = " ".repeat(l)
+        out.push(text)
+        out.push(" ".repeat(gap - l))
+        return out
+    }
+    let out: str = text.clone()
+    out.push(" ".repeat(gap))
+    out
+}
+
+priv fn paint_border(text: str, color: bool) -> str {
+    if color {
+        let out: str = BORDER.clone()
+        out.push(text)
+        out.push(RESET)
+        return out
+    }
+    text.clone()
+}
+
+priv fn pad_row(cells: Vec<str>, columns: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for c in 0..columns {
+        if c < cells.len() {
+            out.push(cells[c].clone())
+        } else {
+            out.push("")
+        }
+    }
+    out
+}
+
+priv fn rule(left: str, mid: str, right: str, widths: Vec<u64>, color: bool) -> str {
+    let out: str = left.clone()
+    for c in 0..widths.len() {
+        if c > 0u64 {
+            out.push(mid)
+        }
+        out.push(std.text.repeat("─", widths[c] + 2u64))
+    }
+    out.push(right)
+    paint_border(out, color)
+}
+
+priv fn table_no_hook(lang: str, source: str, width: u64) -> Option<Vec<str>> {
+    .None
+}
+
+priv fn table_layout(rows: [str], width: u64, color: bool, grid: Vec<Vec<str>>, columns: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let widths: Vec<u64> = Vec.new<u64>()
+    for c in 0..columns {
+        let w: u64 = 1u64
+        for r in 0..grid.len() {
+            let cw: u64 = visible_length(grid[r][c])
+            if cw > w {
+                w = cw
+            }
+        }
+        widths.push(w)
+    }
+    let min_room: u64 = columns * 3u64
+    let overhead: u64 = 3u64 * columns + 1u64
+    let layout_room: u64 = if width > overhead { width - overhead } else { 0u64 }
+    let room: u64 = if layout_room > min_room { layout_room } else { min_room }
+    loop {
+        let sum: u64 = 0u64
+        for c in 0..columns {
+            sum += widths[c]
+        }
+        if sum <= room {
+            break
+        }
+        let widest: u64 = 0u64
+        for c in 1..columns {
+            if widths[c] > widths[widest] {
+                widest = c
+            }
+        }
+        if widths[widest] <= 3u64 {
+            break
+        }
+        widths[widest] -= 1u64
+    }
+    out.push(rule("┌", "┬", "┐", widths, color))
+    for r in 0..grid.len() {
+        let wrapped: Vec<Vec<str>> = Vec.new<Vec<str>>()
+        let height: u64 = 1u64
+        for c in 0..columns {
+            let cell: str = grid[r][c]
+            let lines: Vec<str> = wrap_words(cell, widths[c], "")
+            if lines.len() > height {
+                height = lines.len()
+            }
+            wrapped.push(lines)
+        }
+        for line in 0..height {
+            let row: str = paint_border("│", color)
+            for c in 0..columns {
+                let raw_text: str = if line < wrapped[c].len() { wrapped[c][line].clone() } else { "" }
+                let text: str = if r == 0u64 && color {
+                    let head_style: str = HEAD.clone()
+                    head_style.push(std.text.replace(raw_text, RESET, "$RESET$HEAD"))
+                    head_style.push(RESET)
+                    head_style
+                } else {
+                    raw_text.clone()
+                }
+                let how: Align = if r == 0u64 { .Left } else { align_of(rows[1u64], c) }
+                let aligned: str = pad_cell(text, widths[c], how)
+                row.push(" ")
+                row.push(aligned)
+                row.push(" ")
+                row.push(paint_border("│", color))
+            }
+            out.push(row)
+        }
+        if r == 0u64 {
+            out.push(rule("├", "┼", "┤", widths, color))
+        }
+    }
+    out.push(rule("└", "┴", "┘", widths, color))
+    out
+}
+
+/// Renders the table rows with an inline-markdown hook for cell contents.
+pub fn render_table_with(rows: [str], width: u64, color: bool, hook: fn(str, str, u64) -> Option<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if rows.len() < 2u64 {
+        return out
+    }
+    let head: Vec<str> = cells_of(rows[0u64])
+    let body_raw: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    for r in 2..rows.len() {
+        body_raw.push(cells_of(rows[r]))
+    }
+    let columns: u64 = head.len()
+    for r in 0..body_raw.len() {
+        let n: u64 = body_raw[r].len()
+        if n > columns {
+            columns = n
+        }
+    }
+    if columns == 0u64 {
+        return out
+    }
+    let grid: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    let head_cells: Vec<str> = Vec.new<str>()
+    for c in 0..columns {
+        let raw: str = if c < head.len() { head[c].clone() } else { "" }
+        head_cells.push(render_inline_with(raw, "", color, hook))
+    }
+    grid.push(pad_row(head_cells, columns))
+    for r in 0..body_raw.len() {
+        let rendered: Vec<str> = Vec.new<str>()
+        for c in 0..body_raw[r].len() {
+            rendered.push(render_inline_with(body_raw[r][c].clone(), "", color, hook))
+        }
+        grid.push(pad_row(rendered, columns))
+    }
+    table_layout(rows, width, color, grid, columns)
+}
+
+/// Renders the table rows with the service-driven inline hook for cell contents.
+pub fn render_table_hooked(rows: [str], width: u64, color: bool) -> Vec<str> needs { FenceHooks } {
+    let out: Vec<str> = Vec.new<str>()
+    if rows.len() < 2u64 {
+        return out
+    }
+    let head: Vec<str> = cells_of(rows[0u64])
+    let body_raw: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    for r in 2..rows.len() {
+        body_raw.push(cells_of(rows[r]))
+    }
+    let columns: u64 = head.len()
+    for r in 0..body_raw.len() {
+        let n: u64 = body_raw[r].len()
+        if n > columns {
+            columns = n
+        }
+    }
+    if columns == 0u64 {
+        return out
+    }
+    let grid: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    let head_cells: Vec<str> = Vec.new<str>()
+    for c in 0..columns {
+        let raw: str = if c < head.len() { head[c].clone() } else { "" }
+        head_cells.push(render_inline_hooked(raw, "", color))
+    }
+    grid.push(pad_row(head_cells, columns))
+    for r in 0..body_raw.len() {
+        let rendered: Vec<str> = Vec.new<str>()
+        for c in 0..body_raw[r].len() {
+            rendered.push(render_inline_hooked(body_raw[r][c].clone(), "", color))
+        }
+        grid.push(pad_row(rendered, columns))
+    }
+    table_layout(rows, width, color, grid, columns)
+}
+/// Renders the table rows (header, separator, body...) into box-drawn terminal rows.
+pub fn render_table(rows: [str], width: u64, color: bool) -> Vec<str> {
+    render_table_with(rows, width, color, table_no_hook)
+}

@@ -1,0 +1,101 @@
+// Files sent to the Telegram bot: downloaded into ~/.kinoko/telegram/ and handed to the agent as
+// a prompt that names the path. A photo goes as the largest size and also as an image.
+namespace integrations.bridge_files
+
+pub const DOWNLOAD_MAX: u64 = 20u64 * 1024u64 * 1024u64
+
+pub struct FileChoice {
+    pub file: integrations.telegram.TgFile,
+    pub name: str,
+    pub photo: bool,
+}
+
+pub struct Received {
+    pub path: str,
+    pub size: u64,
+    /// A photo: its bytes as an image for the prompt.
+    pub image: Option<core.Image>,
+}
+
+/// The file a message carries, with the name to save it under, or None when it has none.
+pub fn file_of(m: integrations.telegram.TgMessage, now_ms: u64) -> Option<FileChoice> {
+    let stamp: str = integrations.uploads.stamp(now_ms)
+    if m.photo is .Some(photos) && photos.len() > 0 {
+        let photo: integrations.telegram.TgFile = photos[photos.len() - 1].clone()
+        return .Some(FileChoice { file: photo, name: "${stamp}-photo.jpg", photo: true })
+    }
+    let found: Option<integrations.telegram.TgFile> = match m.document.clone() {
+        .Some(f) => .Some(f),
+        .None => match m.video.clone() {
+            .Some(f) => .Some(f),
+            .None => match m.audio.clone() {
+                .Some(f) => .Some(f),
+                .None => m.voice.clone(),
+            },
+        },
+    }
+    let file: integrations.telegram.TgFile = match found {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    let given: str = match file.file_name {
+        .Some(raw) => integrations.uploads.safe_component(raw.clone()),
+        .None => "",
+    }
+    let fallback: str = if m.voice is .Some(_) {
+        "voice.ogg"
+    } else if m.video is .Some(_) {
+        "video.mp4"
+    } else if m.audio is .Some(_) {
+        "audio"
+    } else {
+        "file"
+    }
+    let leaf: str = if given.len() > 0 { given } else { fallback.clone() }
+    .Some(FileChoice { file, name: "${stamp}-${leaf}", photo: false })
+}
+
+/// Downloads the message's file into `dir`, returning a sentence for the user on failure.
+pub fn receive(api: integrations.telegram.Telegram, m: integrations.telegram.TgMessage, dir: str, now_ms: u64, total_ms: u64 = 30_000u64) -> Result<Received, str>
+    needs { http.Client, std.sys.Fs } {
+    let found: FileChoice = match file_of(m, now_ms) {
+        .Some(f) => f,
+        .None => return .Err("no file in that message"),
+    }
+    let size: u64 = found.file.file_size ?? 0u64
+    if size > DOWNLOAD_MAX {
+        return .Err("${integrations.uploads.size_text(size)} is more than a bot may download from Telegram (20 MB)")
+    }
+    let path: str = try {
+        api.get_file(found.file.file_id.clone(), total_ms)?
+    } catch {
+        err => return .Err(err.message.clone()),
+    }
+    let bytes: Vec<u8> = try {
+        api.download(path, total_ms)?
+    } catch {
+        err => return .Err(err.message.clone()),
+    }
+    try {
+        integrations.uploads.ensure_private_dir(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("could not save the file: ${std.text.show(kind)}"),
+    }
+    let target: str = std.path.join(dir, found.name.clone())
+    try {
+        std.sys.Fs.write(target.clone(), bytes.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("could not save the file: ${std.text.show(kind)}"),
+    }
+    let image: Option<core.Image> = if found.photo {
+        .Some(core.Image { mime: "image/jpeg", data: std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard) })
+    } else {
+        .None
+    }
+    .Ok(Received { path: target, size: bytes.len(), image })
+}
+
+/// The prompt for a received file: the caption, then where the file is.
+pub fn file_prompt(caption: Option<str>, r: Received) -> str {
+    integrations.uploads.file_prompt(caption, r.path, r.size)
+}

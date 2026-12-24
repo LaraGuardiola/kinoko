@@ -1,0 +1,171 @@
+/// Smoke exercise of the store API (also keeps every public surface wired for lint).
+namespace store.demo;
+
+priv fn msg(id: str, role: core.Role, content: str) -> core.Message {
+    core.Message { id: id.clone(), role, content: content.clone() }
+}
+
+pub fn demo_store() -> ()
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, store.session.SessionError, std.json.Bad }
+{
+    let flags: Vec<(str, str)> = [("maxTurns", "42"), ("projectExtensions", "true")]
+    let _ = store.config.defaults("k")
+    let _ = store.config.load_config("/demo", "/demo/proj", flags)
+    let raw: std.json.Value = core.jsonx.parse("{\"model\":\"m\",\"unknown\":1}")?
+    let sanitized: std.json.Value = store.config.sanitize(raw)
+    let _ = store.config.overlay(sanitized, core.jsonx.object())
+    let _ = store.config.read_json_file("/nonexistent")
+    let cfg: core.Config = store.config.config_from_json(raw)
+    let cfg_json: std.json.Value = store.config.config_to_json(cfg)
+    let _ = store.config.apply_patch(cfg, store.config.sanitize(cfg_json))
+    let _ = store.config.thinking_label(.Some("low"), .Some(2048))
+    let _ = store.config.resume_model(.None, Vec.new<core.SavedModel>())
+
+    let m: core.SavedModel = core.SavedModel {
+        model: "mm", base_url: "http://local", api_key: "k",
+        provider: .None, context_window: .Some(4096u64), label: .Some("Local"),
+        created: 0i64, rotated_at: .None,
+    }
+    let _ = store.config.save_model("/demo", m)?
+    let _ = store.config.load_saved_models("/demo")
+    let _ = store.config.remove_model("/demo", m)?
+    let _ = store.config.set_default_model("/demo", m)?
+    let _ = store.config.save_thinking("/demo", "high")?
+    let _ = store.config.load_saved_thinking("/demo")
+    let _ = store.config.write_private_text("/demo/.kinoko/text", "x")?
+    let _ = store.config.append_private_text("/demo/.kinoko/text", "y")?
+    let _ = store.config.write_atomic_private_text("/demo/.kinoko/text2", "z")?
+
+    let _ = store.home.user_home()
+    let _ = store.home.kinoko_dir("/demo")
+    let _ = store.home.kinoko_path("/demo", "x")
+    let _ = store.home.project_kinoko_dir("/demo/proj")
+    let _ = store.home.project_kinoko_path("/demo/proj", "x")
+    let _ = store.home.sessions_dir("/demo")
+    let _ = store.home.config_path("/demo")
+    let _ = store.home.models_path("/demo")
+    let _ = store.home.thinking_path("/demo")
+    let _ = store.home.profiles_path("/demo")
+    let _ = store.home.profile_path("/demo")
+    let _ = store.home.disabled_path("/demo")
+    let _ = store.home.history_path("/demo")
+
+    let _ = store.history.history_path("/demo")
+    let _ = store.history.add_to_prompt_history("/demo", "hello")?
+    let _ = store.history.load_prompt_history("/demo")
+
+    let _ = store.Toggleable.name(store.Toggleable.Extensions)
+    let _ = store.toggleable_from_name("skills")
+    let _ = store.ProfileList.contains(store.ProfileList.All, "x")
+    let _ = store.ProfileList.is_all(store.ProfileList.All)
+    let _ = store.ProfileList.names(store.ProfileList.Names(["x"]))
+
+    let _ = store.disabled.disabled_path("/demo")
+    let _ = store.disabled.read_disabled("/demo")
+    let _ = store.disabled.set_disabled("/demo", store.Toggleable.Extensions, "web", true)?
+    let _ = store.disabled.is_disabled("/demo", store.Toggleable.Skills, "ffmpeg")
+    let d: store.disabled.Disabled = store.disabled.read_disabled("/demo")
+    let _ = d.for_kind(store.Toggleable.Extensions)
+
+    let _ = store.platforms.platforms_of(core.jsonx.str_value("linux, macos"))
+    let _ = store.platforms.platforms_of_text("linux")
+    let _ = store.platforms.runs_here(.Some(["linux"]), "linux")
+    let _ = store.platforms.current_platform()
+    let _ = store.platforms.runs_here_now(.None)
+    let _ = store.platforms.platforms_label(["linux"])
+    let _ = store.platforms.extension_platforms("/demo")
+
+    let _ = store.profiles.builtin_profiles()
+    let _ = store.profiles.read_profiles("/demo")
+    let custom: store.Profile = store.Profile {
+        name: "custom", title: "Custom", description: "user",
+        extensions: store.ProfileList.Names(["web"]),
+        skills: store.ProfileList.All,
+        except: .None, thinking: .Some("low"), approvals: .Some("auto"),
+    }
+    let _ = store.profiles.profile_to_json(custom)
+    let _ = store.profiles.save_profile("/demo", custom)?
+    let _ = store.profiles.current_profile("/demo")
+    let _ = store.profiles.save_current_profile("/demo", "custom")?
+    let _ = store.profiles.active_profile("/demo")
+    let _ = store.profiles.profile_wants(custom, store.Toggleable.Extensions, "web")
+    let entries: Vec<store.profiles.ProfileEntry> = [
+        store.profiles.ProfileEntry { name: "web", here: true, installed: false, enabled: false, shared: false },
+    ]
+    let plan: store.profiles.ProfilePlan = store.profiles.plan_profile(custom, entries, Vec.new<store.profiles.ProfileEntry>())
+    let _ = store.profiles.plan_summary(plan)
+    let _ = store.profiles.apply_profile_note(custom, plan)
+    let _ = store.profiles.apply_profile_data("/demo", custom)?
+
+    let loc: store.session.SessionScope = store.session.SessionScope { home: "/demo", cwd: "/demo/proj", model: "m" }
+    let s: store.session.Session = store.session.Session.create(loc, "s1", 1)?
+    let _ = store.session.Session.id(s)
+    let _ = store.session.Session.path(s)
+    let _ = store.session.Session.is_empty(s)
+    let _ = store.session.Session.append(mut s, msg("m1", core.Role.User, "hi"), .Some(1))?
+    let _ = store.session.Session.append_message(mut s, msg("m2", core.Role.Assistant, "yo"), .Some(2))?
+    let _ = store.session.Session.append_model(mut s, core.SessionModel { model: "m2", base_url: "http://local", context_window: .None })?
+    let _ = store.session.Session.set_model(mut s, core.SessionModel { model: "m2", base_url: "http://local", context_window: .Some(8192u64) })?
+    let _ = store.session.Session.set_head(mut s, "m2")?
+    let _ = store.session.Session.mark_compaction(mut s, msg("sum", core.Role.Assistant, "sum"), "m1")?
+    let _ = store.session.Session.append_compaction(mut s, msg("sum2", core.Role.Assistant, "sum2"), "m2")?
+    let _ = store.session.Session.history(s)
+    let _ = store.session.Session.stored_history(s)
+    let _ = store.session.Session.active_branch(s)
+    let _ = store.session.Session.view(s)
+    let _ = store.session.Session.message_count(s)
+    let _ = store.session.Session.compactions(s)
+    let _ = store.session.Session.compaction_records(s)
+    let _ = store.session.Session.model(s)
+    let _ = store.session.project_hash("/demo/proj")
+    let _ = store.session.session_dir("/demo/proj", "/demo")
+    let _ = store.session.find_session("/demo", "/demo/proj", "s1")
+    let _ = store.session.latest_session("/demo", "/demo/proj")
+    let _ = store.session.Session.load(s.path)?
+    let _ = store.session.Session.resume("/demo", "/demo/proj", "s1")?
+    let _ = store.session.Session.open(loc, "s1", 2)?
+    let _ = store.session.Session.open(loc, "s2", 2)?
+    let _ = store.session.Session.fork(s, store.session.SessionScope { home: "/demo", cwd: "/demo/proj2", model: "m" }, "fork", .Some("m1"), 3)?
+    let _ = store.session.Session.create_now(store.session.SessionScope { home: "/demo", cwd: "/demo/proj", model: "n" })?
+    let mem: store.session.Session = store.session.Session.create_memory(loc, "mem", 4)?
+    let _ = store.session.Session.close(mem)
+    let _ = store.session.Session.delete_if_empty(mut mem)?
+    let empty: store.session.Session = store.session.Session.create(loc, "empty", 5)?
+    let _ = store.session.Session.delete_if_empty_sync(mut empty)?
+
+    let route: store.session.SessionRouteOptions = store.session.SessionRouteOptions {
+        store: .Auto, ephemeral: true,
+        db: store.session.SessionDbOptions { has_db: false, native_db: false, db_path: .None, db_mode: .None, env_db: false },
+    }
+    let _ = store.session.route_backend(route)
+    let _ = store.session.Session.create_routed(loc, "routed", 6, route)?
+    let _ = store.session.Session.open_routed(loc, "routed", 7, route)?
+}
+
+pub fn demo_db() -> ()
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, sql.Db }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, store.session.SessionError, sql.Error }
+{
+    kinoko_db.apply_schema(1_700_000_000_000i64)?
+    let loc: store.session.SessionScope = store.session.SessionScope { home: "/demo", cwd: "/demo/dbproj", model: "m" }
+    let s: store.session.Session = store.session.Session.create_db(loc, "dbs1", 100i64)?
+    let _ = store.session.Session.append_db(mut s, msg("dm1", core.Role.User, "hello db"), .Some(101i64))?
+    let _ = store.session.Session.set_model_db(mut s, core.SessionModel { model: "mm", base_url: "http://local", context_window: .Some(4096u64) })?
+    let _ = store.session.Session.set_head_db(mut s, "dm1")?
+    let _ = store.session.Session.mark_compaction_db(mut s, msg("dsum", core.Role.Assistant, "summary"), "dm1")?
+    let _ = store.session.Session.load_db("dbs1")?
+    let _ = store.session.Session.load_db_ref("dbs1", .Some("/demo/dbproj"))?
+    let _ = store.session.Session.open_db(loc, "dbs2", 102i64)?
+    let _ = store.session.resolve_db_session_id("dbs", .Some("/demo/dbproj"))?
+    let _ = store.session.find_db_session("/demo/dbproj", "dbs1")?
+    let _ = store.session.latest_db_session("/demo/dbproj")?
+    let _ = store.session.list_db_sessions(kinoko_db.ListSessionsOptions {
+        cwd: .Some("/demo/dbproj"), project_id: .None, include_empty: true, limit: 10i64, offset: 0i64,
+    })?
+    let _ = store.session.search_db_sessions("hello", .Some("/demo/dbproj"), 10i64)?
+    let _ = store.session.Session.sync_to_db(s)?
+    let empty: store.session.Session = store.session.Session.create_db(loc, "dbs3", 103i64)?
+    let _ = store.session.Session.delete_if_empty_db(mut empty)?
+    let _ = store.session.migrate_legacy_sessions("/demo", false)?
+}

@@ -1,0 +1,107 @@
+namespace kinoko_db
+
+test "private-pq layer encrypts at rest, reopens with identity and fails closed on wrong key/tamper" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("kinoko-enc-pq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.r#test.TempDir.path(dir)
+        let path = std.path.join(home, "kinoko.kdb")
+        let canary = "CANARY_PLAINTEXT_SECRET_XYZ"
+        provide { Open(path, DbOpenOptions { mode: .PrivatePq, home: home.clone() }) } {
+            apply_schema(1_700_000_000_000)?
+            let _ = create_session(CreateSessionInput { id: "s1", cwd: "/work/demo", model: "m", created_at: 1i64 })?
+            let _ = append_message("s1", MessageInput { id: "m1", role: "user", content: canary.clone() }, .None, 2i64)?
+            let _ = memory_save(MemoryInput { id: "mem1", kind: "fact", title: "Secret", content: canary.clone() }, 3i64)?
+        }
+        let raw: Vec<u8> = std.sys.Fs.read(path)?
+        assert raw.len() > 1344u64
+        assert raw[0..4] == b"KBDB"
+        assert std.bytes.find(raw.view_of(), 0u64, raw.len(), b"SQLite format 3") == raw.len()
+        assert std.bytes.find(raw.view_of(), 0u64, raw.len(), b"CANARY_PLAINTEXT_SECRET_XYZ") == raw.len()
+        assert std.sys.Fs.exists(pq_identity_path(home))?
+        provide { Open(path, DbOpenOptions { mode: .PrivatePq, home: home.clone() }) } {
+            let d = get_session("s1")?
+            assert d.is_some()
+            assert memory_search("Secret", SearchMemoriesOptions { limit: 5i64 })?.len() == 1
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM messages", [])? == 1i64
+        }
+        // Wrong identity cannot decrypt.
+        let home2 = std.path.join(home, "other-home")
+        let wrong: Result<(), sql.Error> = try {
+            provide { Open(path, DbOpenOptions { mode: .PrivatePq, home: home2.clone() }) } {
+                apply_schema(0)?
+            }
+        }
+        assert wrong.is_err()
+        // One-bit tamper in ciphertext fails AEAD.
+        let bad = std.sys.Fs.read(path)?
+        bad[1400u64] = bad[1400u64] ^ 1u8
+        std.sys.Fs.write(path, bad)?
+        let tampered: Result<Option<SessionDetail>, sql.Error> = try {
+            provide { Open(path, DbOpenOptions { mode: .PrivatePq, home: home.clone() }) } {
+                get_session("s1")?
+            }
+        }
+        assert tampered.is_err()
+    }
+}
+
+test "passphrase layer supports both ciphers and rejects wrong passphrase/cipher" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("kinoko-enc-pass")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "pass.kdb")
+        provide { Open(path, DbOpenOptions { mode: .Passphrase, passphrase: "correct horse", iterations: 100u32, cipher: .Chacha20Poly1305 }) } {
+            apply_schema(1_700_000_000_000)?
+            let _ = create_session(CreateSessionInput { id: "p1", cwd: "/w", model: "m", created_at: 1i64 })?
+            let _ = append_message("p1", MessageInput { id: "pm1", content: "pass secret" }, .None, 2i64)?
+        }
+        let raw: Vec<u8> = std.sys.Fs.read(path)?
+        assert raw[0..4] == b"KBDB"
+        assert std.bytes.find(raw.view_of(), 0u64, raw.len(), b"pass secret") == raw.len()
+        provide { Open(path, DbOpenOptions { mode: .Passphrase, passphrase: "correct horse", cipher: .Chacha20Poly1305 }) } {
+            assert get_session("p1")?.is_some()
+        }
+        let wrong_pass: Result<(), sql.Error> = try {
+            provide { Open(path, DbOpenOptions { mode: .Passphrase, passphrase: "wrong", cipher: .Chacha20Poly1305 }) } { apply_schema(0)? }
+        }
+        assert wrong_pass.is_err()
+        let wrong_cipher: Result<(), sql.Error> = try {
+            provide { Open(path, DbOpenOptions { mode: .Passphrase, passphrase: "correct horse", cipher: .Aes256Gcm }) } { apply_schema(0)? }
+        }
+        assert wrong_cipher.is_err()
+    }
+}
+
+test "plain layer keeps standard SQLite file readable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("kinoko-enc-plain")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "plain.db")
+        provide { Open(path, DbOpenOptions { mode: .Plain }) } {
+            apply_schema(1_700_000_000_000)?
+            let _ = create_session(CreateSessionInput { id: "pl1", cwd: "/w", model: "m", created_at: 1i64 })?
+        }
+        let raw: Vec<u8> = std.sys.Fs.read(path)?
+        assert raw.len() > 16u64
+        assert raw[0..15] == b"SQLite format 3"
+        provide { Open(path, DbOpenOptions { mode: .Plain }) } {
+            assert get_session("pl1")?.is_some()
+        }
+    }
+}
+
+test "ephemeral layer roundtrips entirely in memory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("kinoko-eph")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "should-not-exist.kdb")
+        provide { Open(path, DbOpenOptions { mode: .Ephemeral }) } {
+            apply_schema(100)?
+            let _ = create_session(CreateSessionInput { id: "e1", cwd: "/w", model: "m", created_at: 1i64 })?
+            let _ = append_message("e1", MessageInput { id: "em1", content: "ephemeral secret" }, .None, 2i64)?
+            assert get_session("e1")?.is_some()
+        }
+        assert !std.sys.Fs.exists(path)?
+    }
+}

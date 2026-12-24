@@ -1,0 +1,56 @@
+/// Code blocks and formulas of a conversation's replies, newest first.
+namespace tui
+
+pub struct Snippet {
+    pub lang: str
+    pub code: str
+}
+
+pub fn snippets(messages: Vec<core.Message>) -> Vec<Snippet> {
+    let out: Vec<Snippet> = []
+    for message in messages {
+        if !(message.role is .Assistant) { continue }
+        let lines: Vec<str> = message.content.split("\n")
+        let i: u64 = 0u64
+        while i < lines.len() {
+            let marker_opt: Option<str> = render.fence_opener(lines[i])
+            let math_opt: Option<render.MathBlock> = match marker_opt {
+                .Some(_) => .None,
+                .None => render.math_block(lines.view_of(), i),
+            }
+            match math_opt {
+                .Some(math) => {
+                    if line_trim(lines, i) != "" {
+                        out.push(Snippet { lang: "math", code: math.source.clone() })
+                    }
+                    i = math.end + 1u64
+                    continue
+                },
+                .None => (),
+            }
+            let .Some(marker) = marker_opt else { i += 1u64; continue }
+            let opener: str = std.text.trim(lines[i])
+            let rest: str = opener[marker.len()..opener.len()].clone()
+            let lang_parts: Vec<str> = std.text.trim(rest).split(" ")
+            let lang: str = if lang_parts.len() > 0u64 { lang_parts[0].clone() } else { "" }
+            let end: u64 = i + 1u64
+            while end < lines.len() && !render.is_closing(lines[end], marker) { end += 1u64 }
+            let raw_code: str = std.text.join(lines.slice(i + 1u64, end), "\n")
+            if std.text.trim(raw_code) != "" {
+                out.push(Snippet { lang, code: raw_code })
+            }
+            i = end + 1u64
+        }
+    }
+    let reversed: Vec<Snippet> = []
+    let k: u64 = out.len()
+    while k > 0u64 {
+        k -= 1u64
+        reversed.push(Snippet { lang: out[k].lang.clone(), code: out[k].code.clone() })
+    }
+    reversed
+}
+
+fn line_trim(lines: Vec<str>, i: u64) -> str {
+    std.text.trim(lines[i])
+}

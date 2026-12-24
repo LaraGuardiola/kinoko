@@ -1,0 +1,77 @@
+/// The one-line note above the editor: what just happened, until something else does.
+namespace tui
+
+@derive(Copy, Eq, Show)
+pub enum MarkerTone { Warning, Info, Alert }
+
+pub struct Marker {
+    pub text: str = ""
+    pub tone: MarkerTone = .Warning
+    pub expires_at: Option<u64> = .None
+}
+
+pub fn Marker.new() -> Marker { Marker {} }
+
+pub fn Marker.warn(mut m: Marker, text: str) {
+    m.text = text.clone()
+    m.tone = .Warning
+    m.expires_at = .None
+}
+
+pub fn Marker.inform(mut m: Marker, text: str, ttl_ms: Option<u64>, now_ms: u64) {
+    m.text = text.clone()
+    m.tone = .Info
+    m.expires_at = match ttl_ms {
+        .Some(ttl) => .Some(now_ms + ttl),
+        .None => .None,
+    }
+}
+
+pub fn Marker.alert(mut m: Marker, text: str) {
+    m.text = text.clone()
+    m.tone = .Alert
+    m.expires_at = .None
+}
+
+pub fn Marker.clear(mut m: Marker) {
+    m.text = ""
+    m.tone = .Warning
+    m.expires_at = .None
+}
+
+pub fn Marker.expire(mut m: Marker, now_ms: u64) {
+    match m.expires_at {
+        .Some(at) => {
+            if now_ms >= at {
+                m.text = ""
+                m.tone = .Warning
+                m.expires_at = .None
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn Marker.current_text(mut m: Marker, now_ms: u64) -> str {
+    m.expire(now_ms)
+    m.text.clone()
+}
+
+pub fn Marker.peek_text(m: Marker, now_ms: u64) -> str {
+    match m.expires_at {
+        .Some(at) => if now_ms >= at { "" } else { m.text.clone() },
+        .None => m.text.clone(),
+    }
+}
+
+pub fn Marker.peek_tone(m: Marker, now_ms: u64) -> MarkerTone {
+    match m.expires_at {
+        .Some(at) => if now_ms >= at { .Warning } else { m.tone },
+        .None => m.tone,
+    }
+}
+
+pub fn Marker.current_tone(mut m: Marker, now_ms: u64) -> MarkerTone {
+    m.expire(now_ms)
+    m.tone
+}

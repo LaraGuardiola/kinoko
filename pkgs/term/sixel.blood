@@ -1,0 +1,354 @@
+/// Sixel encoder: adaptive 256-colour median-cut palette + Floyd-Steinberg dithering + RLE bands.
+/// Ported 1-1 from sixel.ts (pure Blood, no dependencies).
+namespace kterm;
+
+const SIXEL_MAX_COLORS: u64 = 256u64;
+
+@derive(Copy, Eq, Show)
+pub struct Rgb { pub r: u8, pub g: u8, pub b: u8 }
+
+@derive(Copy)
+struct Bucket {
+    r: f64
+    g: f64
+    b: f64
+    count: u64
+    sr: f64
+    sg: f64
+    sb: f64
+}
+
+struct ColorBox {
+    buckets: Vec<Bucket>
+    count: u64
+    axis: u8
+    mid: f64
+    score: f64
+}
+
+priv fn percent(v: u8) -> u64 {
+    (v.to_f64() * 100.0 / 255.0).round().to_u64()
+}
+
+priv fn clamp_u8(v: f64) -> u8 {
+    let x: f64 = v.round()
+    if x < 0.0 { 0u8 } else if x > 255.0 { 255u8 } else { x.to_u8() }
+}
+
+priv fn make_box(move buckets: Vec<Bucket>) -> ColorBox {
+    let min_r: u8 = 255u8
+    let max_r: u8 = 0u8
+    let min_g: u8 = 255u8
+    let max_g: u8 = 0u8
+    let min_b: u8 = 255u8
+    let max_b: u8 = 0u8
+    let count: u64 = 0u64
+    for i in 0..buckets.len() {
+        let b: Bucket = buckets[i]
+        let r: u8 = clamp_u8(b.r)
+        let g: u8 = clamp_u8(b.g)
+        let bl: u8 = clamp_u8(b.b)
+        if r < min_r { min_r = r }
+        if r > max_r { max_r = r }
+        if g < min_g { min_g = g }
+        if g > max_g { max_g = g }
+        if bl < min_b { min_b = bl }
+        if bl > max_b { max_b = bl }
+        count += b.count
+    }
+    let dr: i64 = max_r.to_i64() - min_r.to_i64()
+    let dg: i64 = max_g.to_i64() - min_g.to_i64()
+    let db: i64 = max_b.to_i64() - min_b.to_i64()
+    let axis: u8 = if dr >= dg && dr >= db { 0u8 } else if dg >= db { 1u8 } else { 2u8 }
+    let range: i64 = std.num.max<i64>(dr, std.num.max<i64>(dg, db))
+    let mid: f64 = if axis == 0u8 {
+        (min_r.to_f64() + max_r.to_f64()) / 2.0
+    } else if axis == 1u8 {
+        (min_g.to_f64() + max_g.to_f64()) / 2.0
+    } else {
+        (min_b.to_f64() + max_b.to_f64()) / 2.0
+    }
+    let score: f64 = if buckets.len() > 1u64 && range > 0i64 {
+        range.to_f64() * std.f64.log2(count.to_f64() + 1.0)
+    } else {
+        0.0
+    }
+    ColorBox { buckets, count, axis, mid, score }
+}
+
+priv fn median_cut_palette(flat: [u8], max_colors: u64) -> Vec<Rgb> {
+    let counts: Vec<u32> = Vec.filled<u32>(32768u64, 0u32)
+    let sum_r: Vec<u32> = Vec.filled<u32>(32768u64, 0u32)
+    let sum_g: Vec<u32> = Vec.filled<u32>(32768u64, 0u32)
+    let sum_b: Vec<u32> = Vec.filled<u32>(32768u64, 0u32)
+    let n: u64 = flat.len / 3u64
+    for i in 0..n {
+        let r: u8 = flat[i * 3u64]
+        let g: u8 = flat[i * 3u64 + 1u64]
+        let b: u8 = flat[i * 3u64 + 2u64]
+        let k: u64 = ((r >> 3).to_u64() << 10u64) | ((g >> 3).to_u64() << 5u64) | (b >> 3).to_u64()
+        counts[k] = counts[k] + 1u32
+        sum_r[k] = sum_r[k] + r.to_u32()
+        sum_g[k] = sum_g[k] + g.to_u32()
+        sum_b[k] = sum_b[k] + b.to_u32()
+    }
+    let active: Vec<Bucket> = []
+    for k in 0..32768u64 {
+        let count: u64 = counts[k].to_u64()
+        if count == 0u64 { continue }
+        let sr: f64 = sum_r[k].to_f64()
+        let sg: f64 = sum_g[k].to_f64()
+        let sb: f64 = sum_b[k].to_f64()
+        active.push(Bucket { r: sr / count.to_f64(), g: sg / count.to_f64(), b: sb / count.to_f64(), count, sr, sg, sb })
+    }
+    if active.len() == 0u64 { return [Rgb { r: 0u8, g: 0u8, b: 0u8 }] }
+    if active.len() <= max_colors {
+        let out: Vec<Rgb> = []
+        for i in 0..active.len() {
+            out.push(Rgb { r: clamp_u8(active[i].r), g: clamp_u8(active[i].g), b: clamp_u8(active[i].b) })
+        }
+        return out
+    }
+    let boxes: Vec<ColorBox> = [make_box(move active)]
+    while boxes.len() < max_colors {
+        let best: i64 = -1i64
+        let best_score: f64 = 0.0
+        for i in 0..boxes.len() {
+            if boxes[i].score > best_score {
+                best_score = boxes[i].score
+                best = i.to_i64()
+            }
+        }
+        if best < 0i64 { break }
+        let bi: u64 = best.to_u64()
+        let bx: ColorBox = clone_box(boxes[bi])
+        let low: Vec<Bucket> = []
+        let high: Vec<Bucket> = []
+        for k in 0..bx.buckets.len() {
+            let b: Bucket = bx.buckets[k]
+            let v: f64 = if bx.axis == 0u8 { b.r } else if bx.axis == 1u8 { b.g } else { b.b }
+            if v <= bx.mid { low.push(b) } else { high.push(b) }
+        }
+        if low.len() == 0u64 || high.len() == 0u64 {
+            let sorted: Vec<Bucket> = clone_buckets(bx.buckets)
+            sorted.sort_by({ a, b => if bx.axis == 0u8 {
+                cmp_f64(a.r, b.r)
+            } else if bx.axis == 1u8 {
+                cmp_f64(a.g, b.g)
+            } else {
+                cmp_f64(a.b, b.b)
+            } })
+            let cut: u64 = sorted.len() / 2u64
+            let lo: Vec<Bucket> = []
+            let hi: Vec<Bucket> = []
+            for k in 0..cut { lo.push(sorted[k]) }
+            for k in cut..sorted.len() { hi.push(sorted[k]) }
+            boxes[bi] = make_box(move lo)
+            boxes.push(make_box(move hi))
+        } else {
+            boxes[bi] = make_box(move low)
+            boxes.push(make_box(move high))
+        }
+    }
+    let out: Vec<Rgb> = []
+    for i in 0..boxes.len() {
+        let bx: ColorBox = clone_box(boxes[i])
+        let sr: f64 = 0.0
+        let sg: f64 = 0.0
+        let sb: f64 = 0.0
+        for k in 0..bx.buckets.len() {
+            let b: Bucket = bx.buckets[k]
+            sr += b.sr
+            sg += b.sg
+            sb += b.sb
+        }
+        let cnt: f64 = if bx.count == 0u64 { 1.0 } else { bx.count.to_f64() }
+        out.push(Rgb { r: clamp_u8(sr / cnt), g: clamp_u8(sg / cnt), b: clamp_u8(sb / cnt) })
+    }
+    out
+}
+
+priv fn clone_box(b: ColorBox) -> ColorBox {
+    ColorBox { buckets: clone_buckets(b.buckets), count: b.count, axis: b.axis, mid: b.mid, score: b.score }
+}
+
+priv fn clone_buckets(bs: Vec<Bucket>) -> Vec<Bucket> {
+    let out: Vec<Bucket> = []
+    for i in 0..bs.len() {
+        let b: Bucket = bs[i]
+        out.push(Bucket { r: b.r, g: b.g, b: b.b, count: b.count, sr: b.sr, sg: b.sg, sb: b.sb })
+    }
+    out
+}
+
+priv fn cmp_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+struct DitherOut {
+    indices: Vec<u8>
+    used: Vec<u8>
+}
+
+priv fn dither_to_palette(flat: [u8], width: u64, height: u64, palette: Vec<Rgb>) -> DitherOut {
+    let work: Vec<f64> = []
+    for i in 0..flat.len { work.push(flat[i].to_f64()) }
+    let indices: Vec<u8> = Vec.filled<u8>(width * height, 0u8)
+    let used: Vec<u8> = Vec.filled<u8>(palette.len(), 0u8)
+    let use_lut: bool = palette.len() > 32u64
+    let lut: Vec<i32> = if use_lut { Vec.filled<i32>(64u64 * 64u64 * 64u64, -1i32) } else { [] }
+    for y in 0..height {
+        for x in 0..width {
+            let p: u64 = y * width + x
+            let o: u64 = p * 3u64
+            let r: u8 = clamp_u8(work[o])
+            let g: u8 = clamp_u8(work[o + 1u64])
+            let b: u8 = clamp_u8(work[o + 2u64])
+            let mut_idx: u64 = 0u64
+            if use_lut {
+                let k: u64 = ((r >> 2).to_u64() << 12u64) | ((g >> 2).to_u64() << 6u64) | (b >> 2).to_u64()
+                if lut[k] >= 0i32 {
+                    mut_idx = lut[k].to_u64()
+                } else {
+                    mut_idx = closest(palette, ((r >> 2).to_u64() << 2u64).to_f64() + 2.0, ((g >> 2).to_u64() << 2u64).to_f64() + 2.0, ((b >> 2).to_u64() << 2u64).to_f64() + 2.0)
+                    lut[k] = mut_idx.to_i32()
+                }
+            } else {
+                mut_idx = closest(palette, r.to_f64(), g.to_f64(), b.to_f64())
+            }
+            indices[p] = mut_idx.to_u8()
+            used[mut_idx] = 1u8
+            let pr: u8 = palette[mut_idx].r
+            let pg: u8 = palette[mut_idx].g
+            let pb: u8 = palette[mut_idx].b
+            let er: f64 = r.to_f64() - pr.to_f64()
+            let eg: f64 = g.to_f64() - pg.to_f64()
+            let eb: f64 = b.to_f64() - pb.to_f64()
+            if er != 0.0 || eg != 0.0 || eb != 0.0 {
+                add_err(mut work, width, height, x.to_i64() + 1i64, y.to_i64(), er, eg, eb, 7.0 / 16.0)
+                add_err(mut work, width, height, x.to_i64() - 1i64, y.to_i64() + 1i64, er, eg, eb, 3.0 / 16.0)
+                add_err(mut work, width, height, x.to_i64(), y.to_i64() + 1i64, er, eg, eb, 5.0 / 16.0)
+                add_err(mut work, width, height, x.to_i64() + 1i64, y.to_i64() + 1i64, er, eg, eb, 1.0 / 16.0)
+            }
+        }
+    }
+    DitherOut { indices, used }
+}
+
+priv fn add_err(mut work: Vec<f64>, width: u64, height: u64, x: i64, y: i64, er: f64, eg: f64, eb: f64, w: f64) {
+    if x < 0i64 || x.to_u64() >= width || y < 0i64 || y.to_u64() >= height { return }
+    let o: u64 = (y.to_u64() * width + x.to_u64()) * 3u64
+    work[o] = work[o] + er * w
+    work[o + 1u64] = work[o + 1u64] + eg * w
+    work[o + 2u64] = work[o + 2u64] + eb * w
+}
+
+priv fn closest(palette: Vec<Rgb>, r: f64, g: f64, b: f64) -> u64 {
+    let best: u64 = 0u64
+    let best_dist: f64 = 1.0e300
+    for i in 0..palette.len() {
+        let p: Rgb = palette[i]
+        let dr: f64 = r - p.r.to_f64()
+        let dg: f64 = g - p.g.to_f64()
+        let db: f64 = b - p.b.to_f64()
+        let d: f64 = dr * dr + dg * dg + db * db
+        if d < best_dist {
+            best_dist = d
+            best = i
+            if d == 0.0 { break }
+        }
+    }
+    best
+}
+
+/// Sixel run-length encoding of a band's 6-bit mask values for one colour.
+priv fn sixel_bits(bits: Vec<u8>, end: u64) -> str {
+    let out: str = std.text.with_capacity(end + 8u64)
+    let i: u64 = 0u64
+    while i < end {
+        let v: u8 = bits[i]
+        let j: u64 = i + 1u64
+        while j < end && bits[j] == v { j += 1u64 }
+        let run: u64 = j - i
+        if run >= 4u64 {
+            let left: u64 = run
+            while left > 0u64 {
+                let n: u64 = if left > 255u64 { 255u64 } else { left }
+                out.push("!")
+                std.text.push_u64(mut out, n)
+                std.text.push_scalar(mut out, 63u32 + v.to_u32())
+                left -= n
+            }
+        } else {
+            for _k in 0..run { std.text.push_scalar(mut out, 63u32 + v.to_u32()) }
+        }
+        i = j
+    }
+    out
+}
+
+struct BandEntry {
+    color: u64
+    bits: Vec<u8>
+    end: u64
+}
+
+/// Encode composited RGB pixels (3 bytes/pixel) as a Sixel escape sequence.
+pub fn encode_sixel(width: u64, height: u64, flat: [u8]) -> str {
+    let palette: Vec<Rgb> = median_cut_palette(flat, SIXEL_MAX_COLORS)
+    let d: DitherOut = dither_to_palette(flat, width, height, palette)
+    let out: str = std.text.with_capacity(width * height + 256u64)
+    out.push("\u{1b}P0;1q\"1;1;")
+    std.text.push_u64(mut out, width)
+    out.push(";")
+    std.text.push_u64(mut out, height)
+    for i in 0..palette.len() {
+        if d.used[i] == 0u8 { continue }
+        out.push("#")
+        std.text.push_u64(mut out, i)
+        out.push(";2;")
+        std.text.push_u64(mut out, percent(palette[i].r))
+        out.push(";")
+        std.text.push_u64(mut out, percent(palette[i].g))
+        out.push(";")
+        std.text.push_u64(mut out, percent(palette[i].b))
+    }
+    let y: u64 = 0u64
+    while y < height {
+        let band: Vec<BandEntry> = []
+        let dy: u64 = 0u64
+        while dy < 6u64 && y + dy < height {
+            let bit: u8 = (1u8 << dy.to_u8())
+            let row_off: u64 = (y + dy) * width
+            for x in 0..width {
+                let idx: u64 = d.indices[row_off + x].to_u64()
+                let found: i64 = -1i64
+                for bi in 0..band.len() {
+                    if band[bi].color == idx {
+                        found = bi.to_i64()
+                        break
+                    }
+                }
+                if found < 0i64 {
+                    let bits: Vec<u8> = Vec.filled<u8>(width, 0u8)
+                    band.push(BandEntry { color: idx, bits, end: 0u64 })
+                    found = band.len().to_i64() - 1i64
+                }
+                let bi: u64 = found.to_u64()
+                band[bi].bits[x] = band[bi].bits[x] | bit
+                if x + 1u64 > band[bi].end { band[bi].end = x + 1u64 }
+            }
+            dy += 1u64
+        }
+        for bi in 0..band.len() {
+            if bi > 0u64 { out.push("$") }
+            out.push("#")
+            std.text.push_u64(mut out, band[bi].color)
+            out.push(sixel_bits(band[bi].bits, band[bi].end))
+        }
+        if y + 6u64 < height { out.push("-") }
+        y += 6u64
+    }
+    out.push("\u{1b}\\")
+    out
+}

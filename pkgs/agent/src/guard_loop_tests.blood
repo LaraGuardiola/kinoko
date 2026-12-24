@@ -1,0 +1,134 @@
+namespace agent
+
+priv fn cut_turn() -> FakeTurn {
+    turn([
+        core.StreamEvent.Thinking { delta: "planning the whole file..." },
+        core.StreamEvent.Done { stop: core.StopReason.Length, usage: .None },
+    ])
+}
+
+test "a reply cut by output limit is nudged to continue; thinking kept" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([cut_turn(), answer_turn("done")])
+        let r: core.RunResult = prompt(a, "build it", [])?
+        assert r.reason is core.RunReason.Done
+        let users: Vec<str> = user_texts(a)
+        assert users.len() == 2u64
+        assert (users.get_cloned(0u64) ?? "") == "build it"
+        assert (users.get_cloned(1u64) ?? "") == NUDGE_LENGTH
+        let first_assistant: core.Message = assistant_after(a, 0u64) ?? core.Message { id: "", role: core.Role.Assistant }
+        assert first_assistant.thinking == .Some("planning the whole file...")
+    }
+}
+
+test "after MAX_NUDGES cut replies in a row the run stops with a limit" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        FakeCtl.script([cut_turn()])
+        let r: core.RunResult = prompt(a, "build it", [])?
+        assert r.reason is core.RunReason.Limit
+        let detail: str = r.detail ?? ""
+        assert detail.contains("maxOutputTokens")
+        let n: u64 = 0u64
+        for u in user_texts(a) { if u == NUDGE_LENGTH { n += 1u64 } }
+        assert n == MAX_NUDGES
+    }
+}
+
+test "looping thinking is cut mid-stream, dropped from history, and nudged" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let steps: Vec<core.StreamEvent> = []
+        for i in 0..REPEAT_LINES * 4u64 {
+            steps.push(core.StreamEvent.Thinking { delta: "Writing chunk manager code for the mesher...\n" })
+        }
+        steps.push(core.StreamEvent.ToolCall { call: tool_call("x", "nope", obj_empty()) })
+        steps.push(core.StreamEvent.Done { stop: core.StopReason.ToolUse, usage: .None })
+        FakeCtl.script([turn(steps), answer_turn("done")])
+        let r: core.RunResult = prompt(a, "go", [])?
+        assert r.reason is core.RunReason.Done
+        let cut: core.Message = assistant_after(a, 0u64) ?? core.Message { id: "", role: core.Role.Assistant }
+        assert cut.thinking is .None
+        assert cut.tool_calls.len() == 0u64
+        let users: Vec<str> = user_texts(a)
+        assert users.contains(NUDGE_REPEAT)
+    }
+}
+
+test "an empty reply is nudged not taken as done" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([
+            turn([
+                core.StreamEvent.Thinking { delta: "<tool_call>\n<function=write>" },
+                core.StreamEvent.Done { stop: core.StopReason.End, usage: .None },
+            ]),
+            answer_turn("done"),
+        ])
+        let r: core.RunResult = prompt(a, "go", [])?
+        assert r.reason is core.RunReason.Done
+        let users: Vec<str> = user_texts(a)
+        assert users.contains(NUDGE_EMPTY)
+        assert (last_assistant(a) ?? core.Message { id: "", role: core.Role.Assistant }).content == "done"
+    }
+}
+
+test "a write repeated with identical content is told its effect is in place" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let args: std.json.Value = obj2("path", "a.ts", "content", "same")
+        FakeCtl.script([
+            call_turn("write", args, "w1"),
+            call_turn("write", args, "w2"),
+            call_turn("write", args, "w3"),
+            answer_turn("done"),
+        ])
+        let _ = prompt(a, "fix it", [])?
+        let results: Vec<str> = tool_texts(a)
+        assert results.len() == 3u64
+        let third: str = results.get_cloned(WARN_CALLS - 1u64) ?? ""
+        assert third.contains("the file holds exactly this content")
+        assert !third.contains("got this exact result")
+    }
+}
+
+test "the same call with the same result is flagged then stops the run" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let args: std.json.Value = obj1("all", "true")
+        FakeCtl.script([call_turn("check", args, "c1")])
+        let r: core.RunResult = prompt(a, "fix it", [])?
+        assert r.reason is core.RunReason.Limit
+        let detail: str = r.detail ?? ""
+        assert detail.contains("${STOP_CALLS} times")
+        let results: Vec<str> = tool_texts(a)
+        assert results.len() == STOP_CALLS
+        assert (results.get_cloned(WARN_CALLS - 2u64) ?? "") == "1 error"
+        assert (results.get_cloned(WARN_CALLS - 1u64) ?? "").contains("this exact call ${WARN_CALLS} times")
+    }
+}
+
+test "the same error from different calls gets same_error note" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        FakeCtl.script([
+            call_turn("fail", obj1("n", "1"), "f1"),
+            call_turn("fail", obj1("n", "2"), "f2"),
+            call_turn("fail", obj1("n", "3"), "f3"),
+            answer_turn("done"),
+        ])
+        let _ = prompt(a, "go", [])?
+        let results: Vec<str> = tool_texts(a)
+        assert results.len() == 3u64
+        assert (results.get_cloned(2u64) ?? "").contains("failed with this exact same output")
+    }
+}

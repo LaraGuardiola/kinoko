@@ -1,0 +1,201 @@
+namespace ktools;
+
+@derive(Copy, std.Eq)
+pub enum DiffKind {
+    Equal,
+    Delete,
+    Insert,
+}
+
+pub struct DiffOp {
+    pub kind: DiffKind,
+    pub text: str,
+}
+
+pub fn kind_char(k: DiffKind) -> str {
+    match k {
+        DiffKind.Equal => " ",
+        DiffKind.Delete => "-",
+        DiffKind.Insert => "+",
+    }
+}
+
+const LCS_LIMIT: u64 = 4_000_000u64;
+
+fn lines_of(text: str) -> Vec<str> {
+    // Replace /\r\n?/g with "\n".
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new();
+    let i: u64 = 0u64;
+    while i < text.len {
+        let b: u8 = text.byte(i);
+        if b == 13u8 {
+            buf.push_byte(10u8);
+            if i + 1u64 < text.len && text.byte(i + 1u64) == 10u8 { i += 2u64 } else { i += 1u64 };
+            continue
+        };
+        buf.push_byte(b);
+        i += 1u64
+    };
+    let norm: str = std.text.from_utf8_lossy(buf.view_of());
+    if norm.len == 0u64 { return Vec.new() };
+    let lines: Vec<str> = ktools.split_lines_keep_trailing(norm);
+    if lines.len() > 0u64 && lines[lines.len() - 1u64] == "" {
+        let out: Vec<str> = Vec.with_capacity(lines.len() - 1u64);
+        for j in 0..lines.len() - 1u64 { out.push(lines[j].clone()) };
+        return out
+    };
+    lines
+}
+
+fn middle(a: Vec<str>, b: Vec<str>) -> Vec<DiffOp> {
+    let out: Vec<DiffOp> = Vec.new();
+    if a.len() == 0u64 {
+        for j in 0..b.len() { out.push(DiffOp { kind: DiffKind.Insert, text: b[j].clone() }) };
+        return out
+    };
+    if b.len() == 0u64 {
+        for i in 0..a.len() { out.push(DiffOp { kind: DiffKind.Delete, text: a[i].clone() }) };
+        return out
+    };
+    let too_big: bool = if b.len() > LCS_LIMIT { true } else { a.len() > LCS_LIMIT / b.len() };
+    if too_big {
+        for i in 0..a.len() { out.push(DiffOp { kind: DiffKind.Delete, text: a[i].clone() }) };
+        for j in 0..b.len() { out.push(DiffOp { kind: DiffKind.Insert, text: b[j].clone() }) };
+        return out
+    };
+    let width: u64 = b.len() + 1u64;
+    let total: u64 = (a.len() + 1u64) * width;
+    let dp: Vec<i32> = Vec.filled<i32>(total, 0i32);
+    let ii: i64 = a.len().to_i64() - 1i64;
+    while ii >= 0i64 {
+        let jj: i64 = b.len().to_i64() - 1i64;
+        while jj >= 0i64 {
+            let i: u64 = ii.to_u64();
+            let j: u64 = jj.to_u64();
+            let at: u64 = i * width + j;
+            let v: i32 = if a[i] == b[j] {
+                dp[at + width + 1u64] + 1i32
+            } else {
+                let down: i32 = dp[at + width];
+                let right: i32 = dp[at + 1u64];
+                if down >= right { down } else { right }
+            };
+            let _ = try { dp.set(at, v)?; true } catch { NotFound { .. } => false };
+            jj -= 1i64
+        };
+        ii -= 1i64
+    };
+    let i: u64 = 0u64;
+    let j: u64 = 0u64;
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            out.push(DiffOp { kind: DiffKind.Equal, text: a[i].clone() });
+            i += 1u64; j += 1u64;
+        } else if dp[(i + 1u64) * width + j] >= dp[i * width + j + 1u64] {
+            out.push(DiffOp { kind: DiffKind.Delete, text: a[i].clone() });
+            i += 1u64
+        } else {
+            out.push(DiffOp { kind: DiffKind.Insert, text: b[j].clone() });
+            j += 1u64
+        }
+    };
+    while i < a.len() { out.push(DiffOp { kind: DiffKind.Delete, text: a[i].clone() }); i += 1u64 };
+    while j < b.len() { out.push(DiffOp { kind: DiffKind.Insert, text: b[j].clone() }); j += 1u64 };
+    out
+}
+
+pub fn line_diff(before: str, after: str) -> Vec<DiffOp> {
+    let a: Vec<str> = lines_of(before);
+    let b: Vec<str> = lines_of(after);
+    let start: u64 = 0u64;
+    while start < a.len() && start < b.len() && a[start] == b[start] { start += 1u64 };
+    let end_a: u64 = a.len();
+    let end_b: u64 = b.len();
+    while end_a > start && end_b > start && a[end_a - 1u64] == b[end_b - 1u64] {
+        end_a -= 1u64; end_b -= 1u64;
+    };
+    let am: Vec<str> = Vec.with_capacity(end_a - start);
+    for i in start..end_a { am.push(a[i].clone()) };
+    let bm: Vec<str> = Vec.with_capacity(end_b - start);
+    for j in start..end_b { bm.push(b[j].clone()) };
+    let mid: Vec<DiffOp> = middle(am, bm);
+    let out: Vec<DiffOp> = Vec.with_capacity(a.len() + b.len());
+    for i in 0..start { out.push(DiffOp { kind: DiffKind.Equal, text: a[i].clone() }) };
+    for oi in 0..mid.len() { out.push(DiffOp { kind: mid[oi].kind, text: mid[oi].text.clone() }) };
+    for i in end_a..a.len() { out.push(DiffOp { kind: DiffKind.Equal, text: a[i].clone() }) };
+    out
+}
+
+fn positions(ops: Vec<DiffOp>) -> (Vec<u64>, Vec<u64>) {
+    let old: Vec<u64> = Vec.with_capacity(ops.len());
+    let now: Vec<u64> = Vec.with_capacity(ops.len());
+    let old_at: u64 = 1u64;
+    let now_at: u64 = 1u64;
+    for i in 0..ops.len() {
+        old.push(old_at);
+        now.push(now_at);
+        if !(ops[i].kind is DiffKind.Insert) { old_at += 1u64 };
+        if !(ops[i].kind is DiffKind.Delete) { now_at += 1u64 }
+    };
+    (old, now)
+}
+
+fn ranges_of(ops: Vec<DiffOp>, context: u64) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = Vec.new();
+    for i in 0..ops.len() {
+        if ops[i].kind is DiffKind.Equal { continue };
+        let from: u64 = if i > context { i - context } else { 0u64 };
+        let to: u64 = std.num.min(ops.len(), i + context + 1u64);
+        if ranges.len() > 0u64 {
+            let last: (u64, u64) = ranges[ranges.len() - 1u64];
+            if from <= last.1 {
+                let merged: u64 = if to > last.1 { to } else { last.1 };
+                let _ = try { ranges.set(ranges.len() - 1u64, (last.0, merged))?; true } catch { NotFound { .. } => false };
+                continue
+            }
+        };
+        ranges.push((from, to))
+    };
+    ranges
+}
+
+pub fn unified_diff_with(before: str, after: str, path: str, context: u64) -> str {
+    let ops: Vec<DiffOp> = line_diff(before, after);
+    let ranges: Vec<(u64, u64)> = ranges_of(ops, context);
+    if ranges.len() == 0u64 { return "" };
+    let (old, now): (Vec<u64>, Vec<u64>) = positions(ops);
+    let out: str = "--- ${path}\n+++ ${path}";
+    for ri in 0..ranges.len() {
+        let from: u64 = ranges[ri].0;
+        let to: u64 = ranges[ri].1;
+        let old_count: u64 = 0u64;
+        let now_count: u64 = 0u64;
+        for k in from..to {
+            if !(ops[k].kind is DiffKind.Insert) { old_count += 1u64 };
+            if !(ops[k].kind is DiffKind.Delete) { now_count += 1u64 }
+        };
+        let old_start: u64 = if from < old.len() { old[from] } else { 1u64 };
+        let now_start: u64 = if from < now.len() { now[from] } else { 1u64 };
+        out.push("\n@@ -${old_start},${old_count} +${now_start},${now_count} @@");
+        for k in from..to {
+            out.push("\n${kind_char(ops[k].kind)}${ops[k].text}")
+        }
+    };
+    out
+}
+
+pub fn unified_diff(before: str, after: str, path: str) -> str {
+    unified_diff_with(before, after, path, 3u64)
+}
+
+pub fn diff_stat(patch: str) -> (u64, u64) {
+    let added: u64 = 0u64;
+    let removed: u64 = 0u64;
+    let rows: Vec<str> = ktools.split_lines_keep_trailing(patch);
+    for i in 0..rows.len() {
+        let line: str = rows[i];
+        if line.starts_with("+") && !line.starts_with("+++") { added += 1u64 }
+        else if line.starts_with("-") && !line.starts_with("---") { removed += 1u64 }
+    };
+    (added, removed)
+}

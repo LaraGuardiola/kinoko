@@ -1,0 +1,21 @@
+/// Hub link adapter: `kinoko serve` discovers linked TUI terminals through the root's layer.
+namespace tui
+
+pub struct HubLinkInfo {
+    pub socket: str
+    pub cwd: str
+    pub model: str
+    pub session_id: str
+}
+
+pub service TuiHub default TuiHub.Disabled {
+    /// Connects this terminal to the hub. Returns true when linked.
+    fn link(info: HubLinkInfo) -> bool;
+}
+
+pub layer TuiHub.Disabled: TuiHub {
+    fn link(info: HubLinkInfo) -> bool {
+        let _ = info
+        false
+    }
+}

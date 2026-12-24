@@ -1,0 +1,842 @@
+namespace kinoko;
+
+// ---- capture / fake provider / fake tool host ----------------------------------------------
+
+priv shareable service RpcTestOut {
+    fn push(line: str);
+    fn lines() -> Vec<str>;
+    fn clear();
+}
+
+priv layer RpcTestOut.Mem: RpcTestOut {
+    let st: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn push(line: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(st, |mut xs: Vec<str>| { xs.push(line.clone()) })
+    }
+    fn lines() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(st, |mut xs: Vec<str>| -> Vec<str> { xs.clone() })
+    }
+    fn clear() {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(st, |mut xs: Vec<str>| { xs.clear() })
+    }
+}
+
+priv layer RpcWriter.Test: RpcWriter needs { RpcTestOut } {
+    fn write(text: str) { RpcTestOut.push(text) }
+}
+
+priv shareable service RpcLifeCtl {
+    fn bump();
+    fn close_count() -> u64;
+}
+
+priv layer RpcLifeCtl.Mem: RpcLifeCtl {
+    let st: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn bump() {
+        std.sync.Shared.with_mutex<u64, ()>(st, |mut n: u64| { n += 1u64 })
+    }
+    fn close_count() -> u64 {
+        std.sync.Shared.with_mutex<u64, u64>(st, |mut n: u64| -> u64 { n })
+    }
+}
+
+priv layer RpcLifecycle.Test: RpcLifecycle needs { RpcLifeCtl } {
+    fn on_close() { RpcLifeCtl.bump() }
+}
+
+priv struct RpcTurn {
+    pub events: Vec<core.StreamEvent> = [],
+}
+
+priv struct RpcFakeState {
+    pub turns: Vec<RpcTurn> = [],
+    pub index: u64 = 0u64,
+    pub pace_ms: u64 = 0u64,
+    pub models: Vec<str> = [],
+    pub tool_calls: u64 = 0u64,
+}
+
+priv service RpcFakeCtl {
+    fn script(turns: Vec<RpcTurn>, pace_ms: u64);
+    fn set_models(ids: Vec<str>);
+    fn next_turn() -> Vec<core.StreamEvent>;
+    fn pace_ms() -> u64;
+    fn model_ids() -> Vec<str>;
+    fn tool_count() -> u64;
+    fn record_tool();
+}
+
+priv layer RpcFakeCtl.Mem: RpcFakeCtl {
+    let st: std.sync.Shared<std.sync.Mutex<RpcFakeState>> = std.sync.Shared.new_mutex<RpcFakeState>(RpcFakeState {})
+    fn script(turns: Vec<RpcTurn>, pace_ms: u64) {
+        std.sync.Shared.with_mutex<RpcFakeState, ()>(st, |mut s: RpcFakeState| {
+            s.turns = turns.clone()
+            s.index = 0u64
+            s.pace_ms = pace_ms
+            s.tool_calls = 0u64
+        })
+    }
+    fn set_models(ids: Vec<str>) {
+        std.sync.Shared.with_mutex<RpcFakeState, ()>(st, |mut s: RpcFakeState| { s.models = ids.clone() })
+    }
+    fn next_turn() -> Vec<core.StreamEvent> {
+        std.sync.Shared.with_mutex<RpcFakeState, Vec<core.StreamEvent>>(st, |mut s: RpcFakeState| -> Vec<core.StreamEvent> {
+            if s.turns.len() == 0u64 { return [] }
+            let at: u64 = if s.index < s.turns.len() { s.index } else { s.turns.len() - 1u64 }
+            s.index += 1u64
+            match s.turns.get_cloned(at) {
+                .Some(t) => t.events.clone(),
+                .None => [],
+            }
+        })
+    }
+    fn pace_ms() -> u64 {
+        std.sync.Shared.with_mutex<RpcFakeState, u64>(st, |mut s: RpcFakeState| -> u64 { s.pace_ms })
+    }
+    fn model_ids() -> Vec<str> {
+        std.sync.Shared.with_mutex<RpcFakeState, Vec<str>>(st, |mut s: RpcFakeState| -> Vec<str> { s.models.clone() })
+    }
+    fn tool_count() -> u64 {
+        std.sync.Shared.with_mutex<RpcFakeState, u64>(st, |mut s: RpcFakeState| -> u64 { s.tool_calls })
+    }
+    fn record_tool() {
+        std.sync.Shared.with_mutex<RpcFakeState, ()>(st, |mut s: RpcFakeState| { s.tool_calls += 1u64 })
+    }
+}
+
+priv fn test_pause(ms: u64) -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.millis(ms.to_i64()))?
+        true
+    } catch {
+        std.tasks.Cancelled { .. } => false,
+    }
+}
+
+priv layer RpcProvider: agent.Provider needs { RpcFakeCtl, std.tasks.Tasks } {
+    fn stream(
+        options: core.ProviderOptions,
+        request: core.ProviderRequest,
+        on_event: |core.StreamEvent| -> bool,
+    ) -> core.StreamResult {
+        let _ = options
+        let events: Vec<core.StreamEvent> = RpcFakeCtl.next_turn()
+        let pace: u64 = RpcFakeCtl.pace_ms()
+        let stop: core.StopReason = core.StopReason.End
+        let usage: Option<core.Usage> = .None
+        for ev in events {
+            if std.tasks.CancelToken.is_cancelled(request.cancel) {
+                return core.StreamResult { stop: core.StopReason.Aborted, usage: .None, tool_calls: [] }
+            }
+            let done_event: bool = ev is .Done { .. }
+            match ev.clone() {
+                .Done { stop: s, usage: u } => {
+                    stop = s
+                    usage = u
+                },
+                _ => (),
+            }
+            let keep: bool = on_event(ev.clone())
+            if !keep {
+                return core.StreamResult { stop: core.StopReason.Aborted, usage: .None, tool_calls: [] }
+            }
+            if !done_event && pace > 0u64 {
+                let waited: u64 = 0u64
+                while waited < pace {
+                    if std.tasks.CancelToken.is_cancelled(request.cancel) {
+                        return core.StreamResult { stop: core.StopReason.Aborted, usage: .None, tool_calls: [] }
+                    }
+                    let _ = test_pause(5u64)
+                    waited += 5u64
+                }
+            }
+        }
+        core.StreamResult { stop, usage, tool_calls: [] }
+    }
+    fn models(
+        options: core.ProviderOptions,
+        timeout_ms: u64,
+        cancel: std.tasks.CancelToken,
+    ) -> Result<Vec<sse.Served>, sse.ListModelsError> {
+        let _ = options
+        let _ = timeout_ms
+        let _ = cancel
+        let ids: Vec<str> = RpcFakeCtl.model_ids()
+        let out: Vec<sse.Served> = Vec.with_capacity(ids.len())
+        for id in ids { out.push(sse.Served { id: id.clone(), context_window: .None }) }
+        .Ok(out)
+    }
+}
+
+priv layer RpcToolHost: agent.ToolHost needs { RpcFakeCtl, std.tasks.Tasks } {
+    fn run(name: str, args: std.json.Value, ctx: core.ToolContext) -> core.ToolResult {
+        let _ = args
+        RpcFakeCtl.record_tool()
+        if name == "slow" {
+            let waited: u64 = 0u64
+            while waited < 80u64 {
+                if std.tasks.CancelToken.is_cancelled(ctx.cancel) {
+                    return core.ToolResult { text: "Aborted by user", ok: false }
+                }
+                let _ = test_pause(2u64)
+                waited += 2u64
+            }
+            return core.ToolResult { text: "tool done", ok: true }
+        }
+        core.ToolResult { text: "", ok: true }
+    }
+    fn read_only(name: str) -> bool { let _ = name; false }
+}
+
+priv layer RpcAskExt: agent.Extensions {
+    fn session_start(cwd: str, model: str, mode: str) { let _ = cwd; let _ = model; let _ = mode }
+    fn context(messages: Vec<core.Message>) -> Vec<core.Message> { messages.clone() }
+    fn before_provider_request(mut request: core.ProviderRequest) { let _ = request }
+    fn before_tool(call: core.ToolCall, cancel: std.tasks.CancelToken) -> agent.ExtToolGate {
+        let _ = cancel
+        agent.ExtToolGate {
+            call: call.clone(),
+            decision: core.GateDecision.Ask,
+            reason: .Some("check"),
+            by: .Some("ext"),
+        }
+    }
+    fn tool_result(name: str, output: str) -> str { let _ = name; output.clone() }
+    fn turn_end(message: core.Message) { let _ = message }
+    fn compact(before: u64, after: u64) { let _ = before; let _ = after }
+    fn run_end(result: core.RunResult) { let _ = result }
+    fn agent_event(event: core.AgentEvent) { let _ = event }
+    fn interrupt() {}
+}
+
+priv fn slow_spec() -> core.ToolSpec {
+    core.ToolSpec { name: "slow", description: "slow", schema: core.jsonx.object() }
+}
+
+priv fn make_agent(model: str, system: str, tools: Vec<core.ToolSpec>) -> std.sync.Shared<std.sync.Mutex<agent.AgentState>> {
+    agent.new_agent(agent.AgentOptions {
+        model: model.clone(),
+        provider: core.default_provider_options(""),
+        system: .Some(system.clone()),
+        tools: tools.clone(),
+        max_turns: 8u64,
+        max_cost: 10.0,
+    })
+}
+
+priv fn cmd(kind: str, id: Option<str>) -> std.json.ObjectBuilder {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("type", core.jsonx.str_value(kind))
+    if id is .Some(v) { o.push("id", core.jsonx.str_value(v)) }
+    o
+}
+
+priv fn images_value(images: Vec<core.Image>) -> std.json.Value {
+    let arr: std.json.Value = core.jsonx.array()
+    for img in images {
+        let o: std.json.ObjectBuilder = core.jsonx.builder()
+        o.push("mime", core.jsonx.str_value(img.mime))
+        o.push("data", core.jsonx.str_value(img.data))
+        let _ = core.jsonx.push_item(mut arr, o.finish())
+    }
+    arr
+}
+
+priv fn parsed_lines() -> Vec<std.json.Value> needs { RpcTestOut } {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for raw in RpcTestOut.lines() {
+        let t: str = raw.trim()
+        if t.len() == 0u64 { continue }
+        if core.jsonx.parse_opt(t) is .Some(v) { out.push(v) }
+    }
+    out
+}
+
+priv fn type_of(v: std.json.Value) -> str {
+    core.jsonx.object_get_str(v, "type") ?? ""
+}
+
+priv fn replies() -> Vec<std.json.Value> needs { RpcTestOut } {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for v in parsed_lines() {
+        if type_of(v) != "event" { out.push(v.clone()) }
+    }
+    out
+}
+
+priv fn events() -> Vec<std.json.Value> needs { RpcTestOut } {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for v in parsed_lines() {
+        if type_of(v) == "event" {
+            out.push(core.jsonx.object_get(v, "event") ?? .Null)
+        }
+    }
+    out
+}
+
+priv fn event_names() -> Vec<str> needs { RpcTestOut } {
+    let out: Vec<str> = Vec.new<str>()
+    for ev in events() { out.push(type_of(ev)) }
+    out
+}
+
+priv fn state_field(r: std.json.Value) -> std.json.Value {
+    core.jsonx.object_get(r, "state") ?? .Null
+}
+
+priv fn last_ok() -> Option<std.json.Value> needs { RpcTestOut } {
+    let out: Option<std.json.Value> = .None
+    for r in replies() {
+        if type_of(r) == "ok" { out = .Some(r.clone()) }
+    }
+    out
+}
+
+priv fn prompt_text_turn(text: str) -> RpcTurn {
+    RpcTurn { events: [
+        core.StreamEvent.Text { delta: text.clone() },
+        core.StreamEvent.Done { stop: core.StopReason.End, usage: .None },
+    ] }
+}
+
+priv fn tool_turn() -> RpcTurn {
+    RpcTurn { events: [
+        core.StreamEvent.ToolCall { call: core.ToolCall { id: "c1", name: "slow", args: core.jsonx.object() } },
+        core.StreamEvent.Done { stop: core.StopReason.ToolUse, usage: .None },
+    ] }
+}
+
+priv fn run_prompt_now(
+    rpc: RpcHost,
+) needs {
+    RpcWriter,
+    agent.Provider,
+    agent.ToolHost,
+    agent.Extensions,
+    agent.Events,
+    agent.UsageHook,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    let a = rpc_share_agent(rpc)
+    let s = rpc_share_state(rpc)
+    rpc_prompt_task(a, s)
+    std.sync.Shared.release_mutex(move a)
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv fn approval_id_from_lines() -> Option<str> needs { RpcTestOut } {
+    let out: Option<str> = .None
+    for ev in events() {
+        if type_of(ev) == "approval_request" {
+            out = core.jsonx.object_get_str(ev, "id")
+        }
+    }
+    out
+}
+
+priv fn reply_by_id(id: str) -> Option<std.json.Value> needs { RpcTestOut } {
+    for r in replies() {
+        if core.jsonx.object_get_str(r, "id") == .Some(id.clone()) { return .Some(r.clone()) }
+    }
+    .None
+}
+
+// ---- tests --------------------------------------------------------------------------------
+
+test "rpc prompt streams events and finishes with an ok reply" {
+    provide {
+        RpcTestOut.Mem, RpcWriter.Test, RpcLifecycle.None, RpcFakeCtl.Mem, RpcProvider, RpcToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        CatalogOps.Kinoko, CommandActions.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = make_agent("rpc-model", "", [])
+        defer agent.close_agent(move a)
+        let rpc = rpc_new(a)
+        defer rpc_release(move rpc)
+        RpcFakeCtl.script([prompt_text_turn("hi")], 0u64)
+        let o = cmd("prompt", .Some("1"))
+        o.push("text", core.jsonx.str_value("hello"))
+        assert rpc_dispatch(rpc, core.jsonx.stringify(o.finish()))
+        run_prompt_now(rpc)
+        let evs: Vec<str> = event_names()
+        assert evs.len() >= 4u64
+        assert (evs.get_cloned(0u64) ?? "") == "run_start"
+        assert (evs.get_cloned(1u64) ?? "") == "appended"
+        assert (evs.get_cloned(2u64) ?? "") == "request_start"
+        assert (evs.get_cloned(3u64) ?? "") == "first_token"
+        assert evs.contains("message_delta")
+        assert evs.contains("message_end")
+        assert (evs.get_cloned(evs.len() - 1u64) ?? "") == "run_end"
+        let rs: Vec<std.json.Value> = replies()
+        let first: std.json.Value = rs.get_cloned(0u64) ?? .Null
+        assert type_of(first) == "ok"
+        assert (core.jsonx.object_get_str(first, "id") ?? "") == "1"
+        assert (core.jsonx.object_get_str(first, "text") ?? "") == "started"
+        let last: std.json.Value = rs.get_cloned(rs.len() - 1u64) ?? .Null
+        assert type_of(last) == "ok"
+        assert (core.jsonx.object_get_str(last, "text") ?? "") == "done"
+        assert core.jsonx.object_get_bool(state_field(last), "running") == .Some(false)
+    }
+}
+
+test "rpc steer and follow_up land mid-run and abort cuts it" {
+    provide {
+        RpcTestOut.Mem, RpcWriter.Test, RpcLifecycle.None, RpcFakeCtl.Mem, RpcProvider, RpcToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        CatalogOps.Kinoko, CommandActions.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = make_agent("rpc-model", "", [slow_spec()])
+        defer agent.close_agent(move a)
+        let rpc = rpc_new(a)
+        defer rpc_release(move rpc)
+        RpcFakeCtl.script([tool_turn(), prompt_text_turn("after")], 5u64)
+        let p = cmd("prompt", .None)
+        p.push("text", core.jsonx.str_value("do it"))
+        let ag_h: std.sync.Shared<std.sync.Mutex<agent.AgentState>> = rpc_share_agent(rpc)
+        let st_h: std.sync.Shared<std.sync.Mutex<RpcState>> = rpc_share_state(rpc)
+        scope {
+            assert rpc_dispatch(rpc, core.jsonx.stringify(p.finish()))
+            let task = fork {
+                let aa = std.sync.Shared.share(ag_h)
+                let ss = std.sync.Shared.share(st_h)
+                rpc_prompt_task(aa, ss)
+                std.sync.Shared.release_mutex(move aa)
+                std.sync.Shared.release_mutex(move ss)
+            }
+            let _ = test_pause(15u64)
+            let st = cmd("steer", .None)
+            st.push("text", core.jsonx.str_value("use rg instead"))
+            let _ = rpc_dispatch(rpc, core.jsonx.stringify(st.finish()))
+            let fu = cmd("follow_up", .None)
+            fu.push("text", core.jsonx.str_value("and say why"))
+            let _ = rpc_dispatch(rpc, core.jsonx.stringify(fu.finish()))
+            let ab = cmd("abort", .None)
+            let _ = rpc_dispatch(rpc, core.jsonx.stringify(ab.finish()))
+            let _: () = std.tasks.Task.join_ok(move task)
+        }
+        std.sync.Shared.release_mutex(move ag_h)
+        std.sync.Shared.release_mutex(move st_h)
+        let order: Vec<str> = Vec.new<str>()
+        for raw in RpcTestOut.lines() {
+            let t: str = raw.trim()
+            if t.len() == 0u64 { continue }
+            if core.jsonx.parse_opt(t) is .Some(v) {
+                if type_of(v) == "event" {
+                    order.push("event:${type_of(core.jsonx.object_get(v, "event") ?? .Null)}")
+                } else {
+                    let text: str = core.jsonx.object_get_str(v, "text") ?? (core.jsonx.object_get_str(v, "detail") ?? "")
+                    order.push("${type_of(v)}:${text}")
+                }
+            }
+        }
+        let pos_steer: u64 = 9999u64
+        let pos_follow: u64 = 9999u64
+        let pos_abort: u64 = 9999u64
+        let pos_end: u64 = 9999u64
+        for i in 0..order.len() {
+            let label: str = order.get_cloned(i) ?? ""
+            if label == "ok:steering" { pos_steer = i }
+            if label == "ok:follow up queued" { pos_follow = i }
+            if label == "ok:aborting" { pos_abort = i }
+            if label == "event:run_end" { pos_end = i }
+        }
+        assert pos_steer < pos_follow
+        assert pos_follow < pos_abort
+        assert pos_abort < pos_end
+        let ok_last: Option<std.json.Value> = last_ok()
+        assert ok_last is .Some(v) && (core.jsonx.object_get_str(v, "text") ?? "") == "aborted"
+        let evs: Vec<str> = event_names()
+        assert (evs.get_cloned(0u64) ?? "") == "run_start"
+        assert (evs.get_cloned(evs.len() - 1u64) ?? "") == "run_end"
+        assert evs.contains("tool_start")
+    }
+}
+
+test "rpc second prompt while busy is refused, not silently queued" {
+    provide {
+        RpcTestOut.Mem, RpcWriter.Test, RpcLifecycle.None, RpcFakeCtl.Mem, RpcProvider, RpcToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        CatalogOps.Kinoko, CommandActions.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = make_agent("rpc-model", "", [])
+        defer agent.close_agent(move a)
+        let rpc = rpc_new(a)
+        defer rpc_release(move rpc)
+        RpcFakeCtl.script([prompt_text_turn("a")], 0u64)
+        let p1 = cmd("prompt", .None)
+        p1.push("text", core.jsonx.str_value("first"))
+        let p2 = cmd("prompt", .None)
+        p2.push("text", core.jsonx.str_value("second"))
+        assert rpc_dispatch(rpc, core.jsonx.stringify(p1.finish()))
+        let _ = rpc_dispatch(rpc, core.jsonx.stringify(p2.finish()))
+        let rs: Vec<std.json.Value> = replies()
+        let second: std.json.Value = rs.get_cloned(1u64) ?? .Null
+        assert type_of(second) == "error"
+        assert (core.jsonx.object_get_str(second, "detail") ?? "") == "a run is in progress: use steer or follow_up"
+        run_prompt_now(rpc)
+    }
+}
+
+test "rpc steer and follow_up without a run are errors" {
+    provide {
+        RpcTestOut.Mem, RpcWriter.Test, RpcLifecycle.None, RpcFakeCtl.Mem, RpcProvider, RpcToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        CatalogOps.Kinoko, CommandActions.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = make_agent("rpc-model", "", [])
+        defer agent.close_agent(move a)
+        let rpc = rpc_new(a)
+        defer rpc_release(move rpc)
+        let s1 = cmd("steer", .None)
+        s1.push("text", core.jsonx.str_value("too early"))
+        let s2 = cmd("follow_up", .None)
+        s2.push("text", core.jsonx.str_value("also early"))
+        let s3 = cmd("steer", .None)
+        s3.push("text", core.jsonx.str_value("   "))
+        let _ = rpc_dispatch(rpc, core.jsonx.stringify(s1.finish()))
+        let _ = rpc_dispatch(rpc, core.jsonx.stringify(s2.finish()))
+        let _ = rpc_dispatch(rpc, core.jsonx.stringify(s3.finish()))
+        let rs: Vec<std.json.Value> = replies()
+        assert (core.jsonx.object_get_str(rs.get_cloned(0u64) ?? .Null, "detail") ?? "") == "no run in progress"
+        assert (core.jsonx.object_get_str(rs.get_cloned(1u64) ?? .Null, "detail") ?? "") == "no run in progress"
+        assert (core.jsonx.object_get_str(rs.get_cloned(2u64) ?? .Null, "detail") ?? "") == "steer needs text"
+    }
+}
+
+test "rpc get_state reports model, message count and running" {
+    provide {
+        RpcTestOut.Mem, RpcWriter.Test, RpcLifecycle.None, RpcFakeCtl.Mem, RpcProvider, RpcToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        CatalogOps.Kinoko, CommandActions.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = make_agent("rpc-model", "", [])
+        defer agent.close_agent(move a)
+        let rpc = rpc_new(a)
+        defer rpc_release(move rpc)
+        let _ = rpc_dispatch(rpc, core.jsonx.stringify(cmd("get_state", .Some("s1")).finish()))
+        let _ = rpc_dispatch(rpc, core.jsonx.stringify(cmd("get_state", .Some("s1b")).finish()))
+        let st0: std.json.Value = state_field(reply_by_id("s1") ?? .Null)
+        assert core.jsonx.object_get_bool(st0, "running") == .Some(false)
+        assert (core.jsonx.object_get_str(st0, "model") ?? "") == "rpc-model"
+        assert core.jsonx.object_get_u64(st0, "messages") == .Some(0u64)
+        RpcFakeCtl.script([prompt_text_turn("x")], 0u64)
+        let p = cmd("prompt", .None)
+        p.push("text", core.jsonx.str_value("go"))
+        assert rpc_dispatch(rpc, core.jsonx.stringify(p.finish()))
+        let _ = rpc_dispatch(rpc, core.jsonx.stringify(cmd("get_state", .Some("s2")).finish()))
+        let st_live: std.json.Value = state_field(reply_by_id("s2") ?? .Null)
+        assert core.jsonx.object_get_bool(st_live, "running") == .Some(true)
+        run_prompt_now(rpc)
+        let _ = rpc_dispatch(rpc, core.jsonx.stringify(cmd("get_state", .Some("s3")).finish()))
+        let st3: std.json.Value = state_field(reply_by_id("s3") ?? .Null)
+        assert core.jsonx.object_get_bool(st3, "running") == .Some(false)
+    }
+}
+
+test "rpc get_messages returns conversation, images reach the message, state names session/cwd" {
+    provide {
+        RpcTestOut.Mem, RpcWriter.Test, RpcLifecycle.None, RpcFakeCtl.Mem, RpcProvider, RpcToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        CatalogOps.Kinoko, CommandActions.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = make_agent("m", "", [])
+        defer agent.close_agent(move a)
+        let no_cmd: Option<CommandHost> = .None
+        let rpc = rpc_new_full(a, move no_cmd, .Some("m"), .Some("s-9"), .Some("/p"))
+        defer rpc_release(move rpc)
+        RpcFakeCtl.script([prompt_text_turn("a cat")], 0u64)
+        let img: core.Image = core.Image { mime: "image/png", data: "QUJD" }
+        let p = cmd("prompt", .None)
+        p.push("text", core.jsonx.str_value("what is this?"))
+        p.push("images", images_value([img]))
+        assert rpc_dispatch(rpc, core.jsonx.stringify(p.finish()))
+        run_prompt_now(rpc)
+        let _ = rpc_dispatch(rpc, core.jsonx.stringify(cmd("get_messages", .Some("m")).finish()))
+        let _ = rpc_dispatch(rpc, core.jsonx.stringify(cmd("get_state", .Some("s")).finish()))
+        let msgs: Vec<std.json.Value> = core.jsonx.array_elems(core.jsonx.object_get(reply_by_id("m") ?? .Null, "messages") ?? .Null) ?? []
+        assert msgs.len() == 2u64
+        let u0: std.json.Value = msgs.get_cloned(0u64) ?? .Null
+        assert (core.jsonx.object_get_str(u0, "role") ?? "") == "user"
+        assert (core.jsonx.object_get_str(u0, "content") ?? "") == "what is this?"
+        let imgs: Vec<std.json.Value> = core.jsonx.array_elems(core.jsonx.object_get(u0, "images") ?? .Null) ?? []
+        assert imgs.len() == 1u64
+        assert (core.jsonx.object_get_str(imgs.get_cloned(0u64) ?? .Null, "data") ?? "") == "QUJD"
+        let u1: std.json.Value = msgs.get_cloned(1u64) ?? .Null
+        assert (core.jsonx.object_get_str(u1, "role") ?? "") == "assistant"
+        assert (core.jsonx.object_get_str(u1, "content") ?? "") == "a cat"
+        let st: std.json.Value = state_field(reply_by_id("s") ?? .Null)
+        assert (core.jsonx.object_get_str(st, "session") ?? "") == "s-9"
+        assert (core.jsonx.object_get_str(st, "cwd") ?? "") == "/p"
+    }
+}
+
+test "rpc bad input is answered and never thrown" {
+    provide {
+        RpcTestOut.Mem, RpcWriter.Test, RpcLifecycle.None, RpcFakeCtl.Mem, RpcProvider, RpcToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        CatalogOps.Kinoko, CommandActions.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = make_agent("rpc-model", "", [])
+        defer agent.close_agent(move a)
+        let rpc = rpc_new(a)
+        defer rpc_release(move rpc)
+        let _ = rpc_dispatch(rpc, "not json at all")
+        let _ = rpc_dispatch(rpc, "{\"no\":\"type\"}")
+        let _ = rpc_dispatch(rpc, "{\"type\":\"nope\"}")
+        let p = cmd("prompt", .None)
+        p.push("text", core.jsonx.str_value("   "))
+        let _ = rpc_dispatch(rpc, core.jsonx.stringify(p.finish()))
+        let rs: Vec<std.json.Value> = replies()
+        assert (core.jsonx.object_get_str(rs.get_cloned(0u64) ?? .Null, "detail") ?? "") == "not JSON: not json at all"
+        assert (core.jsonx.object_get_str(rs.get_cloned(1u64) ?? .Null, "detail") ?? "") == "expected {\"type\": \"...\", \"text\": \"...\"}"
+        assert (core.jsonx.object_get_str(rs.get_cloned(2u64) ?? .Null, "detail") ?? "") == "unknown command: nope"
+        assert (core.jsonx.object_get_str(rs.get_cloned(3u64) ?? .Null, "detail") ?? "") == "prompt needs text"
+    }
+}
+
+test "rpc aborted run reports partial message before run_end" {
+    provide {
+        RpcTestOut.Mem, RpcWriter.Test, RpcLifecycle.None, RpcFakeCtl.Mem, RpcProvider, RpcToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        CatalogOps.Kinoko, CommandActions.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = make_agent("rpc-model", "", [])
+        defer agent.close_agent(move a)
+        let rpc = rpc_new(a)
+        defer rpc_release(move rpc)
+        RpcFakeCtl.script([prompt_text_turn("half")], 40u64)
+        let p = cmd("prompt", .None)
+        p.push("text", core.jsonx.str_value("go"))
+        let ag_h: std.sync.Shared<std.sync.Mutex<agent.AgentState>> = rpc_share_agent(rpc)
+        let st_h: std.sync.Shared<std.sync.Mutex<RpcState>> = rpc_share_state(rpc)
+        scope {
+            assert rpc_dispatch(rpc, core.jsonx.stringify(p.finish()))
+            let task = fork {
+                let aa = std.sync.Shared.share(ag_h)
+                let ss = std.sync.Shared.share(st_h)
+                rpc_prompt_task(aa, ss)
+                std.sync.Shared.release_mutex(move aa)
+                std.sync.Shared.release_mutex(move ss)
+            }
+            let _ = test_pause(10u64)
+            let _ = rpc_dispatch(rpc, core.jsonx.stringify(cmd("abort", .None).finish()))
+            let _: () = std.tasks.Task.join_ok(move task)
+        }
+        std.sync.Shared.release_mutex(move ag_h)
+        std.sync.Shared.release_mutex(move st_h)
+        let evs: Vec<str> = event_names()
+        assert (evs.get_cloned(evs.len() - 1u64) ?? "") == "run_end"
+        let i_msg: u64 = loop (i: u64 = 0u64) {
+            if i >= evs.len() { break 9999u64 }
+            if (evs.get_cloned(i) ?? "") == "message_end" { break i }
+            continue(i + 1u64)
+        }
+        let i_end: u64 = loop (i: u64 = 0u64) {
+            if i >= evs.len() { break 9999u64 }
+            if (evs.get_cloned(i) ?? "") == "run_end" { break i }
+            continue(i + 1u64)
+        }
+        assert i_msg < 9999u64 && i_msg < i_end
+        let msgs: Vec<core.Message> = agent.agent_messages(a)
+        let last: core.Message = msgs.get_cloned(msgs.len() - 1u64) ?? core.Message { id: "", role: core.Role.Assistant }
+        assert last.stop == .Some(core.StopReason.Aborted)
+    }
+}
+
+test "rpc every output line is complete JSON" {
+    provide {
+        RpcTestOut.Mem, RpcWriter.Test, RpcLifecycle.None, RpcFakeCtl.Mem, RpcProvider, RpcToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        CatalogOps.Kinoko, CommandActions.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = make_agent("rpc-model", "", [])
+        defer agent.close_agent(move a)
+        let rpc = rpc_new(a)
+        defer rpc_release(move rpc)
+        RpcFakeCtl.script([prompt_text_turn("one\ntwo")], 0u64)
+        let p = cmd("prompt", .None)
+        p.push("text", core.jsonx.str_value("go"))
+        assert rpc_dispatch(rpc, core.jsonx.stringify(p.finish()))
+        run_prompt_now(rpc)
+        let lines: Vec<str> = RpcTestOut.lines()
+        assert lines.len() > 0u64
+        for raw in lines {
+            let t: str = raw.trim()
+            assert t.len() > 0u64
+            assert core.jsonx.parse_opt(t) is .Some(_)
+        }
+        let evs: Vec<std.json.Value> = events()
+        let deltas: u64 = 0u64
+        for ev in evs {
+            if type_of(ev) == "message_delta" { deltas += 1u64 }
+        }
+        assert deltas == 1u64
+    }
+}
+
+test "rpc approve answers an approval_request; second answer refused; bad input answered" {
+    provide {
+        RpcTestOut.Mem, RpcWriter.Test, RpcLifecycle.None, RpcFakeCtl.Mem, RpcProvider, RpcToolHost,
+        agent.Events.None, RpcAskExt, agent.UsageHook.None,
+        CatalogOps.Kinoko, CommandActions.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = make_agent("m", "", [slow_spec()])
+        defer agent.close_agent(move a)
+        let rpc = rpc_new(a)
+        defer rpc_release(move rpc)
+        RpcFakeCtl.script([tool_turn(), prompt_text_turn("done")], 1u64)
+        let p = cmd("prompt", .None)
+        p.push("text", core.jsonx.str_value("go"))
+        let ag_h: std.sync.Shared<std.sync.Mutex<agent.AgentState>> = rpc_share_agent(rpc)
+        let st_h: std.sync.Shared<std.sync.Mutex<RpcState>> = rpc_share_state(rpc)
+        scope {
+            assert rpc_dispatch(rpc, core.jsonx.stringify(p.finish()))
+            let task = fork {
+                let aa = std.sync.Shared.share(ag_h)
+                let ss = std.sync.Shared.share(st_h)
+                rpc_prompt_task(aa, ss)
+                std.sync.Shared.release_mutex(move aa)
+                std.sync.Shared.release_mutex(move ss)
+            }
+            let req_id: str = loop (k: u64 = 0u64) {
+                if k >= 400u64 { break "" }
+                match approval_id_from_lines() {
+                    .Some(v) => break v,
+                    .None => { let _ = test_pause(2u64); continue(k + 1u64) },
+                }
+            }
+            assert req_id.len() > 0u64
+            let bad = cmd("approve", .Some("x"))
+            let _ = rpc_dispatch(rpc, core.jsonx.stringify(bad.finish()))
+            let a1 = cmd("approve", .Some("a1"))
+            a1.push("request", core.jsonx.str_value(req_id))
+            a1.push("allow", core.jsonx.bool_value(true))
+            let _ = rpc_dispatch(rpc, core.jsonx.stringify(a1.finish()))
+            let a2 = cmd("approve", .Some("a2"))
+            a2.push("request", core.jsonx.str_value(req_id))
+            a2.push("allow", core.jsonx.bool_value(false))
+            let _ = rpc_dispatch(rpc, core.jsonx.stringify(a2.finish()))
+            let _: () = std.tasks.Task.join_ok(move task)
+        }
+        std.sync.Shared.release_mutex(move ag_h)
+        std.sync.Shared.release_mutex(move st_h)
+        let bad_r: std.json.Value = reply_by_id("x") ?? .Null
+        assert (core.jsonx.object_get_str(bad_r, "detail") ?? "") == "approve needs request and allow"
+        let ok_r: std.json.Value = reply_by_id("a1") ?? .Null
+        assert type_of(ok_r) == "ok"
+        assert (core.jsonx.object_get_str(ok_r, "text") ?? "") == "allowed"
+        let second: std.json.Value = reply_by_id("a2") ?? .Null
+        assert type_of(second) == "error"
+        let end_found: bool = false
+        for ev in events() {
+            if type_of(ev) == "approval_end" {
+                if core.jsonx.object_get_bool(ev, "allow") == .Some(true) {
+                    if (core.jsonx.object_get_str(ev, "by") ?? "") == "app" { end_found = true }
+                }
+            }
+        }
+        assert end_found
+        let msgs: Vec<core.Message> = agent.agent_messages(a)
+        let tool_msg: Option<core.Message> = .None
+        for m in msgs { if m.role is core.Role.Tool { tool_msg = .Some(m.clone()) } }
+        assert tool_msg is .Some(m) && m.content == "tool done"
+    }
+}
+
+test "rpc inspect reports what the model sees" {
+    provide {
+        RpcTestOut.Mem, RpcWriter.Test, RpcLifecycle.None, RpcFakeCtl.Mem, RpcProvider, RpcToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        CatalogOps.Kinoko, CommandActions.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = make_agent("rpc-model", "", [])
+        defer agent.close_agent(move a)
+        let rpc = rpc_new(a)
+        defer rpc_release(move rpc)
+        let i1 = cmd("inspect", .Some("i1"))
+        i1.push("what", core.jsonx.str_value("request"))
+        let _ = rpc_dispatch(rpc, core.jsonx.stringify(i1.finish()))
+        let i2 = cmd("inspect", .Some("i2"))
+        i2.push("what", core.jsonx.str_value("nonsense"))
+        let _ = rpc_dispatch(rpc, core.jsonx.stringify(i2.finish()))
+        let i3 = cmd("inspect", .Some("i3"))
+        i3.push("what", core.jsonx.str_value("system"))
+        let _ = rpc_dispatch(rpc, core.jsonx.stringify(i3.finish()))
+        let r1: std.json.Value = reply_by_id("i1") ?? .Null
+        assert type_of(r1) == "error"
+        assert (core.jsonx.object_get_str(r1, "detail") ?? "") == "nothing sent to the model yet"
+        assert type_of(reply_by_id("i2") ?? .Null) == "error"
+        let r3: std.json.Value = reply_by_id("i3") ?? .Null
+        assert type_of(r3) == "ok"
+        assert (core.jsonx.object_get_str(r3, "data") ?? "") == ""
+        RpcFakeCtl.script([prompt_text_turn("x")], 0u64)
+        let p = cmd("prompt", .Some("p"))
+        p.push("text", core.jsonx.str_value("hi"))
+        assert rpc_dispatch(rpc, core.jsonx.stringify(p.finish()))
+        run_prompt_now(rpc)
+        let i4 = cmd("inspect", .Some("i4"))
+        i4.push("what", core.jsonx.str_value("request"))
+        let _ = rpc_dispatch(rpc, core.jsonx.stringify(i4.finish()))
+        let r4: std.json.Value = reply_by_id("i4") ?? .Null
+        let data: std.json.Value = core.jsonx.object_get(r4, "data") ?? .Null
+        assert (core.jsonx.object_get_str(data, "model") ?? "") == "rpc-model"
+        let msgs: Vec<std.json.Value> = core.jsonx.array_elems(core.jsonx.object_get(data, "messages") ?? .Null) ?? []
+        assert msgs.len() == 1u64
+        assert (core.jsonx.object_get_str(msgs.get_cloned(0u64) ?? .Null, "content") ?? "") == "hi"
+    }
+}
+
+test "rpc serve_stdio reads JSONL lines, streams a prompt, and closes on EOF" {
+    provide {
+        RpcTestOut.Mem, RpcWriter.Test, RpcLifeCtl.Mem, RpcLifecycle.Test, RpcFakeCtl.Mem, RpcProvider, RpcToolHost,
+        agent.Events.None, agent.Extensions.None, agent.UsageHook.None,
+        CatalogOps.Kinoko, CommandActions.None,
+        std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let a = make_agent("rpc-model", "", [])
+        defer agent.close_agent(move a)
+        let rpc = rpc_new(a)
+        RpcFakeCtl.script([prompt_text_turn("hi")], 0u64)
+        std.sys.Stdio.Capture.feed_text("not json\n{\"type\":\"prompt\",\"id\":\"p\",\"text\":\"hello\"}\n")
+        serve_stdio(move rpc)
+        assert RpcLifeCtl.close_count() == 1u64
+        let rs: Vec<std.json.Value> = replies()
+        assert rs.len() >= 2u64
+        let first: std.json.Value = rs.get_cloned(0u64) ?? .Null
+        assert type_of(first) == "error"
+        assert (core.jsonx.object_get_str(first, "detail") ?? "") == "not JSON: not json"
+        let last: std.json.Value = rs.get_cloned(rs.len() - 1u64) ?? .Null
+        assert type_of(last) == "ok"
+        assert (core.jsonx.object_get_str(last, "id") ?? "") == "p"
+        assert (core.jsonx.object_get_str(last, "text") ?? "") == "done"
+        let evs: Vec<str> = event_names()
+        assert evs.contains("run_start") && evs.contains("run_end")
+    }
+}

@@ -1,0 +1,621 @@
+/// Raw terminal input: the pure incremental KeyParser ported 1-1 from Kinoko's term.ts, plus the
+/// thin raw-mode/terminal-size lifecycle (`Term`). No alternate screen anywhere.
+namespace kterm;
+
+@derive(Copy, Eq, Show)
+pub enum KeyName {
+    Char,
+    Mouse,
+    Paste,
+    Enter,
+    ShiftEnter,
+    Escape,
+    Tab,
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    CtrlC,
+    CtrlD,
+    CtrlA,
+    CtrlE,
+    CtrlK,
+    CtrlU,
+    CtrlW,
+    CtrlP,
+    CtrlN,
+    CtrlL,
+    CtrlT,
+    CtrlO,
+    CtrlV,
+    CtrlSpace,
+    SizeReport,
+    CursorReport,
+    DeviceAttributes,
+    Unknown,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SizeOf { Window, Screen, Cell }
+@derive(Copy, Eq, Show)
+pub enum Wheel { None, Up, Down }
+
+@derive(Copy, Eq, Show)
+pub struct KeySize { pub of: SizeOf, pub width: u64, pub height: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct KeyAt { pub row: u64, pub col: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct KeyMouse {
+    pub x: u64,
+    pub y: u64,
+    pub button: u64,
+    pub press: bool,
+    pub wheel: Wheel = .None,
+    pub r#move: bool = false,
+}
+
+pub struct Key {
+    pub name: KeyName
+    pub char: Option<str> = Option<str>.None
+    pub size: Option<KeySize> = Option<KeySize>.None
+    pub at: Option<KeyAt> = Option<KeyAt>.None
+    pub attributes: Vec<u32> = []
+    pub mouse: Option<KeyMouse> = Option<KeyMouse>.None
+    pub alt: bool = false
+    pub ctrl: bool = false
+}
+
+pub fn Key.simple(name: KeyName) -> Key { Key { name } }
+pub fn Key.with_char(name: KeyName, ch: str, alt: bool) -> Key { Key { name, char: Option.Some(ch.clone()), alt } }
+pub fn Key.ctrl_c() -> Key { Key.simple(.CtrlC) }
+
+const PASTE_START: str = "\u{1b}[200~";
+const PASTE_END: str = "\u{1b}[201~";
+
+/// XTWINOPS window/screen/cell pixel size query (answers arrive as size-report keys).
+pub const SIZE_QUERY: str = "\u{1b}[14;2t\u{1b}[15t\u{1b}[16t";
+/// Start: bracketed paste on, kitty keyboard level 1 (push), DA1 probe, pixel size query.
+pub const START_SEQUENCE: str = "\u{1b}[?2004h\u{1b}[>1u\u{1b}[c";
+/// Stop: kitty pop, paste/mouse off, cursor shown.
+pub const STOP_SEQUENCE: str = "\u{1b}[<u\u{1b}[?2004l\u{1b}[?1003l\u{1b}[?1000l\u{1b}[?1006l\u{1b}[?25h";
+
+struct CsiResult {
+    complete: bool
+    key: Key
+    length: u64
+}
+
+/// Incremental raw-input key parser: chunks can arrive split anywhere, and a paste payload may span
+/// chunks. A lone ESC at the end of a chunk is held for flush() (one frame).
+pub struct KeyParser {
+    pending: str = ""
+    paste_mode: bool = false
+    paste_buf: str = ""
+}
+
+pub fn KeyParser.new() -> KeyParser { KeyParser { pending: "", paste_mode: false, paste_buf: "" } }
+
+pub fn KeyParser.pasting(k: KeyParser) -> bool { k.paste_mode }
+
+pub fn KeyParser.push(mut k: KeyParser, chunk: str) -> Vec<Key> {
+    let keys: Vec<Key> = []
+    let text: str = std.text.with_capacity(k.pending.len + chunk.len + 8u64)
+    text.push(k.pending)
+    text.push(chunk)
+    k.pending = ""
+    let n: u64 = text.len()
+    let i: u64 = 0
+    while i < n {
+        if k.paste_mode {
+            let rest: str = text[i..n].clone()
+            let end: Option<u64> = find_at(rest, 0u64, PASTE_END)
+            match end {
+                .Some(rel_end) => {
+                    let abs_end: u64 = i + rel_end
+                    let piece: str = text[i..abs_end].clone()
+                    k.paste_buf.push(piece)
+                    keys.push(Key { name: .Paste, char: Option.Some(k.paste_buf.clone()) })
+                    k.paste_buf.clear()
+                    k.paste_mode = false
+                    i = abs_end + PASTE_END.len()
+                    continue
+                },
+                .None => {
+                    let hold: u64 = partial_suffix(rest, PASTE_END)
+                    let keep_to: u64 = if hold > 0u64 { i + rest.len() - hold } else { n }
+                    let piece: str = text[i..keep_to].clone()
+                    k.paste_buf.push(piece)
+                    if hold > 0u64 { k.pending = text[keep_to..n].clone() }
+                    return keys
+                },
+            }
+        }
+        let rest: str = text[i..n].clone()
+        if at_start(rest, 0u64, PASTE_START) {
+            k.paste_mode = true
+            i += PASTE_START.len()
+            continue
+        }
+        if at_start(rest, 0u64, "\u{1b}[") {
+            let seq: CsiResult = csi(rest)
+            if !seq.complete {
+                if rest.len() < 32u64 {
+                    k.pending = rest
+                    return keys
+                }
+                i += 1u64
+                continue
+            }
+            keys.push(seq.key)
+            i += seq.length
+            continue
+        }
+        if at_start(rest, 0u64, "\u{1b}O") && rest.len() >= 3u64 {
+            let fin: u8 = rest.byte(2u64)
+            let name: Option<KeyName> = if fin == 'M' { Option.Some(.Enter) } else { csi_single(fin) }
+            match name {
+                .Some(v) => keys.push(Key.simple(v)),
+                .None => keys.push(Key.simple(.Unknown)),
+            }
+            i += 3u64
+            continue
+        }
+        if at_start(rest, 0u64, "\u{1b}\r") || at_start(rest, 0u64, "\u{1b}\n") {
+            keys.push(Key.simple(.ShiftEnter))
+            i += 2u64
+            continue
+        }
+        if rest.byte(0u64) == 27u8 {
+            if rest.len() == 1u64 {
+                k.pending = rest
+                return keys
+            }
+            if rest.byte(1u64) == 27u8 {
+                keys.push(Key.simple(.Escape))
+                i += 1u64
+                continue
+            }
+            let d: std.text.Decoded = std.text.decode_char(rest, 1u64)
+            let step: u64 = if d.len == 0u64 { 1u64 } else { d.len }
+            let alt_text: str = rest[1u64..1u64 + step].clone()
+            let alt_code: u32 = d.c
+            if step == 1u64 {
+                match ctrl_from_byte(alt_code.to_u8()) {
+                    .Some(n) => keys.push(Key { name: n, alt: true }),
+                    .None => keys.push(Key { name: .Char, char: Option.Some(alt_text), alt: true }),
+                }
+            } else {
+                keys.push(Key { name: .Char, char: Option.Some(alt_text), alt: true })
+            }
+            i += 1u64 + step
+            continue
+        }
+        // Plain scalar or control byte.
+        let d: std.text.Decoded = std.text.decode_char(text, i)
+        let step: u64 = if d.len == 0u64 { 1u64 } else { d.len }
+        if step == 1u64 {
+            let b: u8 = d.c.to_u8()
+            match ctrl_from_byte(b) {
+                .Some(n) => keys.push(Key.simple(n)),
+                .None => keys.push(Key { name: .Char, char: Option.Some(text[i..i + step].clone()) }),
+            }
+        } else {
+            keys.push(Key { name: .Char, char: Option.Some(text[i..i + step].clone()) })
+        }
+        i += step
+    }
+    keys
+}
+
+/// Call once per frame: a held lone ESC becomes Escape, anything else half-arrived is discarded.
+pub fn KeyParser.flush(mut k: KeyParser) -> Vec<Key> {
+    let held: str = k.pending.clone()
+    k.pending = ""
+    if held == "\u{1b}" { [Key.simple(.Escape)] } else { [] }
+}
+
+priv fn at_start(s: str, at: u64, prefix: str) -> bool {
+    if at + prefix.len() > s.len() { return false }
+    let p: [u8] = prefix
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if s.byte(at + i) != prefix.byte(i) { return false }
+        i += 1u64
+    }
+    let _ = p
+    true
+}
+
+priv fn find_at(s: str, from: u64, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 { return Option.Some(from) }
+    if from + needle.len() > s.len() { return Option.None }
+    let i: u64 = from
+    while i + needle.len() <= s.len() {
+        if at_start(s, i, needle) { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+/// Length of the longest proper prefix of `marker` that is also a suffix of `s`.
+priv fn partial_suffix(s: str, marker: str) -> u64 {
+    let max_k: u64 = std.num.min<u64>(marker.len() - 1u64, s.len())
+    let k: u64 = max_k
+    while k > 0u64 {
+        let start: u64 = s.len() - k
+        let ok: bool = for j in 0..k { if s.byte(start + j) != marker.byte(j) { break false } } else { true }
+        if ok { return k }
+        k -= 1u64
+    }
+    0u64
+}
+
+priv fn ctrl_from_byte(b: u8) -> Option<KeyName> {
+    if b == 0u8 { Option.Some(.CtrlSpace) }
+    else if b == 3u8 { Option.Some(.CtrlC) }
+    else if b == 4u8 { Option.Some(.CtrlD) }
+    else if b == 1u8 { Option.Some(.CtrlA) }
+    else if b == 5u8 { Option.Some(.CtrlE) }
+    else if b == 11u8 { Option.Some(.CtrlK) }
+    else if b == 21u8 { Option.Some(.CtrlU) }
+    else if b == 23u8 { Option.Some(.CtrlW) }
+    else if b == 16u8 { Option.Some(.CtrlP) }
+    else if b == 14u8 { Option.Some(.CtrlN) }
+    else if b == 12u8 { Option.Some(.CtrlL) }
+    else if b == 20u8 { Option.Some(.CtrlT) }
+    else if b == 15u8 { Option.Some(.CtrlO) }
+    else if b == 22u8 { Option.Some(.CtrlV) }
+    else if b == 127u8 || b == 8u8 { Option.Some(.Backspace) }
+    else if b == 13u8 { Option.Some(.Enter) }
+    else if b == 10u8 { Option.Some(.ShiftEnter) }
+    else if b == 9u8 { Option.Some(.Tab) }
+    else { Option.None }
+}
+
+priv fn csi_single(fin: u8) -> Option<KeyName> {
+    if fin == 'A' { Option.Some(.Up) }
+    else if fin == 'B' { Option.Some(.Down) }
+    else if fin == 'C' { Option.Some(.Right) }
+    else if fin == 'D' { Option.Some(.Left) }
+    else if fin == 'H' { Option.Some(.Home) }
+    else if fin == 'F' { Option.Some(.End) }
+    else { Option.None }
+}
+
+priv fn csi_tilde(params: str) -> Option<KeyName> {
+    if params == "1" { Option.Some(.Home) }
+    else if params == "3" { Option.Some(.Delete) }
+    else if params == "4" { Option.Some(.End) }
+    else if params == "5" { Option.Some(.PageUp) }
+    else if params == "6" { Option.Some(.PageDown) }
+    else { Option.None }
+}
+
+priv fn csi_name_token(params: str, fin: u8) -> Option<KeyName> {
+    if fin == '~' { return csi_tilde(params) }
+    csi_single(fin)
+}
+
+priv fn parse_num(s: str) -> u64 {
+    if s.len() == 0u64 { return 0u64 }
+    let parsed: Option<u64> = try { Option.Some(std.text.parse_u64(s)?) } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow {} => Option.None,
+    }
+    match parsed { .Some(v) => v, .None => 0u64 }
+}
+
+priv fn first_field(s: str) -> str {
+    let hit: u64 = std.text.find_byte_in(s, 0u64, s.len(), 58u8)
+    if hit >= s.len() { s.clone() } else { s[0..hit].clone() }
+}
+
+/// Parses one CSI sequence starting at index 0 of `s`. `complete=false` when still incomplete.
+priv fn csi(s: str) -> CsiResult {
+    let unknown: CsiResult = CsiResult { complete: false, key: Key.simple(.Unknown), length: 0u64 }
+    // Find the first A-Za-z~ after the ESC[ (exactly the JS /[A-Za-z~]/ search on body).
+    let body_at: u64 = 2u64
+    let i: u64 = body_at
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '~' {
+            break
+        }
+        i += 1u64
+    }
+    if i >= s.len() { return unknown }
+    let final_byte: u8 = s.byte(i)
+    let final_pos: u64 = i
+    let params: str = s[body_at..final_pos].clone()
+    let length: u64 = final_pos + 1u64
+    // final "u": Kitty keyboard protocol.
+    if final_byte == 'u' {
+        return CsiResult { complete: true, key: kitty_key(params), length }
+    }
+    // SGR mouse: CSI < button;x;y M/m
+    if params.starts_with("<") && (final_byte == 'M' || final_byte == 'm') {
+        let body: str = params[1u64..params.len()].clone()
+        let fields: Vec<str> = body.split(";")
+        let button: u64 = if fields.len() > 0u64 { parse_num(fields[0]) } else { 0u64 }
+        let x: u64 = if fields.len() > 1u64 { parse_num(fields[1]) } else { 0u64 }
+        let y: u64 = if fields.len() > 2u64 { parse_num(fields[2]) } else { 0u64 }
+        let wheel: Wheel = if (button & 64u64) != 0u64 {
+            if (button & 1u64) == 0u64 { .Up } else { .Down }
+        } else { .None }
+        let is_move: bool = (button & 32u64) != 0u64 && wheel is .None
+        let mouse: KeyMouse = KeyMouse {
+            x,
+            y,
+            button: button & 3u64,
+            press: final_byte == 'M' && !is_move,
+            wheel,
+            r#move: is_move,
+        }
+        return CsiResult { complete: true, key: Key { name: .Mouse, mouse: Option.Some(mouse) }, length }
+    }
+    if final_byte == 't' {
+        return CsiResult { complete: true, key: size_report(params), length }
+    }
+    if final_byte == 'c' && params.starts_with("?") {
+        let attrs: Vec<u32> = []
+        let body: str = params[1u64..params.len()].clone()
+        let parts: Vec<str> = body.split(";")
+        for j in 0..parts.len() {
+            let p: str = parts[j]
+            if p.len() > 0u64 { attrs.push(parse_num(p).to_u32()) }
+        }
+        return CsiResult { complete: true, key: Key { name: .DeviceAttributes, attributes: attrs }, length }
+    }
+    if final_byte == 'R' {
+        let parts: Vec<str> = params.split(";")
+        let row: u64 = if parts.len() > 0u64 { parse_num(parts[0]) } else { 0u64 }
+        let col: u64 = if parts.len() > 1u64 { parse_num(parts[1]) } else { 0u64 }
+        if row != 0u64 && col != 0u64 {
+            return CsiResult { complete: true, key: Key { name: .CursorReport, at: Option.Some(KeyAt { row, col }) }, length }
+        }
+        return CsiResult { complete: true, key: Key.simple(.Unknown), length }
+    }
+    if final_byte == '~' {
+        let name: KeyName = csi_tilde(params) ?? .Unknown
+        let _ = name
+        return CsiResult { complete: true, key: Key.simple(csi_tilde(params) ?? .Unknown), length }
+    }
+    let name_opt: Option<KeyName> = csi_single(final_byte)
+    match name_opt {
+        .None => CsiResult { complete: true, key: Key.simple(.Unknown), length },
+        .Some(name) => {
+            let parts: Vec<str> = params.split(";")
+            let modifier: str = if parts.len() > 0u64 { parts[parts.len() - 1u64] } else { "" }
+            let alt: bool = modifier == "3"
+            let ctrl: bool = modifier == "5"
+            CsiResult { complete: true, key: Key { name, alt, ctrl }, length }
+        },
+    }
+}
+
+priv fn size_report(params: str) -> Key {
+    let parts: Vec<str> = params.split(";")
+    let kind: u64 = if parts.len() > 0u64 { parse_num(parts[0]) } else { 0u64 }
+    let height: u64 = if parts.len() > 1u64 { parse_num(parts[1]) } else { 0u64 }
+    let width: u64 = if parts.len() > 2u64 { parse_num(parts[2]) } else { 0u64 }
+    if (kind != 4u64 && kind != 5u64 && kind != 6u64) || height == 0u64 || width == 0u64 {
+        return Key.simple(.Unknown)
+    }
+    let of: SizeOf = if kind == 4u64 { .Window } else if kind == 5u64 { .Screen } else { .Cell }
+    Key { name: .SizeReport, size: Option.Some(KeySize { of, width, height }) }
+}
+
+priv fn keypad_to_main(code: u64) -> u64 {
+    let pad: str = "0123456789./*-+\r=,"
+    if code < 57399u64 || code > 57399u64 + 18u64 { return code }
+    let idx: u64 = code - 57399u64
+    if idx >= pad.len() { return code }
+    pad.byte(idx).to_u64()
+}
+
+priv fn ascii_upper(c: u32) -> u32 {
+    if c >= 97u32 && c <= 122u32 { c - 32u32 } else { c }
+}
+
+priv fn keypad_code(c: u32) -> u32 {
+    if c == 13u32 { 13u32 } else { c }
+}
+
+priv fn kitty_key(params: str) -> Key {
+    let parts: Vec<str> = params.split(";")
+    let code_text: str = if parts.len() > 0u64 { parts[0].clone() } else { "" }
+    let mod_text: str = if parts.len() > 1u64 { parts[1].clone() } else { "1" }
+    let code_part: str = first_field(code_text)
+    let mod_part: str = first_field(mod_text)
+    let raw_code: u32 = keypad_to_main(parse_num(code_part)).to_u32()
+    let mod_num: u64 = if mod_part.len() == 0u64 { 1u64 } else { parse_num(mod_part) }
+    let mods: u64 = if mod_num > 0u64 { mod_num - 1u64 } else { 0u64 }
+    let shift: bool = (mods & 1u64) != 0u64
+    let alt: bool = (mods & 2u64) != 0u64
+    let ctrl: bool = (mods & 4u64) != 0u64
+    let code: u32 = keypad_code(raw_code)
+    if code == 13u32 {
+        if shift || ctrl { return Key.simple(.ShiftEnter) }
+        if alt { return Key { name: .Enter, alt: true } }
+        return Key.simple(.Enter)
+    }
+    if code == 27u32 { return Key.simple(.Escape) }
+    if code == 9u32 { return Key.simple(.Tab) }
+    if code == 127u32 || code == 8u32 { return Key.simple(.Backspace) }
+    if code < 32u32 || (code >= 57344u32 && code <= 63743u32) { return Key.simple(.Unknown) }
+    if ctrl {
+        let ctrl_byte: u8 = (code & 31u32).to_u8()
+        match ctrl_from_byte_ctrl(ctrl_byte) {
+            .None => Key.simple(.Unknown),
+            .Some(n) => if alt { Key { name: n, alt: true } } else { Key.simple(n) },
+        }
+    } else {
+        let ch: str = std.text.from_scalar(if shift { ascii_upper(code) } else { code })
+        if alt { Key { name: .Char, char: Option.Some(ch), alt: true } }
+        else { Key { name: .Char, char: Option.Some(ch) } }
+    }
+}
+
+/// Kitty ctrl uses code & 0x1f as a C0 character; unlike legacy Ctrl-J/Ctrl-O, map ctrl letters.
+priv fn ctrl_from_byte_ctrl(b: u8) -> Option<KeyName> {
+    if b == 0u8 { Option.Some(.CtrlSpace) }
+    else if b >= 1u8 && b <= 26u8 {
+        let ch: u8 = b + 96u8
+        if ch == 'c' { Option.Some(.CtrlC) }
+        else if ch == 'd' { Option.Some(.CtrlD) }
+        else if ch == 'a' { Option.Some(.CtrlA) }
+        else if ch == 'e' { Option.Some(.CtrlE) }
+        else if ch == 'k' { Option.Some(.CtrlK) }
+        else if ch == 'u' { Option.Some(.CtrlU) }
+        else if ch == 'w' { Option.Some(.CtrlW) }
+        else if ch == 'p' { Option.Some(.CtrlP) }
+        else if ch == 'n' { Option.Some(.CtrlN) }
+        else if ch == 'l' { Option.Some(.CtrlL) }
+        else if ch == 't' { Option.Some(.CtrlT) }
+        else if ch == 'o' { Option.Some(.CtrlO) }
+        else if ch == 'v' { Option.Some(.CtrlV) }
+        else { Option.Some(.Unknown) }
+    } else { Option.Some(.Unknown) }
+}
+
+/// Raw terminal lifecycle: raw mode, start/stop sequences, resize polling. No alternate screen.
+pub struct Term {
+    pub saved: Option<std.sys.TtyMode> = .None
+    pub raw: bool = false
+    pub cols: u64 = 80u64
+    pub rows: u64 = 24u64
+}
+
+pub fn Term.new() -> Term { Term {} }
+
+pub fn Term.start(mut t: Term, fd: std.os.Fd) -> () needs { std.sys.Tty, std.sys.Stdio } fails { std.sys.IoError } {
+    let mode: std.sys.TtyMode = std.sys.Tty.raw_mode(fd)?
+    t.saved = Option.Some(mode)
+    t.raw = true
+    let _ = std.sys.Stdio.write_out(START_SEQUENCE)?
+    let _ = std.sys.Stdio.write_out(SIZE_QUERY)?
+    let _ = t.resize(fd)
+}
+
+pub fn Term.stop(mut t: Term, fd: std.os.Fd) -> () needs { std.sys.Tty, std.sys.Stdio } fails { std.sys.IoError } {
+    try {
+        let _ = std.sys.Stdio.write_out(STOP_SEQUENCE)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("kterm: cannot write stop sequence"),
+    }
+    match t.saved {
+        .Some(mode) => {
+            t.saved = Option.None
+            t.raw = false
+            std.sys.Tty.restore(fd, mode)?
+        },
+        .None => t.raw = false,
+    }
+}
+
+pub fn Term.write(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Stdio.write_out(text)?
+}
+
+pub fn term_size(fd: std.os.Fd) -> (u64, u64) needs { std.sys.Tty } {
+    let got: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(fd)).ok()
+    match got {
+        .Some(ws) => (
+            if ws.cols == 0u16 { 80u64 } else { ws.cols.to_u64() },
+            if ws.rows == 0u16 { 24u64 } else { ws.rows.to_u64() },
+        ),
+        .None => (80u64, 24u64),
+    }
+}
+
+/// Polls the terminal size; returns true when cols or rows changed.
+pub fn Term.resize(mut t: Term, fd: std.os.Fd) -> bool needs { std.sys.Tty } {
+    let (cols, rows) = term_size(fd)
+    if cols != t.cols || rows != t.rows {
+        t.cols = cols
+        t.rows = rows
+        true
+    } else {
+        false
+    }
+}
+
+pub fn key_name_str(name: KeyName) -> str {
+    match name {
+        .Char => "char", .Mouse => "mouse", .Paste => "paste", .Enter => "enter",
+        .ShiftEnter => "shift-enter", .Escape => "escape", .Tab => "tab", .Backspace => "backspace",
+        .Delete => "delete", .Left => "left", .Right => "right", .Up => "up", .Down => "down",
+        .Home => "home", .End => "end", .PageUp => "pageup", .PageDown => "pagedown",
+        .CtrlC => "ctrl-c", .CtrlD => "ctrl-d", .CtrlA => "ctrl-a", .CtrlE => "ctrl-e",
+        .CtrlK => "ctrl-k", .CtrlU => "ctrl-u", .CtrlW => "ctrl-w", .CtrlP => "ctrl-p",
+        .CtrlN => "ctrl-n", .CtrlL => "ctrl-l", .CtrlT => "ctrl-t", .CtrlO => "ctrl-o",
+        .CtrlV => "ctrl-v", .CtrlSpace => "ctrl-space", .SizeReport => "size-report",
+        .CursorReport => "cursor-report", .DeviceAttributes => "device-attributes", .Unknown => "unknown",
+    }
+}
+
+/// Compact diagnostic description used by tests and status lines.
+pub fn Key.describe(k: Key) -> str {
+    let out: str = std.text.with_capacity(48u64)
+    out.push(key_name_str(k.name))
+    match k.char {
+        .Some(ch) => { out.push(":"); out.push(ch) },
+        .None => (),
+    }
+    if k.alt { out.push(":alt") }
+    if k.ctrl { out.push(":ctrl") }
+    match k.size {
+        .Some(sz) => {
+            out.push(":")
+            out.push(if sz.of is .Window { "window" } else if sz.of is .Screen { "screen" } else { "cell" })
+            out.push(":")
+            std.text.push_u64(mut out, sz.width)
+            out.push("x")
+            std.text.push_u64(mut out, sz.height)
+        },
+        .None => (),
+    }
+    match k.at {
+        .Some(a) => {
+            out.push(":at:")
+            std.text.push_u64(mut out, a.row)
+            out.push(",")
+            std.text.push_u64(mut out, a.col)
+        },
+        .None => (),
+    }
+    if k.attributes.len() > 0u64 {
+        out.push(":da:")
+        for i in 0..k.attributes.len() {
+            if i > 0u64 { out.push(",") }
+            std.text.push_u64(mut out, k.attributes[i].to_u64())
+        }
+    }
+    match k.mouse {
+        .Some(m) => {
+            out.push(":mouse:")
+            std.text.push_u64(mut out, m.x)
+            out.push(",")
+            std.text.push_u64(mut out, m.y)
+            out.push(",")
+            std.text.push_u64(mut out, m.button)
+            out.push(if m.press { ",press" } else { ",release" })
+            match m.wheel {
+                .Up => out.push(",wheel=up"),
+                .Down => out.push(",wheel=down"),
+                .None => (),
+            }
+            if m.r#move { out.push(",move") }
+        },
+        .None => (),
+    }
+    out
+}

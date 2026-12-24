@@ -1,0 +1,162 @@
+/// Tool dispatch: extensions gate (pass/block/ask), approvals, execution and result shaping.
+namespace agent
+
+priv fn interruption_result(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    token: std.tasks.CancelToken,
+) -> Option<str> needs { std.tasks.Tasks } {
+    let (abort_req, tools_cut): (bool, bool) = std.sync.Shared.with_mutex<AgentState, (bool, bool)>(
+        a,
+        |mut st: AgentState| -> (bool, bool) { (st.abort_requested, st.tools_cut) },
+    )
+    if abort_req { return .Some("Aborted by user") }
+    if tools_cut { return .Some(STOPPED_FOR_STEER.clone()) }
+    if std.tasks.CancelToken.is_cancelled(token) { return .Some("Aborted by user") }
+    .None
+}
+
+priv fn tool_message(tc: core.ToolCall, content: str) -> core.Message needs { std.sys.Random } {
+    core.Message {
+        id: new_id(),
+        role: core.Role.Tool,
+        content: content.clone(),
+        tool_call_id: .Some(tc.id.clone()),
+    }
+}
+
+priv fn emit_tool_output(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    call: core.ToolCall,
+    output: str,
+    diff: Option<str>,
+    code: Option<str>,
+    images: Vec<core.Image>,
+) needs { Events, Extensions } {
+    emit_event(a, core.AgentEvent.ToolOutput {
+        call: call.clone(),
+        output: output.clone(),
+        diff: diff.clone(),
+        code: code.clone(),
+        images: images.clone(),
+    })
+    emit_event(a, core.AgentEvent.ToolEnd { call: call.clone() })
+}
+
+priv fn run_tool_call(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    tc: core.ToolCall,
+    token: std.tasks.CancelToken,
+) -> core.Message
+    needs {
+        ToolHost,
+        Extensions,
+        Events,
+        std.sys.Random,
+        std.tasks.Tasks,
+    } {
+    emit_event(a, core.AgentEvent.ToolStart { call: tc.clone() })
+
+    let before: str = core.jsonx.stringify(tc.args)
+    let gate: ExtToolGate = Extensions.before_tool(tc, token)
+    let call: core.ToolCall = gate.call.clone()
+    let rewritten: bool = core.jsonx.stringify(call.args) != before
+
+    let refused: Option<str> = .None
+    match gate.decision {
+        core.GateDecision.Pass => {
+            emit_event(a, core.AgentEvent.Gate {
+                call: call.clone(),
+                decision: core.GateDecision.Pass,
+                by: .None,
+                reason: .None,
+                rewritten,
+                skipped: .None,
+            })
+        },
+        core.GateDecision.Block => {
+            let why: str = gate.reason.clone() ?? ""
+            emit_event(a, core.AgentEvent.Gate {
+                call: call.clone(),
+                decision: core.GateDecision.Block,
+                by: gate.by.clone(),
+                reason: gate.reason.clone(),
+                rewritten,
+                skipped: .None,
+            })
+            refused = .Some(why)
+        },
+        core.GateDecision.Ask => {
+            let auto: bool = std.sync.Shared.with_mutex<AgentState, bool>(a, |mut st: AgentState| -> bool {
+                st.auto_approve
+            })
+            let skipped: Option<core.GateSkip> = if auto {
+                .Some(core.GateSkip.Auto)
+            } else if is_remembered(a, call) {
+                .Some(core.GateSkip.Remembered)
+            } else {
+                .None
+            }
+            emit_event(a, core.AgentEvent.Gate {
+                call: call.clone(),
+                decision: core.GateDecision.Ask,
+                by: gate.by.clone(),
+                reason: gate.reason.clone(),
+                rewritten,
+                skipped,
+            })
+            if skipped is .None {
+                let why: str = gate.reason.clone() ?? ""
+                refused = ask_approval(a, call, why, token)
+            }
+        },
+    }
+    if refused is .Some(text) {
+        emit_tool_output(a, call, text, .None, .None, [])
+        return tool_message(tc, text)
+    }
+
+    if interruption_result(a, token) is .Some(stop_text) {
+        emit_tool_output(a, call, stop_text, .None, .None, [])
+        return tool_message(tc, stop_text)
+    }
+
+    let (cwd, background): (str, bool) = std.sync.Shared.with_mutex<AgentState, (str, bool)>(
+        a,
+        |mut st: AgentState| -> (str, bool) { (st.cwd.clone(), st.background_enabled) },
+    )
+    let ctx: core.ToolContext = core.ToolContext {
+        cwd,
+        cancel: token,
+        background,
+    }
+    let result: core.ToolResult = ToolHost.run(call.name, call.args, ctx)
+
+    if interruption_result(a, token) is .Some(stop_text) {
+        emit_tool_output(a, call, stop_text, .None, .None, [])
+        return tool_message(tc, stop_text)
+    }
+
+    if !result.ok {
+        let raw: str = result.text.clone()
+        let content: str = if raw == "Aborted by user" || raw.starts_with("ERROR:") {
+            raw
+        } else {
+            "ERROR: ${raw}"
+        }
+        emit_tool_output(a, call, content, .None, .None, [])
+        return tool_message(tc, content)
+    }
+
+    let output: str = Extensions.tool_result(call.name, result.text)
+    emit_tool_output(a, call, output, result.diff, result.code, result.images)
+    let msg: core.Message = core.Message {
+        id: new_id(),
+        role: core.Role.Tool,
+        content: output,
+        tool_call_id: .Some(tc.id.clone()),
+    }
+    msg.diff = result.diff
+    msg.code = result.code
+    if result.images.len() > 0u64 { msg.images = result.images }
+    msg
+}

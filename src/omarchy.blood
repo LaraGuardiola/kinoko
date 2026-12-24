@@ -1,0 +1,591 @@
+/// Omarchy Agents usage record (src/omarchy.ts): daily/all-time tokens per model + API savings.
+namespace kinoko;
+
+@derive(Copy, std.Eq, std.Show)
+pub struct TokenBucket {
+    pub input_tokens: i64 = 0
+    pub output_tokens: i64 = 0
+    pub cache_read_input_tokens: i64 = 0
+    pub cache_creation_input_tokens: i64 = 0
+}
+
+pub struct DayUsage {
+    pub prompts: i64 = 0
+    pub models: Map<str, TokenBucket> = Map.new<str, TokenBucket>()
+}
+
+pub struct FileUsage {
+    pub size: u64 = 0
+    pub mtime_ms: i64 = 0
+    pub prompts: i64 = 0
+    pub models: Map<str, TokenBucket> = Map.new<str, TokenBucket>()
+    pub days: Map<str, DayUsage> = Map.new<str, DayUsage>()
+}
+
+priv const OMARCHY_CACHE_VERSION: i64 = 1i64;
+priv const OMARCHY_SAVINGS_MODEL: str = "qwen4-35b-a3b";
+priv const OMARCHY_RATE_INPUT: f64 = 0.06;
+priv const OMARCHY_RATE_OUTPUT: f64 = 0.36;
+priv const OMARCHY_RATE_CACHE_READ: f64 = 0.003;
+priv const OMARCHY_RATE_CACHE_WRITE: f64 = 0.075;
+
+priv fn omarchy_json_finite_i64(v: std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    if v.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) { return .Some(f.to_i64()) }
+    }
+    .None
+}
+
+priv fn omarchy_number(v: Option<std.json.Value>) -> i64 {
+    match v {
+        .Some(x) => {
+            let n_f: Option<f64> = x.as_f64()
+            if n_f is .Some(f) {
+                if std.f64.is_finite(f) && f > 0.0 {
+                    return std.f64.round(f).to_i64()
+                }
+                return 0i64
+            }
+            let n_i: Option<i64> = x.as_i64()
+            if n_i is .Some(i) {
+                if i > 0i64 { return i }
+                return 0i64
+            }
+            0i64
+        },
+        .None => 0i64,
+    }
+}
+
+pub fn omarchy_total_tokens(b: TokenBucket) -> i64 {
+    b.input_tokens + b.output_tokens + b.cache_read_input_tokens + b.cache_creation_input_tokens
+}
+
+pub fn omarchy_model_name(raw: str) -> str {
+    let value: str = raw.trim()
+    if value.len() == 0u64 { return "unknown" }
+    let mut_idx: u64 = 0u64
+    for i in 0..value.len() {
+        let c: u8 = value.byte(i)
+        if c == 47u8 || c == 92u8 { mut_idx = i + 1u64 }
+    }
+    let last: str = value[mut_idx..value.len()].clone()
+    let lower: str = std.text.lower(last)
+    if lower.ends_with(".gguf") && last.len() >= 5u64 {
+        return last[0u64..last.len() - 5u64].clone()
+    }
+    last
+}
+
+priv fn omarchy_timestamp(ms: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: ms * 1_000_000i64 }
+}
+
+priv fn omarchy_date_time(ms: i64) -> std.time.DateTime needs { std.sys.Clock } {
+    let ts: std.time.Timestamp = omarchy_timestamp(ms)
+    let local_opt: Option<std.time.DateTime> = try {
+        .Some(std.time.local(ts)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match local_opt {
+        .Some(dt) => dt,
+        .None => std.time.utc(ts),
+    }
+}
+
+pub fn omarchy_date_key(ms: i64) -> str needs { std.sys.Clock } {
+    let dt: std.time.DateTime = omarchy_date_time(ms)
+    std.time.format_civil(dt, "%F")
+}
+
+priv fn omarchy_recent_dates(now: i64) -> Vec<str> needs { std.sys.Clock } {
+    let dates: Vec<str> = Vec.with_capacity(7u64)
+    let today: str = omarchy_date_key(now)
+    let base: std.time.Date = try {
+        std.time.parse_date(today.clone())?
+    } catch {
+        std.Malformed { .. } => std.time.civil_from_days(0i64),
+    }
+    for i in 0..7u64 {
+        let offset: i64 = -((6u64 - i).to_i64())
+        let d: std.time.Date = std.time.add_days(base, offset)
+        dates.push(std.time.format_date(d))
+    }
+    dates
+}
+
+priv fn omarchy_bucket_add(mut map: Map<str, TokenBucket>, key: str, bucket: TokenBucket) {
+    let cur: TokenBucket = map.lookup(key.clone()) ?? TokenBucket {}
+    cur.input_tokens += bucket.input_tokens
+    cur.output_tokens += bucket.output_tokens
+    cur.cache_read_input_tokens += bucket.cache_read_input_tokens
+    cur.cache_creation_input_tokens += bucket.cache_creation_input_tokens
+    map.insert(key.clone(), cur)
+}
+
+priv fn omarchy_parse_file(text: str, fallback_at: i64) -> FileUsage needs { std.sys.Clock } {
+    let created: i64 = fallback_at
+    let model: str = "unknown"
+    let prompts: i64 = 0i64
+    let models: Map<str, TokenBucket> = Map.new<str, TokenBucket>()
+    let days: Map<str, DayUsage> = Map.new<str, DayUsage>()
+
+    for line in text.split("\n") {
+        if line.trim().len() == 0u64 { continue }
+        let parsed: Option<std.json.Value> = core.jsonx.parse_opt(line)
+        let .Some(record) = parsed else { continue }
+        if !record.is_object() { continue }
+        let kind: str = core.jsonx.object_get_str(record, "type") ?? ""
+        if kind == "session" {
+            if core.jsonx.object_get(record, "meta") is .Some(meta) && meta.is_object() {
+                if core.jsonx.object_get(meta, "created") is .Some(cv) {
+                    if omarchy_json_finite_i64(cv) is .Some(c) { created = c }
+                }
+                if core.jsonx.object_get_str(meta, "model") is .Some(m) { model = omarchy_model_name(m) }
+            }
+            continue
+        }
+        if kind == "model" {
+            if core.jsonx.object_get_str(record, "model") is .Some(m) { model = omarchy_model_name(m) }
+            continue
+        }
+        if kind != "message" { continue }
+        let .Some(message) = core.jsonx.object_get(record, "message") else { continue }
+        if !message.is_object() { continue }
+        if core.jsonx.object_get_str(message, "role") != .Some("assistant") { continue }
+        let .Some(usage) = core.jsonx.object_get(message, "usage") else { continue }
+        if !usage.is_object() { continue }
+        let input: i64 = omarchy_number(core.jsonx.object_get(usage, "input"))
+        let output: i64 = omarchy_number(core.jsonx.object_get(usage, "output"))
+        let cache_read: i64 = omarchy_number(core.jsonx.object_get(usage, "cacheRead"))
+        let cache_write: i64 = omarchy_number(core.jsonx.object_get(usage, "cacheWrite"))
+        let bucket: TokenBucket = TokenBucket {
+            input_tokens: std.num.max<i64>(0i64, input - cache_read - cache_write),
+            output_tokens: output,
+            cache_read_input_tokens: cache_read,
+            cache_creation_input_tokens: cache_write,
+        }
+        if omarchy_total_tokens(bucket) <= 0i64 { continue }
+        let at: i64 = match core.jsonx.object_get(record, "at") {
+            .Some(av) => omarchy_json_finite_i64(av) ?? created,
+            .None => created,
+        }
+        let day_key: str = omarchy_date_key(at)
+        omarchy_bucket_add(mut models, model.clone(), bucket)
+        let day_usage: DayUsage = days.lookup(day_key.clone()) ?? DayUsage {}
+        day_usage.prompts += 1i64
+        omarchy_bucket_add(mut day_usage.models, model.clone(), bucket)
+        days.insert(day_key, day_usage)
+        prompts += 1i64
+    }
+    FileUsage { prompts, models, days }
+}
+
+priv fn omarchy_round(value: f64, digits: u32) -> f64 {
+    let scale: f64 = 10.0
+    let mut_factor: f64 = 1.0
+    for _ in 0..digits { mut_factor *= scale }
+    std.f64.round(value * mut_factor) / mut_factor
+}
+
+priv fn omarchy_cost_usd(models: Map<str, TokenBucket>) -> f64 {
+    let total: f64 = 0.0
+    let keys: Vec<str> = models.keys_view().to_vec()
+    for k in keys {
+        if models.lookup(k) is .Some(b) {
+            let input_f: f64 = b.input_tokens.to_f64()
+            let output_f: f64 = b.output_tokens.to_f64()
+            let cr_f: f64 = b.cache_read_input_tokens.to_f64()
+            let cw_f: f64 = b.cache_creation_input_tokens.to_f64()
+            total += (input_f * OMARCHY_RATE_INPUT + output_f * OMARCHY_RATE_OUTPUT
+                + cr_f * OMARCHY_RATE_CACHE_READ + cw_f * OMARCHY_RATE_CACHE_WRITE) / 1_000_000.0
+        }
+    }
+    total
+}
+
+priv fn omarchy_bucket_json(b: TokenBucket) -> std.json.Value {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("inputTokens", core.jsonx.i64_value(b.input_tokens))
+    o.push("outputTokens", core.jsonx.i64_value(b.output_tokens))
+    o.push("cacheReadInputTokens", core.jsonx.i64_value(b.cache_read_input_tokens))
+    o.push("cacheCreationInputTokens", core.jsonx.i64_value(b.cache_creation_input_tokens))
+    o.finish()
+}
+
+priv fn omarchy_models_json(models: Map<str, TokenBucket>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    for k in models.keys_view().to_vec() {
+        if models.lookup(k.clone()) is .Some(b) { o.push(k, omarchy_bucket_json(b)) }
+    }
+    o.finish()
+}
+
+priv fn omarchy_iso_utc(ms: i64) -> str {
+    let dt: std.time.DateTime = std.time.utc(omarchy_timestamp(ms))
+    let base: str = std.time.format_civil(dt, "%Y-%m-%dT%H:%M:%S")
+    let raw: i64 = ((ms % 1000i64) + 1000i64) % 1000i64
+    let frac: str = if raw < 10i64 { "00${raw}" }
+        else if raw < 100i64 { "0${raw}" }
+        else { "${raw}" }
+    "${base}.${frac}Z"
+}
+
+/// Builds the JSON record Omarchy's Agents panel draws.
+pub fn build_kinoko_usage_record(files: Map<str, FileUsage>, now: i64) -> std.json.Value needs { std.sys.Clock } {
+    let dates: Vec<str> = omarchy_recent_dates(now)
+    let today: str = dates.get_cloned(dates.len() - 1u64) ?? ""
+    let recent: Map<str, i64> = Map.new<str, i64>()
+    for d in dates.clone() { recent.insert(d.clone(), 0i64) }
+
+    let today_models: Map<str, TokenBucket> = Map.new<str, TokenBucket>()
+    let model_usage: Map<str, TokenBucket> = Map.new<str, TokenBucket>()
+    let active_dates: Map<str, bool> = Map.new<str, bool>()
+    let today_prompts: i64 = 0i64
+    let today_sessions: i64 = 0i64
+    let total_prompts: i64 = 0i64
+    let total_sessions: i64 = 0i64
+
+    let file_keys: Vec<str> = files.keys_view().to_vec()
+    for fk in file_keys {
+        let .Some(file) = files.lookup(fk) else { continue }
+        if file.prompts <= 0i64 { continue }
+        total_prompts += file.prompts
+        total_sessions += 1i64
+        for mk in file.models.keys_view().to_vec() {
+            if file.models.lookup(mk.clone()) is .Some(b) {
+                omarchy_bucket_add(mut model_usage, mk.clone(), b)
+            }
+        }
+        for dk in file.days.keys_view().to_vec() {
+            let .Some(day) = file.days.lookup(dk.clone()) else { continue }
+            if day.prompts <= 0i64 { continue }
+            active_dates.insert(dk.clone(), true)
+            let tokens: i64 = 0i64
+            for dm in day.models.keys_view().to_vec() {
+                if day.models.lookup(dm) is .Some(b) { tokens += omarchy_total_tokens(b) }
+            }
+            if recent.lookup(dk.clone()) is .Some(cur) {
+                recent.insert(dk.clone(), cur + tokens)
+            }
+            if dk == today {
+                today_prompts += day.prompts
+                today_sessions += 1i64
+                for dm in day.models.keys_view().to_vec() {
+                    if day.models.lookup(dm.clone()) is .Some(b) {
+                        omarchy_bucket_add(mut today_models, dm.clone(), b)
+                    }
+                }
+            }
+        }
+    }
+
+    let today_tokens_by_model: Map<str, i64> = Map.new<str, i64>()
+    let today_total_tokens: i64 = 0i64
+    for mk in today_models.keys_view().to_vec() {
+        if today_models.lookup(mk.clone()) is .Some(b) {
+            let tokens: i64 = omarchy_total_tokens(b)
+            today_tokens_by_model.insert(mk.clone(), tokens)
+            today_total_tokens += tokens
+        }
+    }
+
+    let dates_sorted: Vec<str> = Vec.with_capacity(active_dates.len())
+    for k in active_dates.keys_view().to_vec() { dates_sorted.push(k.clone()) }
+    dates_sorted.sort()
+
+    let recent_arr: std.json.Value = core.jsonx.array()
+    for d in dates.clone() {
+        let o: std.json.ObjectBuilder = core.jsonx.builder()
+        o.push("date", core.jsonx.str_value(d.clone()))
+        o.push("messageCount", core.jsonx.i64_value(recent.lookup(d) ?? 0i64))
+        let _ = core.jsonx.push_item(mut recent_arr, o.finish())
+    }
+    let active_arr: std.json.Value = core.string_array(dates_sorted)
+    let today_tokens_json: std.json.Value = {
+        let o: std.json.ObjectBuilder = core.jsonx.builder()
+        for mk in today_tokens_by_model.keys_view().to_vec() {
+            if today_tokens_by_model.lookup(mk.clone()) is .Some(n) {
+                o.push(mk.clone(), core.jsonx.i64_value(n))
+            }
+        }
+        o.finish()
+    }
+    let rates: std.json.Value = {
+        let o: std.json.ObjectBuilder = core.jsonx.builder()
+        o.push("input", core.jsonx.f64_value(OMARCHY_RATE_INPUT))
+        o.push("output", core.jsonx.f64_value(OMARCHY_RATE_OUTPUT))
+        o.push("cacheRead", core.jsonx.f64_value(OMARCHY_RATE_CACHE_READ))
+        o.push("cacheWrite", core.jsonx.f64_value(OMARCHY_RATE_CACHE_WRITE))
+        o.finish()
+    }
+    let savings: std.json.Value = {
+        let o: std.json.ObjectBuilder = core.jsonx.builder()
+        o.push("model", core.jsonx.str_value(OMARCHY_SAVINGS_MODEL))
+        o.push("currency", core.jsonx.str_value("USD"))
+        o.push("savedUsd", core.jsonx.f64_value(omarchy_round(omarchy_cost_usd(model_usage), 4u32)))
+        o.push("savedTodayUsd", core.jsonx.f64_value(omarchy_round(omarchy_cost_usd(today_models), 4u32)))
+        o.push("rates", rates)
+        o.finish()
+    }
+
+    let rec: std.json.ObjectBuilder = core.jsonx.builder()
+    rec.push("schemaVersion", core.jsonx.i64_value(1i64))
+    rec.push("id", core.jsonx.str_value("kinoko"))
+    rec.push("name", core.jsonx.str_value("Kinoko"))
+    rec.push("updatedAt", core.jsonx.str_value(omarchy_iso_utc(now)))
+    rec.push("ready", core.jsonx.bool_value(total_prompts > 0i64))
+    rec.push("hasLocalStats", core.jsonx.bool_value(true))
+    rec.push("hasPromptStats", core.jsonx.bool_value(true))
+    rec.push("tierLabel", core.jsonx.str_value("Local · Qwen4 35B"))
+    rec.push("usageStatusText", core.jsonx.str_value(""))
+    rec.push("authHelpText", core.jsonx.str_value(""))
+    rec.push("limits", core.jsonx.array())
+    rec.push("todayPrompts", core.jsonx.i64_value(today_prompts))
+    rec.push("todaySessions", core.jsonx.i64_value(today_sessions))
+    rec.push("todayTotalTokens", core.jsonx.i64_value(today_total_tokens))
+    rec.push("todayTokensByModel", today_tokens_json)
+    rec.push("recentDays", recent_arr)
+    rec.push("modelUsage", omarchy_models_json(model_usage))
+    rec.push("totalPrompts", core.jsonx.i64_value(total_prompts))
+    rec.push("totalSessions", core.jsonx.i64_value(total_sessions))
+    rec.push("activeDays", core.jsonx.i64_value(active_dates.len().to_i64()))
+    rec.push("activeDates", active_arr)
+    rec.push("savings", savings)
+    rec.finish()
+}
+
+priv fn omarchy_state_home(home: str) -> str needs { std.sys.Env } {
+    let uh: Option<str> = store.home.user_home()
+    if uh is .Some(u) && u == home {
+        if std.sys.Env.var("XDG_STATE_HOME") is .Some(x) && x.len() > 0u64 { return x }
+    }
+    std.path.join(home, ".local/state")
+}
+
+priv fn omarchy_cache_home(home: str) -> str needs { std.sys.Env } {
+    let uh: Option<str> = store.home.user_home()
+    if uh is .Some(u) && u == home {
+        if std.sys.Env.var("XDG_CACHE_HOME") is .Some(x) && x.len() > 0u64 { return x }
+    }
+    std.path.join(home, ".cache")
+}
+
+pub fn omarchy_usage_dir(home: str) -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(std.path.join(omarchy_state_home(home), "omarchy"), "agents"), "usage")
+}
+
+pub fn omarchy_cache_path(home: str) -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(omarchy_cache_home(home), "kinoko"), "omarchy-usage-cache.json")
+}
+
+priv fn omarchy_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        st.kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn omarchy_session_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir.clone())?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for e in entries {
+        let path: str = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            let children: Vec<str> = omarchy_session_files(path)
+            for p in move children { out.push(p) }
+        } else if e.kind is .File && e.name.ends_with(".jsonl") {
+            out.push(path)
+        }
+    }
+    out
+}
+
+priv fn omarchy_write_atomic(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = try { std.path.parent(path.clone())? } catch { std.NotFound { .. } => "." }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write_atomic(path, content)?
+}
+
+priv fn omarchy_bucket_from_json(v: std.json.Value) -> TokenBucket {
+    TokenBucket {
+        input_tokens: core.jsonx.object_get_i64(v, "inputTokens") ?? 0i64,
+        output_tokens: core.jsonx.object_get_i64(v, "outputTokens") ?? 0i64,
+        cache_read_input_tokens: core.jsonx.object_get_i64(v, "cacheReadInputTokens") ?? 0i64,
+        cache_creation_input_tokens: core.jsonx.object_get_i64(v, "cacheCreationInputTokens") ?? 0i64,
+    }
+}
+
+priv fn omarchy_models_from_json(v: std.json.Value) -> Map<str, TokenBucket> {
+    let out: Map<str, TokenBucket> = Map.new<str, TokenBucket>()
+    if core.jsonx.object_keys(v) is .Some(keys) {
+        for k in keys {
+            if core.jsonx.object_get(v, k.clone()) is .Some(bv) {
+                out.insert(k.clone(), omarchy_bucket_from_json(bv))
+            }
+        }
+    }
+    out
+}
+
+priv fn omarchy_days_to_json(days: Map<str, DayUsage>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    for dk in days.keys_view().to_vec() {
+        if days.lookup(dk.clone()) is .Some(day) {
+            let d: std.json.ObjectBuilder = core.jsonx.builder()
+            d.push("prompts", core.jsonx.i64_value(day.prompts))
+            d.push("models", omarchy_models_json(day.models))
+            o.push(dk, d.finish())
+        }
+    }
+    o.finish()
+}
+
+priv fn omarchy_days_from_json(v: std.json.Value) -> Map<str, DayUsage> {
+    let out: Map<str, DayUsage> = Map.new<str, DayUsage>()
+    if core.jsonx.object_keys(v) is .Some(keys) {
+        for k in keys {
+            if core.jsonx.object_get(v, k.clone()) is .Some(dv) {
+                let prompts: i64 = core.jsonx.object_get_i64(dv, "prompts") ?? 0i64
+                let models: Map<str, TokenBucket> = match core.jsonx.object_get(dv, "models") {
+                    .Some(mv) => omarchy_models_from_json(mv),
+                    .None => Map.new<str, TokenBucket>(),
+                }
+                out.insert(k.clone(), DayUsage { prompts, models })
+            }
+        }
+    }
+    out
+}
+
+priv fn omarchy_file_to_json(f: FileUsage) -> std.json.Value {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("size", core.jsonx.u64_value(f.size))
+    o.push("mtimeMs", core.jsonx.i64_value(f.mtime_ms))
+    o.push("prompts", core.jsonx.i64_value(f.prompts))
+    o.push("models", omarchy_models_json(f.models))
+    o.push("days", omarchy_days_to_json(f.days))
+    o.finish()
+}
+
+priv fn omarchy_file_from_json(v: std.json.Value) -> FileUsage {
+    FileUsage {
+        size: core.jsonx.object_get_u64(v, "size") ?? 0u64,
+        mtime_ms: core.jsonx.object_get_i64(v, "mtimeMs") ?? 0i64,
+        prompts: core.jsonx.object_get_i64(v, "prompts") ?? 0i64,
+        models: match core.jsonx.object_get(v, "models") {
+            .Some(m) => omarchy_models_from_json(m),
+            .None => Map.new<str, TokenBucket>(),
+        },
+        days: match core.jsonx.object_get(v, "days") {
+            .Some(d) => omarchy_days_from_json(d),
+            .None => Map.new<str, DayUsage>(),
+        },
+    }
+}
+
+priv fn omarchy_read_cache(path: str) -> Map<str, FileUsage> needs { std.sys.Fs } {
+    let out: Map<str, FileUsage> = Map.new<str, FileUsage>()
+    let text: Option<str> = try {
+        if std.sys.Fs.exists(path.clone())? { .Some(std.sys.Fs.read_text(path)?) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = text else { return out }
+    let .Some(root) = core.jsonx.parse_opt(raw) else { return out }
+    if !root.is_object() { return out }
+    if core.jsonx.object_get_i64(root, "version") != .Some(OMARCHY_CACHE_VERSION) { return out }
+    let .Some(files) = core.jsonx.object_get(root, "files") else { return out }
+    if !files.is_object() { return out }
+    if core.jsonx.object_keys(files) is .Some(keys) {
+        for k in keys {
+            if core.jsonx.object_get(files, k.clone()) is .Some(fv) {
+                out.insert(k.clone(), omarchy_file_from_json(fv))
+            }
+        }
+    }
+    out
+}
+
+priv fn omarchy_cache_to_json(files: Map<str, FileUsage>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("version", core.jsonx.i64_value(OMARCHY_CACHE_VERSION))
+    let f: std.json.ObjectBuilder = core.jsonx.builder()
+    for k in files.keys_view().to_vec() {
+        if files.lookup(k.clone()) is .Some(fu) {
+            f.push(k, omarchy_file_to_json(fu))
+        }
+    }
+    o.push("files", f.finish())
+    o.finish()
+}
+
+pub fn scan_omarchy_sessions(home: str) -> Map<str, FileUsage> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let cache: str = omarchy_cache_path(home.clone())
+    let previous: Map<str, FileUsage> = omarchy_read_cache(cache.clone())
+    let next: Map<str, FileUsage> = Map.new<str, FileUsage>()
+    let paths: Vec<str> = omarchy_session_files(std.path.join(std.path.join(home, ".kinoko"), "sessions"))
+    for path in paths {
+        let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path.clone())?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(st) = stat_opt else { continue }
+        let size: u64 = st.len
+        let mtime: i64 = st.modified.ns / 1_000_000i64
+        let cached_hit: bool = match previous.lookup(path.clone()) {
+            .Some(c) => c.size == size && c.mtime_ms == mtime,
+            .None => false,
+        }
+        if cached_hit {
+            if previous.lookup(path.clone()) is .Some(c) { next.insert(path.clone(), c) }
+            continue
+        }
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        let .Some(raw) = text_opt else { continue }
+        let parsed: FileUsage = omarchy_parse_file(raw, mtime)
+        parsed.size = size
+        parsed.mtime_ms = mtime
+        next.insert(path.clone(), parsed)
+    }
+    let cache_text: str = "${core.jsonx.stringify(omarchy_cache_to_json(next))}\n"
+    let _ = try { omarchy_write_atomic(cache.clone(), cache_text)?; true } catch { std.sys.IoError { .. } => false }
+    next
+}
+
+/// Writes Kinoko's Agents panel record when Omarchy's state folder is present.
+pub fn publish_omarchy_usage(home: str, now: i64) -> ()
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let state: str = omarchy_state_home(home.clone())
+    if !omarchy_is_dir(std.path.join(state, "omarchy")) { return () }
+    let files: Map<str, FileUsage> = scan_omarchy_sessions(home.clone())
+    let record: std.json.Value = build_kinoko_usage_record(files, now)
+    let dir: str = omarchy_usage_dir(home.clone())
+    let dest: str = std.path.join(dir, "kinoko.json")
+    omarchy_write_atomic(dest, "${core.jsonx.stringify(record)}\n")?
+    let _ = try {
+        install_omarchy_icon_with(
+            OmarchyIconOptions { home: .Some(home.clone()), allow_clone: false },
+            { h => { let _ = h; false } },
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Serialized publish; synchronous in Blood, matching publishOmarchyUsage's per-home queueing.
+pub fn queue_omarchy_usage(home: str, now: i64) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let _ = try { publish_omarchy_usage(home, now)?; true } catch { std.sys.IoError { .. } => false }
+}
