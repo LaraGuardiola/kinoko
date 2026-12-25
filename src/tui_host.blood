@@ -477,6 +477,24 @@ priv fn host_profile_line(home: str, all: Option<store.Profile>) -> (str, str, s
     }
 }
 
+priv fn host_profile_rows(home: str) -> Vec<tui.ProfileRow> needs { std.sys.Fs } {
+    let current: Option<str> = store.profiles.current_profile(home)
+    let out: Vec<tui.ProfileRow> = []
+    for p in store.profiles.read_profiles(home) {
+        let is_current: bool = match current {
+            .Some(c) => c == p.name,
+            .None => false,
+        }
+        out.push(tui.ProfileRow {
+            name: p.name.clone(),
+            title: p.title.clone(),
+            description: p.description.clone(),
+            current: is_current,
+        })
+    }
+    out
+}
+
 pub fn host_startup_parts(st: HostState) -> tui.StartupParts needs { std.sys.Fs } {
     let (profile_line, tagline, face): (str, str, str) = host_profile_line(st.home.clone(), st.profile.clone())
     let integ: integrations.settings.Integrations = integrations.settings.read_integrations(st.home.clone())
@@ -557,6 +575,7 @@ pub fn host_tui_options(st: HostState) -> tui.TuiOptions needs { std.sys.Fs, std
         resumed: st.resumed,
         link_hub: st.link_hub,
         saved: st.saved.clone(),
+        profiles: host_profile_rows(st.home.clone()),
     }
 }
 

@@ -1906,3 +1906,21 @@ Deferred, for whenever a second wire format is actually needed:
 - Bumped `package.blood` (root and package manifests) and `src/version.blood`/defaults to `0.8.0`; added the `## 0.8.0` CHANGELOG section covering the Blood migration, KinokoDB, extension host, TUI/resize/click/highlight fixes and compact diffs/Mermaid.
 - Merged `feat/written-in-blood` into `main` and the `release/v0.8.0` bump branch into `main`; tagged `v0.8.0`.
 - Verification: `blood check`, `blood lint` (0 warnings), 464/464 tests; rebuilt and installed `~/.local/bin/kinoko` (`kinoko 0.8.0`).
+
+## fix/tui-profiles: the /profile page loads its profiles
+
+- The TUI's `/profile` page showed `reading…` forever: `App.profiles` was never populated by the
+  root host (only tests called `set_profiles`). `HostState` now builds `tui.ProfileRow` entries from
+  `store.profiles.read_profiles` plus the current profile marker and passes them in `TuiOptions`;
+  `App.new` copies them into `App.profiles`. The empty fallback is `no profiles` instead of
+  `reading…`.
+- Added tests: host rows from built-in profiles with the active profile marked
+  (`src/testing/tui_host_tests.blood`) and the profile page rendering `TuiOptions.profiles` without
+  `reading…` (`pkgs/tui/src/app_tests.blood`).
+- Verification: `blood check` ok; `blood lint` exit 0, zero warnings (advice-only lines remain in
+  unrelated files); `blood test --engine native --release` 466/466 with `~/.blood/bin` on PATH;
+  rebuilt and installed `~/.local/bin/kinoko`; tmux test with a temp HOME shows all six profiles
+  under `/profile`.
+- Assumption: the profile list is snapshotted at TUI startup (and current flags update after
+  applying one); edits to `~/.kinoko/profiles.json` while kinoko is running are picked up on the
+  next launch.

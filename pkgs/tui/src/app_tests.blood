@@ -471,6 +471,18 @@ test "catalog install/toggle/remove pages, profiles and sessions pages dispatch"
     }
 }
 
+test "profiles from TuiOptions appear on the profile page" {
+    provide { render.FenceHooks.None } {
+        let opts: TuiOptions = test_opts()
+        opts.profiles = [ProfileRow { name: "morchella", title: "Morchella", description: "The reviewer", current: true }]
+        let a: App = App.new(opts)
+        a.feed("/profile\r")
+        let out: str = plain(drain(mut a))
+        assert out.contains("morchella") && out.contains("Morchella · The reviewer")
+        assert !out.contains("reading")
+    }
+}
+
 test "copy page lists code snippets and copies selected code" {
     provide { render.FenceHooks.None } {
         let a: App = App.new(test_opts())

@@ -69,6 +69,7 @@ pub struct TuiOptions {
     pub resumed: bool = false
     pub link_hub: bool = true
     pub saved: Vec<core.SavedModel> = []
+    pub profiles: Vec<ProfileRow> = []
 }
 
 pub enum TuiCommand {
@@ -260,7 +261,7 @@ pub fn App.new(move opts: TuiOptions) -> App {
         jobs_running: 0u64,
         job_rows: [],
         ext_commands: [],
-        profiles: [],
+        profiles: opts.profiles.clone(),
         sessions: [],
         history_messages: [],
         images: kterm.ImageRegistry.new(),
