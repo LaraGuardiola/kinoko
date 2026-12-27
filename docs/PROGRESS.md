@@ -1977,3 +1977,12 @@ Deferred, for whenever a second wire format is actually needed:
   the linked terminal with an epoch `started` timestamp.
 - `blood check`, `blood lint` exit 0 with zero warnings, `blood test --engine native --release`
   469/469; rebuilt and installed `~/.local/bin/kinoko` (hub running as pid 88824).
+
+## Release 0.8.1
+- Bumped `package.blood` (root and packages), `src/version.blood` and all version defaults/tests to
+  `0.8.1`; added the `## 0.8.1` CHANGELOG section covering hub auto-start, linked terminals,
+  wall-clock timestamps/LAN certs, UTF-8-safe edit hints and the `/profile` page fix.
+- Merged `fix/tui-profiles` into `main` and `release/v0.8.1` into `main` (`--no-ff`), tagged
+  `v0.8.1`, pushed main and the tag; rebuilt and installed `~/.local/bin/kinoko` (`kinoko 0.8.1`).
+- Verification: `blood check`, `blood lint` (0 warnings), 469/469 tests; live smoke test of
+  TUI auto-hub, linked terminal over LAN without Tailscale and epoch timestamps.
