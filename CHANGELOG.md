@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.1
+
+Hub-First startup, linked terminal sessions, wall-clock timestamps and UTF-8-safe edit hints.
+
+- `kinoko` (TUI) now ensures `kinoko serve` runs underneath: it reuses a live hub or starts a detached one (logs in `~/.kinoko/serve.log`) and links the terminal as soon as its Unix socket is ready. `--no-serve`/`--standalone`/`--ephemeral` and `KINOKO_LINK=0` opt out.
+- Fixed linked terminals never registering in the hub: `hub_enqueue_link` now puts accepted sockets where `link_conn_task` claims them, so the phone sees terminal sessions with their cwd, model and session id.
+- Hub timestamps now use wall-clock epoch milliseconds instead of monotonic uptime: agents no longer appear decades old, pairing/device times are real dates, and freshly generated LAN TLS certificates are valid instead of expired (LAN works without Tailscale).
+- `edit` no longer traps with `utf8_boundary` when a failed edit triggers closest-text hints or previews on lines with multibyte characters.
+- TUI `/profile` page loads the configured profiles.
+- Verification: `blood check`, `blood lint` (0 warnings), 469/469 tests; rebuilt and installed `~/.local/bin/kinoko` (`kinoko 0.8.1`).
+
 ## 0.8.0
 
 Kinoko is now a Blood workspace: the harness, database, hub, integrations and TUI were ported from Kino/TypeScript to Blood.
