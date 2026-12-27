@@ -72,7 +72,10 @@ fn trim_line_cr(line: str) -> str {
 }
 
 fn preview(line: str) -> str {
-    if line.len > 160u64 { "${line[0..160u64].clone()}…" } else { line.clone() }
+    if line.len > 160u64 {
+        let cut: u64 = line.floor_char_boundary(160u64);
+        "${line[0..cut]}…"
+    } else { line.clone() }
 }
 
 fn target_has(target: Vec<str>, bg: str) -> bool {
@@ -86,7 +89,9 @@ fn overlap_score(target: Vec<str>, line: str) -> u64 {
     let count: u64 = 0u64;
     let i: u64 = 0u64;
     while i + 1u64 < line.len {
-        if target_has(target, line[i..i + 2u64]) { count += 1u64 };
+        if line.is_char_boundary(i) && line.is_char_boundary(i + 2u64) {
+            if target_has(target, line[i..i + 2u64]) { count += 1u64 }
+        };
         i += 1u64
     };
     count
@@ -124,8 +129,10 @@ fn closest(content: str, old: str) -> str {
         let target: Vec<str> = Vec.new();
         let k: u64 = 0u64;
         while k + 1u64 < t.len {
-            let bg: str = t[k..k + 2u64].clone();
-            if !target_has(target, bg) { target.push(bg) };
+            if t.is_char_boundary(k) && t.is_char_boundary(k + 2u64) {
+                let bg: str = t[k..k + 2u64].clone();
+                if !target_has(target, bg) { target.push(bg) }
+            };
             k += 1u64
         };
         if target.len() < 3u64 { continue };
