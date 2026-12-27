@@ -167,3 +167,27 @@ test "edit: normalized fallback forgives smart quotes and trailing line whitespa
         }
     }
 }
+
+test "edit: UTF-8 lines do not trap in closest hints or long previews" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.tasks.Tasks = std.tasks.PoolTasks, TrackerStore.Memory } {
+        tracker_reset();
+        std.sys.Fs.make_dir_all("/u")?;
+        scope {
+            let ctx: core.ToolContext = core.ToolContext { cwd: "/u", cancel: std.tasks.scope_token(), background: false };
+            let content: str = "  $(\"#open-customizer\").textContent = \"CONFIGURAR →\";\n  note.textContent = \"P2 · IA · configuración\";\n";
+            std.sys.Fs.write_atomic("/u/utf8.txt", content)?;
+            let _ = run_tool("read", core.jsonx.parse(r#"{"path":"utf8.txt"}"#)?, ctx);
+            let near: core.ToolResult = run_tool("edit", core.jsonx.parse(r##"{"path":"utf8.txt","edits":[{"old":"  $(\"#open-customizer\").textContent = \"CONFIGURAR ←\";","new":"x"}]}"##)?, ctx);
+            assert !near.ok && near.text.contains("Closest text") && near.text.contains("CONFIGURAR →");
+            assert std.sys.Fs.read_text("/u/utf8.txt")? == content;
+
+            let long_line: str = "${"a".repeat(158u64)}→${"b".repeat(20u64)}";
+            let long_content: str = "${long_line}\nother line\n";
+            std.sys.Fs.write_atomic("/u/long.txt", long_content)?;
+            let _ = run_tool("read", core.jsonx.parse(r#"{"path":"long.txt"}"#)?, ctx);
+            let diff: core.ToolResult = run_tool("edit", core.jsonx.parse(r#"{"path":"long.txt","edits":[{"old":"${long_line}changed","new":"x"}]}"#)?, ctx);
+            assert !diff.ok && diff.text.contains("First difference");
+            assert std.sys.Fs.read_text("/u/long.txt")? == long_content
+        }
+    }
+}

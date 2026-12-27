@@ -406,6 +406,15 @@ test "loopback protocol: pair, auth, static, websocket hello/list/render/start/u
     }
 }
 
+test "now_ms is wall-clock epoch time, not monotonic uptime" {
+    provide { std.sys.Clock.Live } {
+        let ms: u64 = now_ms()
+        let wall_ms: u64 = (std.sys.Clock.wall().ns / 1_000_000i64).to_u64()
+        assert ms >= 1_700_000_000_000u64
+        assert ms <= wall_ms && wall_ms - ms < 5_000u64
+    }
+}
+
 priv fn body_len_pair(code: str) -> u64 {
     let body: str = "{\"code\":${std.json.encode<str>(code)},\"name\":\"Test Phone\"}"
     body.len()

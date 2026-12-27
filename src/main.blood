@@ -111,6 +111,11 @@ priv fn root_print_prompt(
 
 priv fn run_kinoko(mut args: Vec<str>, home: str) -> u8 needs {
     std.sys.Host,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
     std.tasks.Tasks,
     ktools.TrackerStore,
     agent.Provider,
@@ -411,6 +416,10 @@ priv fn run_kinoko(mut args: Vec<str>, home: str) -> u8 needs {
             .None => agent.jobs_new(std.path.join(std.path.join(home.clone(), ".kinoko"), "jobs")),
         }
         let link_on: bool = !no_serve && !ephemeral && match std.sys.Env.var("KINOKO_LINK") { .Some(v) => v != "0", .None => true }
+        if link_on {
+            let exe: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "kinoko" }
+            let _ = root_ensure_hub(home, exe)
+        }
         let host_cfg: HostConfig = HostConfig {
             agent: std.sync.Shared.share(agent_h),
             jobs: std.sync.Shared.share(jobs_h),

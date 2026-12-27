@@ -1243,7 +1243,7 @@ fn App.open_root_item(mut a: App, item: MenuItem) {
 
 fn App.open_profiles_page(mut a: App) {
     let page: MenuPage = MenuPage.list("Profiles", .Profile)
-    page.empty = "reading…"
+    page.empty = "no profiles"
     page.hint = "Enter switches to it: what is on, how much it thinks, what it asks"
     page.stay = true
     for p in a.profiles.clone() {

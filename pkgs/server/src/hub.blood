@@ -104,7 +104,6 @@ pub struct HubState {
     pub conns: Vec<ConnJob> = [],
     pub claimed: Map<u64, ConnJob> = Map.new(),
     pub next_link: u64 = 1u64,
-    pub link_conns: Vec<LinkJob> = [],
     pub claimed_links: Map<u64, LinkJob> = Map.new(),
     pub stop: bool = false,
 }
@@ -262,21 +261,8 @@ pub fn hub_enqueue_link(state: std.sync.Shared<std.sync.Mutex<HubState>>, fd: i3
     std.sync.Shared.with_mutex<HubState, u64>(state, |mut st: HubState| -> u64 {
         let id: u64 = st.next_link
         st.next_link += 1u64
-        st.link_conns.push(LinkJob { id, fd })
+        st.claimed_links.insert(id, LinkJob { id, fd })
         id
-    })
-}
-
-pub fn hub_claim_link(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> Option<u64> {
-    std.sync.Shared.with_mutex<HubState, Option<u64>>(state, |mut st: HubState| -> Option<u64> {
-        match st.link_conns.try_pop() {
-            .Some(job) => {
-                let id: u64 = job.id
-                st.claimed_links.insert(id, job)
-                .Some(id)
-            },
-            .None => .None,
-        }
     })
 }
 

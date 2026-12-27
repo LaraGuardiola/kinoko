@@ -181,3 +181,20 @@ test "tui host state: ExtUiHost queues work, status, options and commands" {
         host_state_release(move state)
     }
 }
+
+test "tui host profiles: built-ins reach TUI options with current marked" {
+    provide { std.sys.MemFs } {
+        let _ = std.sys.Fs.make_dir_all("/home/.kinoko")?
+        let rows: Vec<tui.ProfileRow> = host_profile_rows("/home")
+        assert rows.len() == 6u64
+        assert rows[0u64].name == "amanita" && rows[0u64].title == "Amanita Muscaria"
+        let cur_before: str = ""
+        for r in rows { if r.current { cur_before = r.name.clone() } }
+        assert cur_before == ""
+        let _ = store.profiles.save_current_profile("/home", "morchella")?
+        let rows2: Vec<tui.ProfileRow> = host_profile_rows("/home")
+        let cur: str = ""
+        for r in rows2 { if r.current { cur = r.name.clone() } }
+        assert cur == "morchella"
+    }
+}

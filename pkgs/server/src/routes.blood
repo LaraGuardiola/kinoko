@@ -68,7 +68,7 @@ pub layer HubRoutes(
                 let o: std.json.ObjectBuilder = jobj()
                 o.push("ok", jbool(true))
                 o.push("pid", ju64(std.sys.Process.pid().to_u64()))
-                let now: u64 = std.sys.Clock.now() / 1_000_000u64
+                let now: u64 = now_ms()
                 let started: u64 = hub_started_ms(state)
                 o.push("uptimeMs", ju64(if now > started { now - started } else { 0u64 }))
                 o.push("dbAvailable", jbool(false))
@@ -201,7 +201,7 @@ priv fn auth_device(req: http.Request, devices_file: str) -> Option<integrations
     if token.len() == 0u64 { return .None }
     let dp: str = devices_file.clone()
     let d: integrations.devices.Devices = integrations.devices.Devices.new(move dp)
-    let now: u64 = std.sys.Clock.now() / 1_000_000u64
+    let now: u64 = now_ms()
     let got: Result<Option<integrations.devices.Device>, std.sys.IoError> = try {
         Result.Ok(d.check(token, now)?)
     } catch {
@@ -221,7 +221,7 @@ priv fn handle_pair(
     lan_fingerprint: str,
     failures: std.sync.Mutex<Vec<u64>>,
 ) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    let now: u64 = std.sys.Clock.now() / 1_000_000u64
+    let now: u64 = now_ms()
     let blocked: bool = std.sync.Mutex.with<Vec<u64>, bool>(failures, |mut f: Vec<u64>| -> bool {
         let kept: Vec<u64> = []
         for i in 0..f.len() {
