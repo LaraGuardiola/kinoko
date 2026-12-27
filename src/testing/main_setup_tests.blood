@@ -23,3 +23,17 @@ test "main setup: routes pick memory, jsonl and db like store.session" {
     assert args_after(["a", "b", "c"], 1u64) == ["b", "c"]
     assert args_after(["a"], 5u64) == []
 }
+
+test "main setup: hub state pid reads hub.json then serve-state.json" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/.kinoko")?;
+        assert root_hub_socket("/h") == "/h/.kinoko/serve.sock"
+        assert root_hub_pid("/h") == 0u64
+        std.sys.Fs.write_atomic("/h/.kinoko/serve-state.json", "{\"pid\":888,\"port\":7878}")?;
+        assert root_hub_pid("/h") == 888u64
+        std.sys.Fs.write_atomic("/h/.kinoko/hub.json", "{\"pid\":777,\"port\":7878,\"socket\":\"/h/.kinoko/serve.sock\"}")?;
+        assert root_hub_pid("/h") == 777u64
+        std.sys.Fs.write_atomic("/h/.kinoko/hub.json", "not json")?;
+        assert root_hub_pid("/h") == 888u64
+    }
+}

@@ -1924,3 +1924,56 @@ Deferred, for whenever a second wire format is actually needed:
 - Assumption: the profile list is snapshotted at TUI startup (and current flags update after
   applying one); edits to `~/.kinoko/profiles.json` while kinoko is running are picked up on the
   next launch.
+
+## fix/edit-utf8-closest: edit tool no longer traps on multibyte text
+
+- The `edit` tool crashed with `utf8_boundary` when an `old` string was not found and `closest`
+  scored bigrams by slicing `str` every byte on lines with UTF-8 (`→`, `·`, `ñ`, `…`, as in the
+  bay-arena `client.ts` edit). `overlap_score` and `closest` now require both slice edges
+  (`i` and `i + 2`) to be char boundaries, and `preview` cuts long lines at
+  `floor_char_boundary(160)`.
+- Added a regression test in `pkgs/tools/read_write_edit_tests.blood` covering UTF-8 closest hints
+  and a long line whose preview cut lands inside a multibyte scalar.
+- Verification: `blood check`, `blood lint` exit 0 with zero warnings,
+  `blood test --engine native --release` 467/467; rebuilt and installed `~/.local/bin/kinoko`.
+  A running `kinoko serve` keeps the old binary until restarted.
+
+## fix/hub-auto-start: `kinoko` starts `kinoko serve` underneath and links terminals
+
+- Reported by the owner: launching `kinoko` no longer ran the hub underneath, so pairing with
+  `kinoko serve pair` found the device but the phone saw no terminal sessions.
+- Added `src/serve_auto.blood` (`root_ensure_hub`) called from the TUI startup in `src/main.blood`
+  when linking is enabled (`--no-serve`/`--standalone`/`--ephemeral`/`KINOKO_LINK=0` opt out): it
+  probes `~/.kinoko/serve.sock`, reuses a live hub, removes a stale socket and spawns a detached
+  `kinoko serve` (logs to `~/.kinoko/serve.log`, default Tailscale/LAN exposure), waiting until
+  the socket accepts connections before the TUI's first link poll.
+- Fixed the hub-side bug that prevented linked terminals from appearing even with `serve` running:
+  `hub_enqueue_link` pushed the accepted fd onto an unused `link_conns` queue while
+  `link_conn_task` claimed from `claimed_links`, so every connection got `fd = -1` and exited
+  without sending a `hello`. It now registers directly in `claimed_links`; removed the dead queue
+  and `hub_claim_link`.
+- Tests: `src/testing/main_setup_tests.blood` covers hub state pid resolution; verified live with
+  the installed binary — opening `kinoko` auto-started `kinoko serve` on 7878/Tailscale 8443/LAN
+  7879 and `/v1/agents` listed the terminal with its cwd, model and session id.
+  `blood check`, `blood lint` exit 0 with zero warnings, `blood test --engine native --release`
+  468/468; rebuilt and installed `~/.local/bin/kinoko`.
+- Assumption: auto-start uses plain `kinoko serve` flags (same exposure as running it by hand);
+  a hub already running in the foreground is reused, not replaced.
+
+## fix/hub-wall-clock: epoch timestamps in the hub and LAN certs
+
+- Reported by the owner: the detected terminal session showed an age of ~20841 days, and LAN
+  needed Tailscale up even on the same network. `server.now_ms()` used monotonic
+  `std.sys.Clock.now()` instead of wall-clock `std.sys.Clock.wall()`, so every `started`,
+  `activity`, `created`, `seen`, `expires`, `startedAt` and event `at` was uptime milliseconds
+  (~1970 as epoch), and newly generated TLS identities got a 1970–1990 validity window (expired
+  on phones, forcing the app to fall back to Tailscale).
+- `now_ms()` now returns wall-clock epoch ms; `routes.blood` uses it for `/api/hub/status`,
+  `auth_device` and `handle_pair`. Also repaired the two already-corrupted device timestamps in
+  the owner's `~/.kinoko/serve.json`.
+- Added a regression test in `pkgs/server/src/server_tests.blood` asserting `now_ms()` is near
+  wall-clock epoch. Verified live with a simulated offline Tailscale: auto-hub started LAN-only
+  on `https://192.168.1.44:7879`, generated a cert valid 2026–2046, paired over LAN and listed
+  the linked terminal with an epoch `started` timestamp.
+- `blood check`, `blood lint` exit 0 with zero warnings, `blood test --engine native --release`
+  469/469; rebuilt and installed `~/.local/bin/kinoko` (hub running as pid 88824).

@@ -128,7 +128,8 @@ pub fn sanitize_messages(arr: std.json.Value) -> std.json.Value {
 }
 
 pub fn now_ms() -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now() / 1_000_000u64
+    let ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    if ms < 0i64 { 0u64 } else { ms.to_u64() }
 }
 
 pub fn show_err<E: std.Show>(err: E) -> str {
