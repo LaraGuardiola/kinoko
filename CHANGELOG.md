@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.3
+
+Kinoko Studio (`:4200`) official palette across TUI and hub, universal terminal & harness discovery, native OpenCode transcripts, persistent attach/detach shims, attached-harness launcher and smaller release builds.
+
+- Official **Kinoko Studio (`:4200`)** palette 1-1 across TUI and Android: per-tool colors in `pkgs/tui/src/tools.blood` (`write`/`todo` mint, `edit` honey, `read` cyan, `bash` lavender, `search` peach, failed coral), bold colored `[Capabilities]` labels (`Profile:`, `Context:`, `Skills:`, `Extensions:`, `Integrations:`) in `startup_panel.blood`, and true-color Studio honey in `menu.blood`/`view.blood`.
+- Universal terminal & external harness discovery (`pkgs/server/src/discover.blood`, `routes.blood`, `ws.blood`): auto-discovers live `tmux` panes and external PTY harnesses (`opencode`, `claude`, `codex`, `gemini`, `copilot`, `crush`, `pi`, `aider`), exposes `/api/hub/agents`, `/api/hub/send`, `/api/hub/capture`, `/v1/file` image previews, and `hub:bus` inter-session messaging.
+- Native **OpenCode** SQLite transcript reader (`pkgs/server/src/opencode_read.blood`): reads `~/.local/share/opencode/opencode.db` read-only in ~3 ms to surface clean model names, live busy/idle state, real session titles, reasoning blocks, and structured Rich Tool Cards in real time.
+- Persistent one-time shims (`kinoko attach <harness>`, `kinoko attach --install|--list`, `kinoko detach <harness>|--all`, `kinoko agents`, `kinoko send`) plus attached-harness session launching from the hub (`attachedHarnesses` in `hello`, `harnesses` in `projects`, `start` with `"harness"` strictly scoped to `~/.kinoko/shims/`).
+- Release binary optimization (`blood build kinoko.main --release --opt z --lto full`): shrinks `~/.local/bin/kinoko` from 14 MB to 11 MB with zero behavior changes.
+- Verification: `blood check`, `blood lint` (0 warnings), 475/475 tests; rebuilt and installed `~/.local/bin/kinoko` (`kinoko 0.8.3`).
+
 ## 0.8.2
 
 Rock-solid hub connectivity, native LAN WebSockets, unique agent IDs and bounded hub memory.
