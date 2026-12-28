@@ -247,7 +247,7 @@ test "tools: summary, failure, pulse and blocks" {
     let aborted: str = tool_block(ToolView { name: "bash", args: "", output: "", aborted: true }, false, 80u64)
     assert aborted.contains("aborted")
     let err: str = error_block("HTTP 500: bad", 80u64)
-    assert err.contains("\u{1b}[48;2;38;23;20m")
+    assert err.contains("\u{1b}[48;2;52;24;38m")
     assert err.contains("Stopped")
     assert lang_of_path("src/a.MD") == "md"
     assert lang_of_path("Dockerfile") == "dockerfile"

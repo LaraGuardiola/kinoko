@@ -2026,8 +2026,9 @@ Deferred, for whenever a second wire format is actually needed:
 ## feat/studio-palette-and-media: Kinoko Studio palette, /v1/file previews, and host/harness metadata
 - Aligned `pkgs/render/` (`style.blood`, `code.blood`, `diffview.blood`, `highlight.blood`,
   `markdown.blood`, `table.blood`, `tree.blood`) and `pkgs/tui/src/panel.blood` to the official
-  Kinoko Studio (Mycelium) palette: warm obsidian surfaces (`#14120f`), brass (`#d2ad78` / `#ecd09d`),
-  warm ivory (`#efe8dc`), sage (`#a4bd92`), amber (`#e2b26c`), and rust (`#d47b62`).
+  Kinoko Studio (`:4200`) botanical-psychedelic palette: deep cosmic plum-indigo (`#13111C` /
+  `#1B1828`), warm cream ink (`#F6ECD5`), coral (`#FF5A5F`), mint (`#6EE7A8`), honey (`#FFD75F`),
+  lavender (`#C09EFF`), cyan (`#6EE7F9`), and peach (`#FF9EBB`).
 - Upgraded `pkgs/server/`:
   - Added authenticated `GET /v1/file?agent=<id>&path=<path>` in `routes.blood` (device-token
     protected, strictly limited to image MIME types up to 10 MB) so the Android app can display
@@ -2039,7 +2040,8 @@ Deferred, for whenever a second wire format is actually needed:
     for multi-PC and future universal terminal/harness support.
 - Companion Android revamp on `kinoko-android` branch `feat/blood-studio-revamp`: native Blood
   `android-arm64` cdylib (`blood-core/`, `libkinoko_blood.so` + `libkinoko_jni.so`), official
-  Kinoko Studio palette + typography (Instrument Serif, Hanken Grotesk, JetBrains Mono; Amanita
+  Kinoko Studio (`:4200`) palette, 4-corner ambient radial auras, coral→honey→mint brand gradient,
+  coral→amanita primary actions, and typography (Plus Jakarta Sans + JetBrains Mono; Amanita
   launcher icon untouched), rich interactive Tool Cards (`write` code, `edit` colored diff + stats,
   `read` photo thumbnails + zoomable lightbox, `bash` command + ANSI + exit code, `search`, `todo`),
   and multi-PC host strip (`HubStore` multi-host migration + `+ PC` pairing).

@@ -1,8 +1,8 @@
 /// Markdown tables drawn as box grids, with column shrinking and wrapped cells.
 namespace render
 
-const BORDER: str = "\x1b[38;2;90;81;67m"
-const HEAD: str = "\x1b[1m\x1b[38;2;236;208;157m"
+const BORDER: str = "\x1b[38;2;114;106;132m"
+const HEAD: str = "\x1b[1m\x1b[38;2;192;158;255m"
 
 @derive(Copy)
 enum Align {

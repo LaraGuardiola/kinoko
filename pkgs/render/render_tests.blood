@@ -115,8 +115,8 @@ test "markdown inline: bold, italic, strike, code, links, nesting, escapes and n
 
 test "markdown blocks: headings, lists, quotes, rules and paragraph wrapping" {
     assert markdown_text("# Title\n## Sub\n### Small", 80u64, false) == "Title\nSub\nSmall"
-    assert markdown_text("# T", 80u64, true).contains("\x1b[38;2;210;173;120m")
-    assert markdown_text("## T", 80u64, true).contains("\x1b[38;2;236;208;157m")
+    assert markdown_text("# T", 80u64, true).contains("\x1b[38;2;255;90;95m")
+    assert markdown_text("## T", 80u64, true).contains("\x1b[38;2;192;158;255m")
     assert markdown_text("- one\n* two\n  - nested\n1. first\n- [ ] todo\n- [x] done", 80u64, false)
         == "• one\n• two\n  • nested\n1. first\n☐ todo\n☑ done"
     assert markdown_text("- alpha beta gamma delta", 13u64, false) == "• alpha beta\n  gamma delta"
@@ -281,11 +281,11 @@ test "diff blocks: classification, tints, word marks, language and transcript wr
     assert !out[0].text.contains(SYNTAX_REMOVED)
 
     let changed: Vec<DiffLine> = diff_lines(["-const timeout = 20_000;", "+const timeout = 8_000;"])
-    assert changed[0].text.contains("\x1b[48;2;94;44;36m2")
-    assert changed[1].text.contains("\x1b[48;2;46;78;44m8")
+    assert changed[0].text.contains("\x1b[48;2;108;36;52m2")
+    assert changed[1].text.contains("\x1b[48;2;38;92;72m8")
     let unrelated: Vec<DiffLine> = diff_lines(["-alpha", "+zzzzzz"])
-    assert !unrelated[0].text.contains("48;2;94;44;36")
-    assert !unrelated[1].text.contains("48;2;46;78;44")
+    assert !unrelated[0].text.contains("48;2;108;36;52")
+    assert !unrelated[1].text.contains("48;2;38;92;72")
 
     let ts: Vec<DiffLine> = diff_lines(["--- a/src/x.ts", "+++ b/src/x.ts", "+const a = 1;"])
     assert ts[2].text.contains(SYNTAX_KEYWORD)

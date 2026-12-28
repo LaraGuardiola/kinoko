@@ -1,10 +1,10 @@
 /// Side panel layout: plan on top, working-tree changes below, pure rendering.
 namespace tui
 
-pub const PANEL_BG: str = "\u{1b}[48;2;20;18;15m"
-const PANEL_ADD: str = "\u{1b}[38;2;164;189;146m"
-const PANEL_DEL: str = "\u{1b}[38;2;212;123;98m"
-const PANEL_RULE: str = "\u{1b}[38;2;90;81;67m"
+pub const PANEL_BG: str = "\u{1b}[48;2;27;24;40m"
+const PANEL_ADD: str = "\u{1b}[38;2;110;231;168m"
+const PANEL_DEL: str = "\u{1b}[38;2;255;90;95m"
+const PANEL_RULE: str = "\u{1b}[38;2;114;106;132m"
 pub const WIDE_SHARE_NUM: u64 = 2u64
 pub const WIDE_SHARE_DEN: u64 = 3u64
 pub const WIDE_COLS: u64 = 140u64
