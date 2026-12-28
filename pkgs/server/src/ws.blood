@@ -264,7 +264,7 @@ priv fn ws_conn_task(job_id: u64, move state: std.sync.Shared<std.sync.Mutex<Hub
                     }
                 }
             } else if m.kind == 2u8 {
-                if is_device && m.target == "${job.id}" {
+                if m.target == "${job.id}" {
                     ws_queue_text(mut tx, m.json)
                 }
             } else if m.kind == 3u8 {
