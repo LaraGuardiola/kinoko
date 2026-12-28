@@ -98,6 +98,8 @@ pub struct HostState {
     pub ext_status: Option<str> = .None
     pub link_fd: Option<i32> = .None
     pub link_buffer: str = ""
+    pub link_tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub link_tx_sent: u64 = 0u64
     pub link_wanted: bool = false
     pub link_next_try_ms: u64 = 0u64
     pub link_connected: bool = false
@@ -147,6 +149,8 @@ pub fn host_state_new(move cfg: HostConfig) -> std.sync.Shared<std.sync.Mutex<Ho
         ext_status: .None,
         link_fd: .None,
         link_buffer: "",
+        link_tx: std.bytes.Bytes.new(),
+        link_tx_sent: 0u64,
         link_wanted: cfg.link_hub,
         link_next_try_ms: 0u64,
         link_connected: false,
@@ -829,7 +833,7 @@ priv fn host_hand_over(st: HostState, command: str) -> i32 needs { std.sys.Proce
 
 // ---- link to kinoko serve (Unix socket JSONL) ----
 
-fn link_close(mut st: HostState) needs { std.sys.Net } {
+fn link_close(mut st: HostState) needs { std.sys.Net, std.sys.Clock } {
     match st.link_fd {
         .Some(raw) => {
             let fd: std.os.Fd = std.os.from_raw(raw)
@@ -839,14 +843,38 @@ fn link_close(mut st: HostState) needs { std.sys.Net } {
     }
     st.link_fd = .None
     st.link_buffer = ""
+    st.link_tx.clear()
+    st.link_tx_sent = 0u64
     st.link_connected = false
+    st.link_next_try_ms = host_now_ms() + 3000u64
 }
 
-priv fn host_raw_send(raw: i32, bytes: [u8]) -> bool needs { std.sys.Net } {
+priv fn host_raw_send_from(raw: i32, tx: std.bytes.Bytes, start: u64) -> (u64, bool, bool) needs { std.sys.Net } {
     let fd: std.os.Fd = std.os.from_raw(raw)
-    let ok: bool = try { std.sys.Net.send(fd, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    let at: u64 = start
+    let blocked: bool = false
+    let failed: bool = false
+    while at < tx.len() {
+        let res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.send_from(fd, tx, at)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match res {
+            .Ok(0u64) => { failed = true; break },
+            .Ok(n) => at += n,
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.WouldBlock || err.is_interrupted() {
+                    blocked = true
+                } else {
+                    failed = true
+                }
+                break
+            },
+        }
+    }
     let _ = std.os.into_raw(move fd)
-    ok
+    (at, blocked, failed)
 }
 
 priv fn host_raw_recv(raw: i32, mut buf: std.bytes.Bytes, max: u64) -> std.Result<u64, std.sys.IoError> needs { std.sys.Net } {
@@ -860,12 +888,37 @@ priv fn host_raw_recv(raw: i32, mut buf: std.bytes.Bytes, max: u64) -> std.Resul
     res
 }
 
-fn link_write(mut st: HostState, line: str) -> bool needs { std.sys.Net } {
+fn link_flush(mut st: HostState) -> bool needs { std.sys.Net, std.sys.Clock } {
     let .Some(raw) = st.link_fd else { return false }
-    let wire: str = "${line}\n"
-    let ok: bool = host_raw_send(raw, wire)
-    if !ok { link_close(mut st) }
-    ok
+    if st.link_tx_sent >= st.link_tx.len() {
+        if st.link_tx.len() > 0u64 {
+            st.link_tx.clear()
+            st.link_tx_sent = 0u64
+        }
+        return true
+    }
+    let res: (u64, bool, bool) = host_raw_send_from(raw, st.link_tx, st.link_tx_sent)
+    st.link_tx_sent = res.0
+    if res.2 {
+        link_close(mut st)
+        return false
+    }
+    if !res.1 && st.link_tx_sent >= st.link_tx.len() {
+        st.link_tx.clear()
+        st.link_tx_sent = 0u64
+    }
+    true
+}
+
+fn link_write(mut st: HostState, line: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if st.link_fd is .None { return false }
+    if st.link_tx.len() > 32_000_000u64 {
+        link_close(mut st)
+        return false
+    }
+    st.link_tx.push_str(line)
+    st.link_tx.push_str("\n")
+    link_flush(mut st)
 }
 
 fn link_try_connect(mut st: HostState) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process } {
@@ -896,19 +949,15 @@ fn link_try_connect(mut st: HostState) -> bool needs { std.sys.Unix, std.sys.Net
     o.push("model", core.jsonx.str_value(agent.agent_model(st.agent)))
     o.push("session", core.jsonx.str_value(sid))
     o.push("running", core.jsonx.bool_value(running))
-    let hello: str = "${core.jsonx.stringify(o.finish())}\n"
+    let hello: str = core.jsonx.stringify(o.finish())
     let raw: i32 = std.os.into_raw(move fd)
-    if !host_raw_send(raw, hello) {
-        let f: std.os.Fd = std.os.from_raw(raw)
-        let _ = try { std.sys.Net.close(move f)?; true } catch { std.sys.IoError { .. } => false }
-        st.link_next_try_ms = now + 3000u64
-        return false
-    }
     st.link_fd = .Some(raw)
     st.link_connected = true
     st.link_buffer = ""
+    st.link_tx.clear()
+    st.link_tx_sent = 0u64
     st.link_next_try_ms = 0u64
-    true
+    link_write(mut st, hello)
 }
 
 priv fn host_json_reply_ok(id: Option<str>, text: str) -> str {
@@ -944,7 +993,15 @@ priv fn host_link_state_json(st: HostState) -> std.json.Value {
 priv fn host_link_messages_json(st: HostState) -> std.json.Value {
     let arr: std.json.Value = core.jsonx.array()
     for m in agent.agent_messages(st.agent) {
-        let _ = core.jsonx.push_item(mut arr, core.message_to_json(m))
+        let clean: core.Message = m.clone()
+        if clean.images.len() > 0u64 {
+            let stripped: Vec<core.Image> = []
+            for img in clean.images {
+                stripped.push(core.Image { mime: img.mime.clone(), data: "" })
+            }
+            clean.images = stripped
+        }
+        let _ = core.jsonx.push_item(mut arr, core.message_to_json(clean))
     }
     arr
 }
@@ -1776,25 +1833,33 @@ priv fn host_link_poll(mut st: HostState) needs {
         let _ = link_try_connect(mut st)
         if st.link_fd is .None { return }
     }
-    let .Some(raw) = st.link_fd else { return }
-    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
-    let got: std.Result<u64, std.sys.IoError> = host_raw_recv(raw, mut chunk, 65_536u64)
-    match got {
-        .Err(err) => match err.kind {
-            std.sys.IoKind.WouldBlock => return,
-            _ => { link_close(mut st); return },
-        },
-        .Ok(n) => {
-            if n == 0u64 {
-                link_close(mut st)
-                return
-            }
-        },
+    if !link_flush(mut st) { return }
+    let reads: u64 = 0u64
+    while reads < 16u64 {
+        let .Some(raw) = st.link_fd else { return }
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+        let got: std.Result<u64, std.sys.IoError> = host_raw_recv(raw, mut chunk, 65_536u64)
+        match got {
+            .Err(err) => match err.kind {
+                std.sys.IoKind.WouldBlock => break,
+                _ => {
+                    if err.is_interrupted() { break }
+                    link_close(mut st)
+                    return
+                },
+            },
+            .Ok(n) => {
+                if n == 0u64 {
+                    link_close(mut st)
+                    return
+                }
+            },
+        }
+        let text: str = std.text.from_utf8_lossy(chunk.view_of())
+        st.link_buffer.push(text)
+        reads += 1u64
     }
-    let text: str = std.text.from_utf8_lossy(chunk.view_of())
-    st.link_buffer.push(text)
-    let keep: bool = true
-    while keep {
+    loop {
         let nl: Option<u64> = try { .Some(st.link_buffer.find("\n")?) } catch { NotFound { .. } => .None }
         match nl {
             .None => break,
@@ -1802,11 +1867,11 @@ priv fn host_link_poll(mut st: HostState) needs {
                 let line: str = std.text.trim(st.link_buffer[0u64..at].clone())
                 st.link_buffer = st.link_buffer[at + 1u64..st.link_buffer.len].clone()
                 if line.len > 0u64 { host_link_handle_line(mut st, line) }
-                if st.link_fd is .None { break }
+                if st.link_fd is .None { return }
             },
         }
     }
-    let _ = keep
+    let _ = link_flush(mut st)
 }
 
 // ---- layers ----

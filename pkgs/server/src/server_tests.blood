@@ -415,6 +415,52 @@ test "now_ms is wall-clock epoch time, not monotonic uptime" {
     }
 }
 
+test "hub agent ids stay unique after remove and re-add" {
+    provide { std.sys.Clock.Live } {
+        let state = hub_new(["kinoko"], "0.8.1")
+        let a1: std.json.Value = hub_add_terminal_agent(state, "/tmp/a", "m", "s1", false)
+        let a2: std.json.Value = hub_add_terminal_agent(state, "/tmp/b", "m", "s2", false)
+        let id1: str = field_str(a1, "id") ?? ""
+        let id2: str = field_str(a2, "id") ?? ""
+        assert id1 == "1"
+        assert id2 == "2"
+        hub_mark_exited(state, id1, 0i32, "")
+        let a3: std.json.Value = hub_add_terminal_agent(state, "/tmp/c", "m", "s3", false)
+        let id3: str = field_str(a3, "id") ?? ""
+        assert id3 == "3"
+        assert id3 != id2
+        // __title populates title and last from get_messages reply without crashing on multibyte UTF-8.
+        let long_es: str = "Necesito revisar la conexión áéíóúñ de Kinoko con el teléfono cuando hay muchas sesiones abiertas simultáneamente"
+        let reply: str = "{\"type\":\"ok\",\"id\":\"__title\",\"messages\":[{\"role\":\"user\",\"content\":${std.json.encode<str>(long_es)}},{\"role\":\"assistant\",\"content\":\"Listo colega, todo revisado\"}]}"
+        hub_handle_agent_line(state, id3.clone(), reply)
+        let info_opt: Option<std.json.Value> = hub_agent_info(state, id3)
+        let .Some(info) = info_opt else { assert false; return }
+        assert (field_str(info, "title") ?? "").starts_with("Necesito revisar")
+        assert (field_str(info, "last") ?? "") == "Listo colega, todo revisado"
+        std.sync.Shared.release_mutex(move state)
+    }
+}
+
+test "hub outbox is bounded and hub_out_since skips old entries" {
+    provide { std.sys.Clock.Live } {
+        let state = hub_new(["kinoko"], "0.8.1")
+        for i in 0u64..2500u64 {
+            let _ = hub_emit(state, 0u8, "", "", "{\"n\":${i}}")
+        }
+        let head: u64 = hub_out_head(state)
+        assert head == 2500u64
+        let none_after: Vec<OutMsg> = hub_out_since(state, head)
+        assert none_after.len() == 0u64
+        let last_two: Vec<OutMsg> = hub_out_since(state, head - 2u64)
+        assert last_two.len() == 2u64
+        assert last_two[0].seq == head - 1u64
+        assert last_two[1].seq == head
+        let stored: u64 = std.sync.Shared.with_mutex<HubState, u64>(state, |mut st: HubState| -> u64 { st.outbox.len() })
+        assert stored <= HUB_OUTBOX_MAX
+        std.sync.Shared.release_mutex(move state)
+    }
+}
+
 priv fn body_len_pair(code: str) -> u64 {
     let body: str = "{\"code\":${std.json.encode<str>(code)},\"name\":\"Test Phone\"}"
     body.len()

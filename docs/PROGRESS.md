@@ -1986,3 +1986,34 @@ Deferred, for whenever a second wire format is actually needed:
   `v0.8.1`, pushed main and the tag; rebuilt and installed `~/.local/bin/kinoko` (`kinoko 0.8.1`).
 - Verification: `blood check`, `blood lint` (0 warnings), 469/469 tests; live smoke test of
   TUI auto-hub, linked terminal over LAN without Tailscale and epoch timestamps.
+
+## fix/hub-ws-flicker-crash: hub IDs, bounded outbox, non-blocking TUI link, and LAN WSS
+- Fixed the phone flicker + crash + CPU/RAM burn chain:
+  - `pkgs/server/src/hub.blood`: `hub_add_app_agent` and `hub_add_terminal_agent` now use monotonic
+    `st.next_agent` instead of `st.agents.len() + 1` (which reused ID `"2"` after a disconnect and
+    crashed Compose's `LazyColumn` with `IllegalArgumentException: Key "2" was already used`).
+  - `pkgs/server/src/hub.blood`: bounded `st.outbox` (cap 2048, trim to 1024) and changed
+    `hub_out_since` to an O(1) idle check + binary search (fixing ~30% CPU and ~380 MB RAM growth).
+    Guarded `cap_title`/`gist` with `floor_char_boundary` for multibyte UTF-8 and wired `__title`
+    replies from linked terminals to populate `title` and `last`.
+  - `src/tui_host.blood`: replaced one-shot non-blocking `host_raw_send` with a queued `link_tx` /
+    `link_flush` write buffer handling partial writes and `WouldBlock`, added 3s reconnect backoff
+    in `link_close`, drained readable chunks in `host_link_poll`, and stripped image base64 bytes
+    in `host_link_messages_json` (stopping the 30x/sec reconnect/flicker storm on large sessions).
+  - `pkgs/server/src/agents.blood` & `pkgs/server/src/ws.blood`: added writable poll + full read
+    drain in `link_conn_task`, and fixed `/ws` pubsub direct replies (`m.kind == 2`).
+  - `pkgs/server/src/lan_server.blood` (`tls.io` dep): replaced `BoundServer.run_tls` (which
+    refused WebSocket upgrades with `501`) with a non-blocking TLS 1.3 -> loopback proxy into an
+    internal `is_lan = true` server so `wss://<lan-ip>:7879/v1/ws` works natively over LAN.
+- Companion Android fix on `kinoko-android` branch `fix/ws-stability`: synchronized `HubClient`
+  WebSocket state across OkHttp and Main threads, stopped `nudge()` from cancelling an in-flight
+  socket, and deduplicated `agents` by `id` in `HubCore`.
+- Verification: `blood check`, `blood lint` (0 warnings), `blood test --engine native --release`
+  471/471 (2 new tests in `pkgs/server/src/server_tests.blood`); rebuilt and installed
+  `~/.local/bin/kinoko`; `kinoko-android` `./gradlew testDebugUnitTest assembleDebug` passed and
+  installed onto OnePlus (`df6030eb`). Live verified on the phone: connected directly via
+  `192.168.1.44 · LAN`, survived multi-terminal add/remove/re-add with zero flicker and zero
+  crashes, and `kinoko serve` dropped from ~378 MB / 30% CPU to ~17 MB / ~2% CPU.
+- NOT done / assumptions: branches `fix/hub-ws-flicker-crash` (`kinoko`) and `fix/ws-stability`
+  (`kinoko-android`) are ready for owner testing and not merged into `main` yet; `lan_server`
+  proxy tasks are joined on hub shutdown (same pattern as `ws_supervisor`).

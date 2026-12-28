@@ -190,10 +190,16 @@ pub fn hub_started_ms(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> u64 {
 
 // --- outbox -------------------------------------------------------------------------------
 
+const HUB_OUTBOX_MAX: u64 = 2048u64
+const HUB_OUTBOX_KEEP: u64 = 1024u64
+
 priv fn hub_emit_unlocked(mut st: HubState, kind: u8, target: str, agent: str, json: str) -> u64 {
     let seq: u64 = st.next_out
     st.next_out += 1u64
     st.outbox.push(OutMsg { seq, kind, target: target.clone(), agent: agent.clone(), json: json.clone() })
+    if st.outbox.len() > HUB_OUTBOX_MAX {
+        st.outbox = st.outbox.slice(st.outbox.len() - HUB_OUTBOX_KEEP, st.outbox.len())
+    }
     seq
 }
 
@@ -205,12 +211,19 @@ pub fn hub_emit(state: std.sync.Shared<std.sync.Mutex<HubState>>, kind: u8, targ
 
 pub fn hub_out_since(state: std.sync.Shared<std.sync.Mutex<HubState>>, after: u64) -> Vec<OutMsg> {
     std.sync.Shared.with_mutex<HubState, Vec<OutMsg>>(state, |mut st: HubState| -> Vec<OutMsg> {
-        let out: Vec<OutMsg> = []
-        for i in 0..st.outbox.len() {
-            let m: OutMsg = st.outbox[i].clone()
-            if m.seq > after {
-                out.push(m)
-            }
+        let n: u64 = st.outbox.len()
+        if n == 0u64 || st.outbox[n - 1u64].seq <= after {
+            return []
+        }
+        let lo: u64 = 0u64
+        let hi: u64 = n
+        while lo < hi {
+            let mid: u64 = lo + (hi - lo) / 2u64
+            if st.outbox[mid].seq <= after { lo = mid + 1u64 } else { hi = mid }
+        }
+        let out: Vec<OutMsg> = Vec.with_capacity(n - lo)
+        for i in lo..n {
+            out.push(st.outbox[i].clone())
         }
         out
     })
@@ -280,7 +293,12 @@ pub fn hub_take_link(state: std.sync.Shared<std.sync.Mutex<HubState>>, id: u64) 
 pub fn gist(text: str) -> str {
     let flat: str = only_first_line(text)
     let trimmed: str = std.text.trim(flat)
-    if trimmed.len() <= 160u64 { trimmed.clone() } else { "${trimmed[0..159u64].clone()}…" }
+    if trimmed.len() <= 160u64 {
+        trimmed.clone()
+    } else {
+        let cut: u64 = trimmed.floor_char_boundary(159u64)
+        "${trimmed[0..cut].clone()}…"
+    }
 }
 
 priv fn only_first_line(text: str) -> str {
@@ -292,7 +310,12 @@ priv fn only_first_line(text: str) -> str {
 
 pub fn cap_title(prompt: str) -> str {
     let first: str = only_first_line(prompt)
-    if first.len() > 80u64 { "${first[0..79u64].clone()}…" } else { first }
+    if first.len() > 80u64 {
+        let cut: u64 = first.floor_char_boundary(79u64)
+        "${first[0..cut].clone()}…"
+    } else {
+        first
+    }
 }
 
 pub fn hub_agent_info_json(a: AgentRec) -> std.json.Value {
@@ -403,7 +426,9 @@ pub fn hub_add_app_agent(
     model: str,
 ) -> std.json.Value needs { std.sys.Clock } {
     std.sync.Shared.with_mutex<HubState, std.json.Value>(state, |mut st: HubState| -> std.json.Value {
-        let id: str = "${st.agents.len() + 1u64}"
+        let n: u64 = st.next_agent
+        st.next_agent += 1u64
+        let id: str = "${n}"
         let now: u64 = now_ms()
         let rec: AgentRec = AgentRec {
             id: id.clone(),
@@ -441,7 +466,9 @@ pub fn hub_add_terminal_agent(
     running: bool,
 ) -> std.json.Value needs { std.sys.Clock } {
     std.sync.Shared.with_mutex<HubState, std.json.Value>(state, |mut st: HubState| -> std.json.Value {
-        let id: str = "${st.agents.len() + 1u64}"
+        let n: u64 = st.next_agent
+        st.next_agent += 1u64
+        let id: str = "${n}"
         let now: u64 = now_ms()
         let rec: AgentRec = AgentRec {
             id: id.clone(),
@@ -600,10 +627,48 @@ pub fn hub_handle_agent_line(state: std.sync.Shared<std.sync.Mutex<HubState>>, a
     if kind == "ok" || kind == "error" {
         let tag: str = field_str(msg, "id") ?? ""
         if tag.len() == 0u64 { return }
+        if kind == "ok" && tag == "__title" {
+            hub_apply_title_from_messages(state, agent, field(msg, "messages") ?? jarr())
+            return
+        }
         let req_opt: Option<PendingReq> = hub_take_pending(state, tag)
         let .Some(req) = req_opt else { return }
         hub_deliver_reply(state, req, msg)
     }
+}
+
+priv fn hub_apply_title_from_messages(state: std.sync.Shared<std.sync.Mutex<HubState>>, agent: str, messages: std.json.Value)
+    needs { std.sys.Clock } {
+    let items: Vec<std.json.Value> = core.jsonx.array_elems(messages) ?? []
+    let first_user: str = ""
+    let last_asst: str = ""
+    for m in items {
+        let role: str = field_str(m, "role") ?? ""
+        let content: str = std.text.trim(field_str(m, "content") ?? "")
+        if role == "user" && first_user.len() == 0u64 && content.len() > 0u64 && !content.starts_with("[kinoko]") {
+            first_user = cap_title(content)
+        } else if role == "assistant" && content.len() > 0u64 {
+            last_asst = gist(content)
+        }
+    }
+    if first_user.len() == 0u64 && last_asst.len() == 0u64 { return }
+    std.sync.Shared.with_mutex<HubState, ()>(state, |mut st: HubState| {
+        match hub_find_agent(st, agent) {
+            .Some(i) => {
+                let changed: bool = false
+                if st.agents[i].title.len() == 0u64 && first_user.len() > 0u64 {
+                    st.agents[i].title = first_user.clone()
+                    changed = true
+                }
+                if st.agents[i].last.len() == 0u64 && last_asst.len() > 0u64 {
+                    st.agents[i].last = last_asst.clone()
+                    changed = true
+                }
+                if changed { hub_broadcast_agents_unlocked(mut st) }
+            },
+            .None => (),
+        }
+    })
 }
 
 priv fn hub_deliver_reply(state: std.sync.Shared<std.sync.Mutex<HubState>>, req: PendingReq, msg: std.json.Value) {

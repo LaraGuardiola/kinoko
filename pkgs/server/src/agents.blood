@@ -331,59 +331,74 @@ priv fn link_conn_task(link_id: u64, move state: std.sync.Shared<std.sync.Mutex<
     let rx: std.bytes.Bytes = std.bytes.Bytes.new()
     let tx: std.bytes.Bytes = std.bytes.Bytes.new()
     let sent: u64 = 0u64
+    let writable_watched: bool = false
     let linebuf: str = ""
     let linked: bool = false
     let agent_id: str = ""
     let done: bool = false
     loop {
         if done || hub_is_stopped(state) { break }
+        let pending: bool = sent < tx.len()
+        if pending != writable_watched {
+            let interest: std.sys.Interest = if pending {
+                std.sys.Interest.of(.Readable).with(.Writable)
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+            let _ = std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, interest) ?? ()
+            writable_watched = pending
+        }
         let _ = std.sys.Poll.wait(mut poller, mut events, Option.Some(10_000_000u64)) ?? 0u64
-        let recv_res: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.recv_upto(fd, mut rx, 16_384u64)?)
-        } catch {
-            err => Result.Err(err),
-        }
-        match recv_res {
-            .Ok(0u64) => done = true,
-            .Ok(_) => {
-                linebuf.push(std.text.from_utf8_lossy(rx.view_of()))
-                rx.clear()
-                loop {
-                    let lines: Vec<str> = std.text.split(linebuf, "\n")
-                    if lines.len() <= 1u64 { break }
-                    let line: str = std.text.trim(lines[0].clone())
-                    linebuf = std.text.join(lines.slice(1u64, lines.len()), "\n")
-                    if line.len() == 0u64 { continue }
-                    if !linked {
-                        let hello_opt: Option<std.json.Value> = parse(line)
-                        let .Some(hello) = hello_opt else { done = true; continue }
-                        let cwd_opt: Option<str> = field_str(hello, "cwd")
-                        let .Some(cwd) = cwd_opt else { done = true; continue }
-                        if (field_str(hello, "type") ?? "") == "hello" {
-                            let info: std.json.Value = hub_add_terminal_agent(
-                                state,
-                                cwd,
-                                field_str(hello, "model") ?? "",
-                                field_str(hello, "session") ?? "",
-                                field_bool(hello, "running") ?? false,
-                            )
-                            agent_id = field_str(info, "id") ?? ""
-                            linked = agent_id.len() > 0u64
-                            let q: str = "{\"type\":\"get_messages\",\"id\":\"__title\"}\n"
-                            tx.push_str(q)
+        loop {
+            let recv_res: Result<u64, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.recv_upto(fd, mut rx, 65_536u64)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match recv_res {
+                .Ok(0u64) => { done = true; break },
+                .Ok(_) => {
+                    linebuf.push(std.text.from_utf8_lossy(rx.view_of()))
+                    rx.clear()
+                    loop {
+                        let nl: Option<u64> = try { .Some(linebuf.find("\n")?) } catch { NotFound { .. } => .None }
+                        let .Some(at) = nl else { break }
+                        let line: str = std.text.trim(linebuf[0u64..at].clone())
+                        linebuf = linebuf[at + 1u64..linebuf.len].clone()
+                        if line.len() == 0u64 { continue }
+                        if !linked {
+                            let hello_opt: Option<std.json.Value> = parse(line)
+                            let .Some(hello) = hello_opt else { done = true; continue }
+                            let cwd_opt: Option<str> = field_str(hello, "cwd")
+                            let .Some(cwd) = cwd_opt else { done = true; continue }
+                            if (field_str(hello, "type") ?? "") == "hello" {
+                                let info: std.json.Value = hub_add_terminal_agent(
+                                    state,
+                                    cwd,
+                                    field_str(hello, "model") ?? "",
+                                    field_str(hello, "session") ?? "",
+                                    field_bool(hello, "running") ?? false,
+                                )
+                                agent_id = field_str(info, "id") ?? ""
+                                linked = agent_id.len() > 0u64
+                                let q: str = "{\"type\":\"get_messages\",\"id\":\"__title\"}\n"
+                                tx.push_str(q)
+                            } else {
+                                done = true
+                            }
                         } else {
-                            done = true
+                            hub_handle_agent_line(state, agent_id, line)
                         }
-                    } else {
-                        hub_handle_agent_line(state, agent_id, line)
                     }
-                }
-            },
-            .Err(err) => {
-                if !(err.kind is std.sys.IoKind.WouldBlock) { done = true }
-            },
+                    if done { break }
+                },
+                .Err(err) => {
+                    if !(err.kind is std.sys.IoKind.WouldBlock || err.is_interrupted()) { done = true }
+                    break
+                },
+            }
         }
-        if linked {
+        if !done && linked {
             for c in hub_take_agent_cmds(state, agent_id) {
                 if c.kind == 0u8 {
                     tx.push_str(c.line)
@@ -391,10 +406,12 @@ priv fn link_conn_task(link_id: u64, move state: std.sync.Shared<std.sync.Mutex<
                 }
             }
         }
-        if sent < tx.len() {
+        if !done && sent < tx.len() {
             let flushed: (u64, bool, bool) = flush_socket(fd, tx, sent)
             sent = flushed.0
-            if flushed.2 || (!flushed.1 && sent >= tx.len()) {
+            if flushed.2 {
+                done = true
+            } else if !flushed.1 && sent >= tx.len() {
                 tx.clear()
                 sent = 0u64
             }
