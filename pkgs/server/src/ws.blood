@@ -277,6 +277,10 @@ priv fn ws_conn_task(job_id: u64, move state: std.sync.Shared<std.sync.Mutex<Hub
                     close_after_flush = true
                     done = true
                 }
+            } else if m.kind == 5u8 {
+                if is_device && attached.contains(m.agent.clone()) {
+                    ws_queue_text(mut tx, m.json)
+                }
             }
         }
 
@@ -523,7 +527,11 @@ priv fn handle_device_msg(
                 if kind == "abort" {
                     match tmux_send_interrupt(rec.pane.clone()) {
                         .Ok(_) => {
-                            let _ = emit_tmux_refresh(state, rec)
+                            if rec.harness == "opencode" {
+                                push_external_history(state, rec, hub_home(state))
+                            } else {
+                                let _ = emit_tmux_refresh(state, rec)
+                            }
                             reply_ok(state, conn_id, id)
                         },
                         .Err(why) => reply_error(state, conn_id, id, why),
@@ -542,7 +550,9 @@ priv fn handle_device_msg(
                         um.push("ts", ju64(now_ms()))
                         uev.push("message", um.finish())
                         hub_apply_event(state, agent.clone(), uev.finish())
-                        let _ = emit_tmux_refresh(state, rec)
+                        if rec.harness != "opencode" {
+                            let _ = emit_tmux_refresh(state, rec)
+                        }
                         reply_ok(state, conn_id, id)
                     },
                     .Err(why) => reply_error(state, conn_id, id, why),
@@ -645,7 +655,7 @@ priv fn handle_device_msg(
         match hub_agent_rec(state, agent) {
             .Some(rec) if rec.origin == "discovered" => {
                 if name == "refresh" {
-                    if rec.kind == "tmux" {
+                    if rec.kind == "tmux" && rec.harness != "opencode" && rec.harness != "claude" {
                         let _ = emit_tmux_refresh(state, rec)
                     } else {
                         let o: std.json.ObjectBuilder = jobj()
@@ -659,7 +669,9 @@ priv fn handle_device_msg(
                     reply_ok(state, conn_id, id)
                 } else if name == "ctrl-c" && rec.kind == "tmux" {
                     let _ = tmux_send_interrupt(rec.pane.clone())
-                    let _ = emit_tmux_refresh(state, rec)
+                    if rec.harness != "opencode" {
+                        let _ = emit_tmux_refresh(state, rec)
+                    }
                     reply_ok(state, conn_id, id)
                 } else {
                     reply_error(state, conn_id, id, "unknown command /${name}")

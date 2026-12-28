@@ -1,0 +1,199 @@
+/// Read-only OpenCode SQLite transcript adapter (`~/.local/share/opencode/opencode.db`):
+/// queries indexed session/message/part tables in ~3ms via `sqlite3 -readonly -json` and
+/// converts them into standard Kinoko protocol messages so OpenCode sessions render with full
+/// Markdown, collapsible reasoning, and Rich Tool Cards in the Android app.
+namespace server
+
+pub struct OpenCodeSession {
+    pub id: str,
+    pub directory: str,
+    pub title: str,
+    pub model: str,
+    pub updated: u64,
+}
+
+priv fn sql_quote(s: str) -> str {
+    std.text.replace(s, "'", "''")
+}
+
+priv fn opencode_db_path(home: str) -> str {
+    std.path.join(std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "opencode"), "opencode.db")
+}
+
+priv fn run_sqlite_json(db: str, sql: str) -> Option<Vec<std.json.Value>>
+    needs { std.sys.Process, std.sys.Fs } {
+    if !(std.sys.Fs.exists(db) ?? false) { return .None }
+    let raw: str = run_quick(["sqlite3", "-readonly", "-json", db.clone(), sql.clone()]) ?? ""
+    let trimmed: str = std.text.trim(raw)
+    if trimmed.len() == 0u64 { return .None }
+    let parsed: Option<std.json.Value> = parse(trimmed)
+    let .Some(val) = parsed else { return .None }
+    core.jsonx.array_elems(val)
+}
+
+/// Finds the newest OpenCode session matching `cwd` (exact directory first, then subtree).
+pub fn opencode_latest_session(home: str, cwd: str) -> Option<OpenCodeSession>
+    needs { std.sys.Process, std.sys.Fs } {
+    if home.len() == 0u64 || cwd.len() == 0u64 { return .None }
+    let db: str = opencode_db_path(home)
+    let qcwd: str = sql_quote(cwd)
+    let sql: str = "SELECT id, directory, title, coalesce(model, '') AS model, time_updated FROM session WHERE directory = '${qcwd}' AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 1;"
+    let rows: Vec<std.json.Value> = run_sqlite_json(db.clone(), sql) ?? []
+    let row_opt: Option<std.json.Value> = if rows.len() > 0u64 {
+        .Some(rows[0].clone())
+    } else {
+        let fallback_sql: str = "SELECT id, directory, title, coalesce(model, '') AS model, time_updated FROM session WHERE time_archived IS NULL ORDER BY time_updated DESC LIMIT 1;"
+        let fb: Vec<std.json.Value> = run_sqlite_json(db, fallback_sql) ?? []
+        if fb.len() > 0u64 { .Some(fb[0].clone()) } else { .None }
+    }
+    let .Some(row) = row_opt else { return .None }
+    let id: str = field_str(row, "id") ?? ""
+    if id.len() == 0u64 { return .None }
+    .Some(OpenCodeSession {
+        id,
+        directory: field_str(row, "directory") ?? cwd.clone(),
+        title: field_str(row, "title") ?? "",
+        model: field_str(row, "model") ?? "",
+        updated: field_u64(row, "time_updated") ?? 0u64,
+    })
+}
+
+priv fn map_opencode_tool_name(name: str) -> str {
+    let low: str = std.text.ascii_lower_str(name)
+    if low == "grep" || low == "glob" || low == "list" { return "search" }
+    if low == "todowrite" || low == "todoread" { return "todo" }
+    low
+}
+
+/// Converts OpenCode `message` + `parts` rows (newest-first from SQL) into chronological Kinoko
+/// protocol `Message` JSON objects (user, assistant with thinking/toolCalls, and tool results).
+pub fn opencode_rows_to_messages(rows: Vec<std.json.Value>) -> (std.json.Value, str) {
+    let arr: std.json.Value = jarr()
+    let detected_model: str = ""
+    let n: u64 = rows.len()
+    let idx: u64 = n
+    while idx > 0u64 {
+        idx -= 1u64
+        let row: std.json.Value = rows[idx].clone()
+        let msg_id: str = field_str(row, "id") ?? ""
+        let ts: u64 = field_u64(row, "time_created") ?? 0u64
+        let mdata_raw: str = field_str(row, "mdata") ?? "{}"
+        let parts_raw: str = field_str(row, "parts") ?? "[]"
+        let mdata: std.json.Value = parse(mdata_raw) ?? jobj().finish()
+        let role: str = field_str(mdata, "role") ?? ""
+        let mid: str = field_str(mdata, "modelID") ?? ""
+        if mid.len() > 0u64 { detected_model = mid }
+        let parts: Vec<std.json.Value> = match parse(parts_raw) {
+            .Some(pv) => core.jsonx.array_elems(pv) ?? [],
+            .None => [],
+        }
+
+        if role == "user" {
+            let texts: Vec<str> = []
+            let imgs: std.json.Value = jarr()
+            for p in parts {
+                let pt: str = field_str(p, "type") ?? ""
+                if pt == "text" {
+                    let t: str = std.text.trim(field_str(p, "text") ?? "")
+                    if t.len() > 0u64 { texts.push(t) }
+                } else if pt == "file" {
+                    let mime: str = field_str(p, "mime") ?? ""
+                    if mime.starts_with("image/") {
+                        let im: std.json.ObjectBuilder = jobj()
+                        im.push("mime", jstr(mime))
+                        im.push("data", jstr(""))
+                        jpush(mut imgs, im.finish())
+                    }
+                }
+            }
+            let content: str = std.text.join(texts, "\n")
+            let img_n: u64 = core.jsonx.array_len(imgs) ?? 0u64
+            if content.len() > 0u64 || img_n > 0u64 {
+                let u: std.json.ObjectBuilder = jobj()
+                u.push("id", jstr(msg_id))
+                u.push("role", jstr("user"))
+                u.push("content", jstr(content))
+                if img_n > 0u64 { u.push("images", imgs) }
+                u.push("ts", ju64(ts))
+                jpush(mut arr, u.finish())
+            }
+        } else if role == "assistant" {
+            let texts: Vec<str> = []
+            let thoughts: Vec<str> = []
+            let calls: std.json.Value = jarr()
+            let tool_msgs: Vec<std.json.Value> = []
+            let seq_call: u64 = 0u64
+            for p in parts {
+                let pt: str = field_str(p, "type") ?? ""
+                if pt == "text" {
+                    let t: str = std.text.trim(field_str(p, "text") ?? "")
+                    if t.len() > 0u64 { texts.push(t) }
+                } else if pt == "reasoning" {
+                    let t: str = std.text.trim(field_str(p, "text") ?? "")
+                    if t.len() > 0u64 { thoughts.push(t) }
+                } else if pt == "tool" {
+                    seq_call += 1u64
+                    let raw_name: str = field_str(p, "tool") ?? "tool"
+                    let name: str = map_opencode_tool_name(raw_name)
+                    let cid_raw: str = field_str(p, "callID") ?? ""
+                    let cid: str = if cid_raw.len() > 0u64 { cid_raw } else { "${msg_id}_t${seq_call}" }
+                    let args: std.json.Value = field(p, "input") ?? jobj().finish()
+                    let status: str = field_str(p, "status") ?? ""
+                    let output: str = field_str(p, "output") ?? ""
+
+                    let c: std.json.ObjectBuilder = jobj()
+                    c.push("id", jstr(cid.clone()))
+                    c.push("name", jstr(name.clone()))
+                    c.push("args", args.clone())
+                    jpush(mut calls, c.finish())
+
+                    if status == "completed" || status == "error" || output.len() > 0u64 {
+                        let tm: std.json.ObjectBuilder = jobj()
+                        tm.push("id", jstr("${cid}_out"))
+                        tm.push("role", jstr("tool"))
+                        tm.push("toolCallId", jstr(cid))
+                        let content: str = if status == "error" && !output.starts_with("ERROR:") {
+                            "ERROR: ${output}"
+                        } else {
+                            output
+                        }
+                        tm.push("content", jstr(content))
+                        if name == "write" {
+                            if field_str(args, "content") is .Some(code) {
+                                tm.push("code", jstr(code))
+                            }
+                        }
+                        tm.push("ts", ju64(ts))
+                        tool_msgs.push(tm.finish())
+                    }
+                }
+            }
+            let content: str = std.text.join(texts, "\n\n")
+            let thinking: str = std.text.join(thoughts, "\n")
+            let call_n: u64 = core.jsonx.array_len(calls) ?? 0u64
+            if content.len() > 0u64 || thinking.len() > 0u64 || call_n > 0u64 {
+                let a: std.json.ObjectBuilder = jobj()
+                a.push("id", jstr(msg_id))
+                a.push("role", jstr("assistant"))
+                a.push("content", jstr(content))
+                if thinking.len() > 0u64 { a.push("thinking", jstr(thinking)) }
+                if call_n > 0u64 { a.push("toolCalls", calls) }
+                a.push("ts", ju64(ts))
+                jpush(mut arr, a.finish())
+            }
+            for tm in tool_msgs { jpush(mut arr, tm) }
+        }
+    }
+    (arr, detected_model)
+}
+
+/// Fetches the latest 28 messages of an OpenCode session as Kinoko protocol JSON messages.
+pub fn opencode_session_messages(home: str, session_id: str) -> (std.json.Value, str)
+    needs { std.sys.Process, std.sys.Fs } {
+    if home.len() == 0u64 || session_id.len() == 0u64 { return (jarr(), "") }
+    let db: str = opencode_db_path(home)
+    let qid: str = sql_quote(session_id)
+    let sql: str = "SELECT m.id, m.time_created, m.data AS mdata, (SELECT json_group_array(CASE WHEN json_extract(p.data, '$.type') = 'file' THEN json_object('type', 'file', 'mime', json_extract(p.data, '$.mime')) WHEN json_extract(p.data, '$.type') = 'tool' THEN json_object('type', 'tool', 'tool', json_extract(p.data, '$.tool'), 'callID', json_extract(p.data, '$.callID'), 'status', json_extract(p.data, '$.state.status'), 'input', json(coalesce(json_extract(p.data, '$.state.input'), '{}')), 'output', substr(coalesce(json_extract(p.data, '$.state.output'), ''), 1, 12000)) ELSE json(p.data) END) FROM part p WHERE p.message_id = m.id ORDER BY p.time_created, p.id) AS parts FROM message m WHERE m.session_id = '${qid}' ORDER BY m.time_created DESC LIMIT 28;"
+    let rows: Vec<std.json.Value> = run_sqlite_json(db, sql) ?? []
+    opencode_rows_to_messages(rows)
+}

@@ -515,6 +515,23 @@ test "discover classifies harnesses, tmux panes, ps PTYs and syncs idempotently"
     }
 }
 
+test "opencode_rows_to_messages maps user, assistant reasoning and tool parts chronologically" {
+    let asst_row: std.json.Value = parse("{\"id\":\"m2\",\"time_created\":200,\"mdata\":\"{\\\"role\\\":\\\"assistant\\\",\\\"modelID\\\":\\\"hy4-flash\\\"}\",\"parts\":\"[{\\\"type\\\":\\\"reasoning\\\",\\\"text\\\":\\\"checking\\\"},{\\\"type\\\":\\\"tool\\\",\\\"tool\\\":\\\"bash\\\",\\\"callID\\\":\\\"c1\\\",\\\"status\\\":\\\"completed\\\",\\\"input\\\":{\\\"command\\\":\\\"ls\\\"},\\\"output\\\":\\\"ok\\\"},{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"Done!\\\"}]\"}") ?? jobj().finish()
+    let user_row: std.json.Value = parse("{\"id\":\"m1\",\"time_created\":100,\"mdata\":\"{\\\"role\\\":\\\"user\\\"}\",\"parts\":\"[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"hola\\\"}]\"}") ?? jobj().finish()
+    let (msgs, model): (std.json.Value, str) = opencode_rows_to_messages([asst_row, user_row])
+    assert model == "hy4-flash"
+    let items: Vec<std.json.Value> = core.jsonx.array_elems(msgs) ?? []
+    assert items.len() == 3u64
+    assert (field_str(items[0], "role") ?? "") == "user"
+    assert (field_str(items[0], "content") ?? "") == "hola"
+    assert (field_str(items[1], "role") ?? "") == "assistant"
+    assert (field_str(items[1], "thinking") ?? "") == "checking"
+    assert (field_str(items[1], "content") ?? "") == "Done!"
+    assert (field_str(items[2], "role") ?? "") == "tool"
+    assert (field_str(items[2], "toolCallId") ?? "") == "c1"
+    assert (field_str(items[2], "content") ?? "") == "ok"
+}
+
 priv fn body_len_pair(code: str) -> u64 {
     let body: str = "{\"code\":${std.json.encode<str>(code)},\"name\":\"Test Phone\"}"
     body.len()

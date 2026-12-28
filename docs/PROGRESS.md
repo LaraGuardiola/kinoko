@@ -2075,8 +2075,18 @@ Deferred, for whenever a second wire format is actually needed:
   - Color-coded Kinoko Studio harness pills (`opencode` mint, `claude` coral, `codex` lavender,
     `gemini` honey, `kinoko` cyan, `copilot`/`crush`/`pi`/`aider` peach) + harness filter strip in
     `AgentsScreen.kt`.
-  - Refresh button, `^C` interrupt control for `tmux` panes, and observe-only banner in
+  - Refresh button, `Send Ctrl+C` safely in top-right overflow menu (never beside composer), direct
+    `Mono` box-drawing rendering for `console`/`terminal` code blocks, and observe-only banner in
     `ChatScreen.kt`.
+- Structured OpenCode SQLite reader (`pkgs/server/src/opencode_read.blood`): queries indexed
+  `session`/`message`/`part` tables in ~3ms via `sqlite3 -readonly -json`, enriching OpenCode
+  cards with real title/model and streaming real structured messages (reasoning + Rich Tool Cards)
+  via outbox `kind == 5` history pushes instead of raw TUI screen scraping.
+- Persistent one-time shims (`kinoko attach <harness>`, `kinoko attach --install <harness>`,
+  `kinoko attach --list`, `kinoko detach <harness> | --all`): writes executable shim under
+  `~/.kinoko/shims/<harness>` and registers `~/.kinoko/shims` in `~/.bashrc`/`~/.zshrc` so future
+  terminals auto-bridge without re-typing `kinoko attach`.
 - Verification: `blood check`, `blood lint` (0 warnings), `blood test --engine native --release`
-  473/473; `./gradlew testDebugUnitTest assembleDebug` passed; live E2E verified with `kinoko
-  agents`, `kinoko send`, `/api/hub/capture`, and OnePlus (`df6030eb`).
+  474/474; `./gradlew testDebugUnitTest assembleDebug` passed; live E2E verified with `kinoko
+  attach --install`, `kinoko detach`, `kinoko agents`, `kinoko send`, `/api/hub/capture`, and
+  Flux delivery to OnePlus 12R + Lenovo Legion Tab 88 3.

@@ -241,14 +241,16 @@ pub fn capture_tmux_pane(pane: str) -> str needs { std.sys.Process } {
 pub fn tmux_send_text(pane: str, text: str) -> Result<(), str> needs { std.sys.Process } {
     if pane.len() == 0u64 { return .Err("missing tmux pane") }
     if text.len() > 0u64 {
-        match run_quick(["tmux", "send-keys", "-t", pane.clone(), "-l", "--", text.clone()]) {
-            .Some(_) => (),
-            .None => return .Err("tmux send-keys failed"),
+        let script: str = "tmux send-keys -t \"$$1\" -l -- \"$$2\" && sleep 0.08 && tmux send-keys -t \"$$1\" Enter"
+        match run_quick(["sh", "-c", script, "_", pane.clone(), text.clone()]) {
+            .Some(_) => .Ok(()),
+            .None => .Err("tmux send-keys failed"),
         }
-    }
-    match run_quick(["tmux", "send-keys", "-t", pane.clone(), "Enter"]) {
-        .Some(_) => .Ok(()),
-        .None => .Err("tmux Enter failed"),
+    } else {
+        match run_quick(["tmux", "send-keys", "-t", pane.clone(), "Enter"]) {
+            .Some(_) => .Ok(()),
+            .None => .Err("tmux Enter failed"),
+        }
     }
 }
 
@@ -355,19 +357,59 @@ priv fn extract_claude_content(m: std.json.Value) -> str {
 pub fn external_history_messages(rec: AgentRec, home: str) -> std.json.Value
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let now: u64 = now_ms()
+    if rec.harness == "opencode" {
+        let sid: str = if rec.session.len() > 0u64 {
+            rec.session.clone()
+        } else {
+            match opencode_latest_session(home.clone(), rec.cwd.clone()) {
+                .Some(s) => s.id,
+                .None => "",
+            }
+        }
+        if sid.len() > 0u64 {
+            let (msgs, _model): (std.json.Value, str) = opencode_session_messages(home.clone(), sid)
+            let count: u64 = core.jsonx.array_len(msgs.clone()) ?? 0u64
+            if count > 0u64 { return msgs }
+        }
+        let arr: std.json.Value = jarr()
+        let note: str = if rec.interactive {
+            "**opencode** ready in `${rec.cwd}` — send a message below to start."
+        } else {
+            "**opencode** detected on `${rec.tty}` (PID `${rec.pid}`) in `${rec.cwd}`.\n\nRun `kinoko attach opencode` once to auto-bridge all future OpenCode terminals for remote input."
+        }
+        jpush(mut arr, make_terminal_msg("assistant", note, now))
+        return arr
+    }
+    if rec.harness == "claude" {
+        let hist: Vec<std.json.Value> = read_claude_tail_messages(home.clone(), rec.cwd.clone(), now)
+        if hist.len() > 0u64 {
+            let arr: std.json.Value = jarr()
+            for m in hist { jpush(mut arr, m) }
+            return arr
+        }
+    }
     let arr: std.json.Value = jarr()
     if rec.kind == "tmux" {
         let screen: str = capture_tmux_pane(rec.pane.clone())
         jpush(mut arr, make_terminal_msg("assistant", format_terminal_screen(rec, screen), now))
         return arr
     }
-    if rec.harness == "claude" {
-        let hist: Vec<std.json.Value> = read_claude_tail_messages(home, rec.cwd.clone(), now)
-        for m in hist { jpush(mut arr, m) }
-    }
-    let note: str = "**${rec.harness}** detected on `${rec.tty}` (PID `${rec.pid}`)\n\n- Project: `${rec.project}`\n- Directory: `${rec.cwd}`\n\nThis terminal is in **observation mode**. Launch it with `kinoko attach ${rec.harness}` (or inside `tmux`) for live screen streaming and remote input from your phone or `kinoko send`."
+    let note: str = "**${rec.harness}** detected on `${rec.tty}` (PID `${rec.pid}`)\n\n- Project: `${rec.project}`\n- Directory: `${rec.cwd}`\n\nThis terminal is in **observation mode**. Run `kinoko attach ${rec.harness}` once to auto-bridge all future sessions for remote input."
     jpush(mut arr, make_terminal_msg("assistant", note, now))
     arr
+}
+
+/// Pushes a fresh `history` frame for a structured external harness (OpenCode/Claude) to attached devices.
+pub fn push_external_history(state: std.sync.Shared<std.sync.Mutex<HubState>>, rec: AgentRec, home: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let msgs: std.json.Value = external_history_messages(rec.clone(), home)
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("type", jstr("history"))
+    o.push("agent", jstr(rec.id.clone()))
+    o.push("info", hub_agent_info_json(rec.clone()))
+    o.push("messages", msgs)
+    o.push("live", jarr())
+    hub_emit_agent_history(state, rec.id, encode(o.finish()))
 }
 
 /// Emits a live terminal screen refresh event to any device attached to a tmux agent.
@@ -386,6 +428,7 @@ pub fn emit_tmux_refresh(state: std.sync.Shared<std.sync.Mutex<HubState>>, rec: 
 priv fn discover_once(state: std.sync.Shared<std.sync.Mutex<HubState>>)
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let now: u64 = now_ms()
+    let home: str = hub_home(state)
     let found: Vec<AgentRec> = []
     let tmux_pids: Vec<u64> = []
     let tmux_cwds: Vec<str> = []
@@ -417,7 +460,6 @@ priv fn discover_once(state: std.sync.Shared<std.sync.Mutex<HubState>>)
             if cwd.len() > 0u64 {
                 rec.cwd = cwd.clone()
                 rec.project = base_name(cwd.clone())
-                // Skip if a tmux pane already covers this exact harness+cwd.
                 let dup_tmux: bool = false
                 for f in found.clone() {
                     if f.kind == "tmux" && f.harness == rec.harness && f.cwd == rec.cwd {
@@ -431,17 +473,41 @@ priv fn discover_once(state: std.sync.Shared<std.sync.Mutex<HubState>>)
         }
     }
 
+    // 3. Enrich discovered OpenCode instances with their real session title/model from opencode.db.
+    let oc_marks: Vec<(str, str)> = []
+    for i in 0..found.len() {
+        if found[i].harness == "opencode" && found[i].cwd.len() > 0u64 {
+            if opencode_latest_session(home, found[i].cwd) is .Some(oc) {
+                found[i].session = oc.id.clone()
+                if oc.title.len() > 0u64 { found[i].title = cap_title(oc.title) }
+                if oc.model.len() > 0u64 { found[i].model = oc.model }
+                if oc.updated > 0u64 { found[i].activity = oc.updated }
+                oc_marks.push((found[i].id.clone(), "oc:${oc.id}:${oc.updated}"))
+            }
+        }
+    }
+
     let _ = hub_sync_discovered(state, found)
 
-    // 3. Stream screen updates for any tmux panes whose content changed.
-    let panes_now: Vec<AgentRec> = hub_tmux_agents(state)
-    for rec in panes_now {
-        let screen: str = capture_tmux_pane(rec.pane.clone())
-        if screen.len() > 0u64 && hub_set_capture(state, rec.id.clone(), screen.clone()) {
-            let ev: std.json.ObjectBuilder = jobj()
-            ev.push("type", jstr("message_end"))
-            ev.push("message", make_terminal_msg("assistant", format_terminal_screen(rec.clone(), screen), now))
-            hub_apply_event(state, rec.id.clone(), ev.finish())
+    // 4. Push live updates for attached devices (structured DB sync for OpenCode, capture-pane for plain tmux shells).
+    let disc: Vec<AgentRec> = hub_discovered_agents(state)
+    for rec in disc {
+        if rec.harness == "opencode" {
+            let mark: str = ""
+            for pair in oc_marks.clone() {
+                if pair.0 == rec.id { mark = pair.1; break }
+            }
+            if mark.len() > 0u64 && hub_set_capture(state, rec.id.clone(), mark) {
+                push_external_history(state, rec, home)
+            }
+        } else if rec.kind == "tmux" && rec.pane.len() > 0u64 {
+            let screen: str = capture_tmux_pane(rec.pane.clone())
+            if screen.len() > 0u64 && hub_set_capture(state, rec.id.clone(), screen.clone()) {
+                let ev: std.json.ObjectBuilder = jobj()
+                ev.push("type", jstr("message_end"))
+                ev.push("message", make_terminal_msg("assistant", format_terminal_screen(rec.clone(), screen), now))
+                hub_apply_event(state, rec.id.clone(), ev.finish())
+            }
         }
     }
 }

@@ -30,7 +30,8 @@ priv fn root_usage() needs { std.sys.Stdio } {
     root_err("       kinoko serve            (the hub for the phone app)\n")
     root_err("       kinoko agents [--json]  (list sessions, tmux panes & harnesses)\n")
     root_err("       kinoko send <id> <msg>  (send a message to any active session)\n")
-    root_err("       kinoko attach <cmd...>  (run any harness/shell bridged to hub)\n")
+    root_err("       kinoko attach <cmd...>  (hook & bridge any harness once)\n")
+    root_err("       kinoko detach <name>    (remove auto-bridge hook for a harness)\n")
     root_err("       kinoko db <cmd>         (stats, migrate, rekey, backup, studio)\n")
     root_err("       kinoko memory <cmd>     (list, search, save, delete)\n")
 }
@@ -651,6 +652,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
         } {
             run_attach_cli(rest, home, exe)
         }
+    } else if args.len() > 0u64 && args[0u64] == "detach" {
+        let rest: Vec<str> = args_after(args, 1u64)
+        let home: str = root_home()
+        run_detach_cli(rest, home)
     } else if args.len() > 0u64 && (args[0u64] == "db" || args[0u64] == "memory" || args[0u64] == "session") {
         kinoko_db.run_cli(args.view_of())
     } else {
