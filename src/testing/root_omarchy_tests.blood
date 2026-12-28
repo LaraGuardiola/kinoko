@@ -67,7 +67,7 @@ test "omarchy usage: tokens by day/model, savings, recent, active, icon placemen
         assert core.jsonx.object_get_bool(rec, "ready") == .Some(true)
         assert core.jsonx.object_get_bool(rec, "hasLocalStats") == .Some(true)
         assert core.jsonx.object_get_bool(rec, "hasPromptStats") == .Some(true)
-        assert core.jsonx.object_get_str(rec, "tierLabel") == .Some("Local · Qwen4 35B")
+        assert core.jsonx.object_get_str(rec, "tierLabel") == .Some("Local · qwen4-swift-q4ks")
         assert core.jsonx.object_get_i64(rec, "todayPrompts") == .Some(1i64)
         assert core.jsonx.object_get_i64(rec, "todaySessions") == .Some(1i64)
         assert core.jsonx.object_get_i64(rec, "todayTotalTokens") == .Some(1200000i64)

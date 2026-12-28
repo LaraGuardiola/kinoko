@@ -172,11 +172,19 @@ priv fn omarchy_parse_file(text: str, fallback_at: i64) -> FileUsage needs { std
             .Some(av) => omarchy_json_finite_i64(av) ?? created,
             .None => created,
         }
+        let turn_model: str = match core.jsonx.object_get_str(usage, "model") {
+            .Some(um) => {
+                let norm: str = omarchy_model_name(um)
+                let low: str = std.text.lower(norm.clone())
+                if low.len() > 0u64 && low != "unknown" && low != "model" && low != "local" { norm } else { model.clone() }
+            },
+            .None => model.clone(),
+        }
         let day_key: str = omarchy_date_key(at)
-        omarchy_bucket_add(mut models, model.clone(), bucket)
+        omarchy_bucket_add(mut models, turn_model.clone(), bucket)
         let day_usage: DayUsage = days.lookup(day_key.clone()) ?? DayUsage {}
         day_usage.prompts += 1i64
-        omarchy_bucket_add(mut day_usage.models, model.clone(), bucket)
+        omarchy_bucket_add(mut day_usage.models, turn_model, bucket)
         days.insert(day_key, day_usage)
         prompts += 1i64
     }
@@ -339,7 +347,21 @@ pub fn build_kinoko_usage_record(files: Map<str, FileUsage>, now: i64) -> std.js
     rec.push("ready", core.jsonx.bool_value(total_prompts > 0i64))
     rec.push("hasLocalStats", core.jsonx.bool_value(true))
     rec.push("hasPromptStats", core.jsonx.bool_value(true))
-    rec.push("tierLabel", core.jsonx.str_value("Local · Qwen4 35B"))
+    let top_today_model: str = ""
+    let top_today_tokens: i64 = 0i64
+    let today_keys: Vec<str> = today_tokens_by_model.keys_view().to_vec()
+    for mk in today_keys {
+        if today_tokens_by_model.lookup(mk.clone()) is .Some(n) && n > top_today_tokens {
+            top_today_tokens = n
+            top_today_model = mk.clone()
+        }
+    }
+    let tier_label: str = if top_today_model.len() > 0u64 {
+        "Local · ${top_today_model}"
+    } else {
+        "Local · Kinoko"
+    }
+    rec.push("tierLabel", core.jsonx.str_value(tier_label))
     rec.push("usageStatusText", core.jsonx.str_value(""))
     rec.push("authHelpText", core.jsonx.str_value(""))
     rec.push("limits", core.jsonx.array())

@@ -8,6 +8,10 @@ priv fn field_u64(v: std.json.Value, key: str) -> Option<u64> {
     core.jsonx.object_get_u64(v, key)
 }
 
+priv fn field_f64(v: std.json.Value, key: str) -> Option<f64> {
+    core.jsonx.object_get_f64(v, key)
+}
+
 priv fn field_str(v: std.json.Value, key: str) -> Option<str> {
     core.jsonx.object_get_str(v, key)
 }
@@ -28,6 +32,10 @@ pub struct StreamParser {
     think: ThinkSplit,
     calls: Vec<ToolAccum>,
     usage: Option<core.Usage>,
+    model: Option<str>,
+    tok_per_sec: Option<f64>,
+    prompt_per_sec: Option<f64>,
+    duration_ms: Option<u64>,
     finish: Option<str>,
 }
 
@@ -36,12 +44,26 @@ pub fn StreamParser.new() -> StreamParser {
         think: ThinkSplit.new(),
         calls: Vec.new<ToolAccum>(),
         usage: Option.None,
+        model: Option.None,
+        tok_per_sec: Option.None,
+        prompt_per_sec: Option.None,
+        duration_ms: Option.None,
         finish: Option.None,
     }
 }
 
 pub fn StreamParser.usage(p: StreamParser) -> Option<core.Usage> {
-    p.usage.clone()
+    match p.usage {
+        .Some(u) => {
+            let out: core.Usage = u.clone()
+            if out.model is .None && p.model is .Some(m) { out.model = .Some(m.clone()) }
+            if out.tok_per_sec is .None && p.tok_per_sec is .Some(v) { out.tok_per_sec = .Some(v) }
+            if out.prompt_per_sec is .None && p.prompt_per_sec is .Some(v) { out.prompt_per_sec = .Some(v) }
+            if out.duration_ms is .None && p.duration_ms is .Some(v) { out.duration_ms = .Some(v) }
+            .Some(out)
+        },
+        .None => .None,
+    }
 }
 
 priv fn parse_usage_value(u: std.json.Value) -> Option<core.Usage> {
@@ -132,6 +154,23 @@ pub fn StreamParser.push_payload(mut p: StreamParser, payload: str) -> Vec<core.
         },
         .None => (),
     }
+    if field_str(root, "model") is .Some(m) {
+        let trimmed: str = std.text.trim(m)
+        if trimmed.len() > 0u64 { p.model = .Some(trimmed) }
+    }
+    if field_opt(root, "timings") is .Some(tm) && std.json.Value.is_object(tm) {
+        if field_f64(tm, "predicted_per_second") is .Some(v) && v > 0.0 {
+            p.tok_per_sec = .Some(v)
+        }
+        if field_f64(tm, "prompt_per_second") is .Some(v) && v > 0.0 {
+            p.prompt_per_sec = .Some(v)
+        }
+        let pm: f64 = field_f64(tm, "prompt_ms") ?? 0.0
+        let gm: f64 = field_f64(tm, "predicted_ms") ?? 0.0
+        if pm + gm > 0.0 {
+            p.duration_ms = .Some((pm + gm).to_u64())
+        }
+    }
     match field_opt(root, "usage") {
         .Some(u) => match parse_usage_value(u) {
             .Some(usage) => p.usage = Option.Some(usage),
@@ -207,7 +246,7 @@ pub fn StreamParser.flush(mut p: StreamParser) -> Vec<core.StreamEvent> {
 
 pub fn StreamParser.finish(mut p: StreamParser) -> Vec<core.StreamEvent> {
     let out: Vec<core.StreamEvent> = []
-    let usage: Option<core.Usage> = p.usage.clone()
+    let usage: Option<core.Usage> = StreamParser.usage(p)
     let finish_len: bool = match p.finish {
         .Some(r) => r == "length",
         .None => false,

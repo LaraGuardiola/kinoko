@@ -71,8 +71,13 @@ priv fn infer_kinoko_session_harness(target: str) -> Option<str> {
     let colon_parts: Vec<str> = std.text.split(target, ":")
     if colon_parts.len() == 0u64 { return .None }
     let sess: str = colon_parts[0].clone()
-    if !sess.starts_with("kinoko-") || sess.len() <= 8u64 { return .None }
-    let rest: str = sess[7..sess.len()].clone()
+    let rest: str = if sess.starts_with("kinoko-app-") && sess.len() > 12u64 {
+        sess[11..sess.len()].clone()
+    } else if sess.starts_with("kinoko-") && sess.len() > 8u64 {
+        sess[7..sess.len()].clone()
+    } else {
+        return .None
+    }
     let last_dash: u64 = 0u64
     let found_dash: bool = false
     for i in 0..rest.len() {
@@ -86,6 +91,16 @@ priv fn infer_kinoko_session_harness(target: str) -> Option<str> {
     if !is_ascii_digits(suffix) { return .None }
     let name: str = rest[0..last_dash].clone()
     if is_valid_harness_name(name.clone()) && name != "kinoko" { .Some(name) } else { .None }
+}
+
+priv fn is_orphaned_terminal_kinoko_session(target: str, attached: str) -> bool {
+    if attached != "0" { return false }
+    let colon_parts: Vec<str> = std.text.split(target, ":")
+    if colon_parts.len() == 0u64 { return false }
+    let sess: str = colon_parts[0].clone()
+    if sess.starts_with("kinoko-app-") { return false }
+    if !sess.starts_with("kinoko-") { return false }
+    infer_kinoko_session_harness(target) is .Some(_)
 }
 
 /// Validates a single-segment attached harness name (rejects path traversal and odd characters).
@@ -162,7 +177,7 @@ pub fn start_attached_harness(
     }
     let real_bin: str = parse_shim_real(shim_script) ?? harness.clone()
     let now: u64 = now_ms()
-    let sess: str = "kinoko-${harness}-${now}"
+    let sess: str = "kinoko-app-${harness}-${now}"
     let pane_opt: Option<str> = run_quick([
         "tmux", "new-session", "-d", "-P", "-F", "#{pane_id}",
         "-s", sess.clone(), "-c", cwd.clone(), "-e", "KINOKO_ATTACHED=1", "--", real_bin,
@@ -240,6 +255,10 @@ pub fn parse_tmux_panes(raw: str, now: u64) -> Vec<AgentRec> {
         let cmd: str = std.text.trim(cols[3].clone())
         let cwd: str = std.text.trim(cols[4].clone())
         let title_raw: str = if cols.len() >= 6u64 { std.text.trim(cols[5].clone()) } else { "" }
+        let attached_raw: str = if cols.len() >= 7u64 { std.text.trim(cols[6].clone()) } else { "" }
+        let dead_raw: str = if cols.len() >= 8u64 { std.text.trim(cols[7].clone()) } else { "" }
+        if dead_raw == "1" { continue }
+        if is_orphaned_terminal_kinoko_session(target.clone(), attached_raw) { continue }
         if pane_id.len() == 0u64 || std.text.ascii_lower_str(cmd) == "kinoko" { continue }
         let harness: str = match detect_harness(cmd.clone(), "${cmd} ${title_raw}") {
             .Some(h) => h,
@@ -587,8 +606,21 @@ priv fn discover_once(state: std.sync.Shared<std.sync.Mutex<HubState>>)
     let tmux_pids: Vec<u64> = []
     let tmux_cwds: Vec<str> = []
 
-    // 1. Discover interactive tmux panes.
-    if run_quick(["tmux", "list-panes", "-a", "-F", "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_title}"]) is .Some(raw_tmux) {
+    // 1. Discover interactive tmux panes (and reap orphaned detached terminal-attached sessions).
+    if run_quick(["tmux", "list-panes", "-a", "-F", "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_title}\t#{session_attached}\t#{pane_dead}"]) is .Some(raw_tmux) {
+        for raw_line in std.text.split(raw_tmux.clone(), "\n") {
+            let cols: Vec<str> = std.text.split(std.text.trim(raw_line), "\t")
+            if cols.len() >= 7u64 {
+                let target: str = std.text.trim(cols[1].clone())
+                let attached_raw: str = std.text.trim(cols[6].clone())
+                if is_orphaned_terminal_kinoko_session(target.clone(), attached_raw) {
+                    let cp: Vec<str> = std.text.split(target, ":")
+                    if cp.len() > 0u64 && cp[0].len() > 0u64 {
+                        let _ = run_quick(["tmux", "kill-session", "-t", cp[0].clone()])
+                    }
+                }
+            }
+        }
         let panes: Vec<AgentRec> = parse_tmux_panes(raw_tmux, now)
         for p in panes {
             let rec: AgentRec = p.clone()
