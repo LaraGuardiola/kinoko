@@ -58,6 +58,156 @@ pub fn detect_harness(comm: str, args: str) -> Option<str> {
     .None
 }
 
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+priv fn infer_kinoko_session_harness(target: str) -> Option<str> {
+    let colon_parts: Vec<str> = std.text.split(target, ":")
+    if colon_parts.len() == 0u64 { return .None }
+    let sess: str = colon_parts[0].clone()
+    if !sess.starts_with("kinoko-") || sess.len() <= 8u64 { return .None }
+    let rest: str = sess[7..sess.len()].clone()
+    let last_dash: u64 = 0u64
+    let found_dash: bool = false
+    for i in 0..rest.len() {
+        if rest.byte(i) == 45u8 {
+            last_dash = i
+            found_dash = true
+        }
+    }
+    if !found_dash || last_dash == 0u64 || last_dash + 1u64 >= rest.len() { return .None }
+    let suffix: str = rest[(last_dash + 1u64)..rest.len()].clone()
+    if !is_ascii_digits(suffix) { return .None }
+    let name: str = rest[0..last_dash].clone()
+    if is_valid_harness_name(name.clone()) && name != "kinoko" { .Some(name) } else { .None }
+}
+
+/// Validates a single-segment attached harness name (rejects path traversal and odd characters).
+pub fn is_valid_harness_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 64u64 { return false }
+    if name.starts_with(".") || name.contains("..") || name.contains("/") || name.contains("\\") { return false }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 || b == 95u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Lists all harnesses explicitly attached via `kinoko attach <harness>` (`~/.kinoko/shims/`), sorted.
+pub fn list_attached_harnesses(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if home.len() == 0u64 { return out }
+    let dir: str = std.path.join(std.path.join(home, ".kinoko"), "shims")
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if is_valid_harness_name(e.name.clone()) && e.name != "kinoko" {
+            out.push(e.name.clone())
+        }
+    }
+    let n: u64 = out.len()
+    if n > 1u64 {
+        for i in 0..n {
+            for j in 0..(n - 1u64) {
+                if out[j] > out[j + 1u64] {
+                    out.swap(j, j + 1u64)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parses `REAL="<path>"` from a Kinoko harness shim script.
+pub fn parse_shim_real(script: str) -> Option<str> {
+    for line in std.text.split(script, "\n") {
+        let t: str = std.text.trim(line)
+        if t.starts_with("REAL=\"") && t.ends_with("\"") && t.len() > 7u64 {
+            let val: str = std.text.trim(t[6..(t.len() - 1u64)].clone())
+            if val.len() > 0u64 { return .Some(val) }
+        }
+    }
+    .None
+}
+
+/// Starts an explicitly attached harness (`~/.kinoko/shims/<harness>`) inside a detached transparent
+/// tmux session so the Android app can launch and drive it right away.
+pub fn start_attached_harness(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    home: str,
+    harness: str,
+    cwd: str,
+) -> Result<AgentRec, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !is_valid_harness_name(harness.clone()) || harness == "kinoko" {
+        return .Err("invalid harness name: ${harness}")
+    }
+    let shim_path: str = std.path.join(std.path.join(std.path.join(home, ".kinoko"), "shims"), harness.clone())
+    let shim_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(shim_path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    let .Some(shim_script) = shim_opt else {
+        return .Err("harness '${harness}' is not attached (run `kinoko attach ${harness}` first)")
+    }
+    let real_bin: str = parse_shim_real(shim_script) ?? harness.clone()
+    let now: u64 = now_ms()
+    let sess: str = "kinoko-${harness}-${now}"
+    let pane_opt: Option<str> = run_quick([
+        "tmux", "new-session", "-d", "-P", "-F", "#{pane_id}",
+        "-s", sess.clone(), "-c", cwd.clone(), "-e", "KINOKO_ATTACHED=1", "--", real_bin,
+    ])
+    let .Some(pane_raw) = pane_opt else {
+        return .Err("failed to start ${harness} in tmux (is `tmux` installed?)")
+    }
+    let pane_id: str = std.text.trim(pane_raw)
+    if pane_id.len() == 0u64 {
+        return .Err("tmux did not return a pane id for ${harness}")
+    }
+    let _ = run_quick(["tmux", "set-option", "-t", sess.clone(), "status", "off"])
+    discover_once(state)
+    let id: str = "tmux:${pane_id}"
+    match hub_agent_rec(state, id.clone()) {
+        .Some(rec) => .Ok(rec),
+        .None => .Ok(AgentRec {
+            id,
+            origin: "discovered",
+            kind: "tmux",
+            harness: harness.clone(),
+            interactive: true,
+            pid: 0u64,
+            tty: "${sess}:0.0",
+            pane: pane_id,
+            cwd: cwd.clone(),
+            project: base_name(cwd),
+            model: "",
+            state: "idle",
+            session: "",
+            title: cap_title("${sess}:0.0 · ${harness}"),
+            started: now,
+            activity: now,
+            error: "",
+            ended: "",
+            last: "",
+            jobs: 0u64,
+            approval_id: "",
+            approval_call: .Null,
+            approval_reason: "",
+            live: [],
+        }),
+    }
+}
+
 priv fn normalize_shell(comm: str) -> str {
     let c: str = std.text.ascii_lower_str(std.text.trim(comm))
     if c == "bash" || c == "-bash" { return "bash" }
@@ -93,7 +243,10 @@ pub fn parse_tmux_panes(raw: str, now: u64) -> Vec<AgentRec> {
         if pane_id.len() == 0u64 || std.text.ascii_lower_str(cmd) == "kinoko" { continue }
         let harness: str = match detect_harness(cmd.clone(), "${cmd} ${title_raw}") {
             .Some(h) => h,
-            .None => normalize_shell(cmd.clone()),
+            .None => match infer_kinoko_session_harness(target.clone()) {
+                .Some(h) => h,
+                .None => normalize_shell(cmd.clone()),
+            },
         }
         let project: str = if cwd.len() > 0u64 { base_name(cwd.clone()) } else { target.clone() }
         let title: str = if title_raw.len() > 0u64 && title_raw != project {
@@ -429,6 +582,7 @@ priv fn discover_once(state: std.sync.Shared<std.sync.Mutex<HubState>>)
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let now: u64 = now_ms()
     let home: str = hub_home(state)
+    hub_set_attached_harnesses(state, list_attached_harnesses(home))
     let found: Vec<AgentRec> = []
     let tmux_pids: Vec<u64> = []
     let tmux_cwds: Vec<str> = []

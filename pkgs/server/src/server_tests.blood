@@ -540,6 +540,48 @@ test "opencode_rows_to_messages maps user, assistant reasoning and tool parts ch
     assert !detect_opencode_running("{\"role\":\"user\"}", 0u64, 1_000u64, 1_000_000u64)
 }
 
+test "attached harness validation, shim parsing and listing ignore unsafe names" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        assert is_valid_harness_name("opencode")
+        assert is_valid_harness_name("gemini-cli")
+        assert !is_valid_harness_name("")
+        assert !is_valid_harness_name("..")
+        assert !is_valid_harness_name("../sh")
+        assert !is_valid_harness_name("a/b")
+        assert !is_valid_harness_name(".hidden")
+        assert !is_valid_harness_name("foo bar")
+
+        let script: str = "#!/bin/sh\n# kinoko-shim: opencode\nREAL=\"/home/u/.opencode/bin/opencode\"\nexec \"$$REAL\"\n"
+        assert parse_shim_real(script) == .Some("/home/u/.opencode/bin/opencode")
+        assert parse_shim_real("#!/bin/sh\necho hi\n") is .None
+
+        let tmp: str = "/tmp/kinoko-test-shims-${now_ms()}"
+        let shims: str = std.path.join(std.path.join(tmp.clone(), ".kinoko"), "shims")
+        let _ = try { std.sys.Fs.make_dir_all(shims.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.write_atomic(std.path.join(shims.clone(), "opencode"), script.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.write_atomic(std.path.join(shims.clone(), "claude"), script.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.write_atomic(std.path.join(shims.clone(), ".keep"), "")?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.write_atomic(std.path.join(shims, "kinoko"), "")?; true } catch { std.sys.IoError { .. } => false }
+        let found: Vec<str> = list_attached_harnesses(tmp.clone())
+        assert found.len() == 2u64
+        assert found[0] == "claude"
+        assert found[1] == "opencode"
+
+        let state = hub_new(["kinoko"], "0.8.2")
+        hub_set_attached_harnesses(state, found)
+        let hello: str = hub_hello_json(state, "d1", "Phone")
+        assert std.text.contains(hello, "\"attachedHarnesses\":[\"claude\",\"opencode\"]")
+        std.sync.Shared.release_mutex(move state)
+
+        for name in ["opencode", "claude", ".keep", "kinoko"] {
+            let _ = try { std.sys.Fs.remove(std.path.join(shims, name))?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let _ = try { std.sys.Fs.remove(shims)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(std.path.join(tmp.clone(), ".kinoko"))?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
 priv fn body_len_pair(code: str) -> u64 {
     let body: str = "{\"code\":${std.json.encode<str>(code)},\"name\":\"Test Phone\"}"
     body.len()

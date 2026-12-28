@@ -2092,7 +2092,10 @@ Deferred, for whenever a second wire format is actually needed:
   `kinoko attach --list`, `kinoko detach <harness> | --all`): writes executable shim under
   `~/.kinoko/shims/<harness>` and registers `~/.kinoko/shims` in `~/.bashrc`/`~/.zshrc` so future
   terminals auto-bridge without re-typing `kinoko attach`.
+- Attached-harness session launcher (`pkgs/server/src/discover.blood`, `hub.blood`, `ws.blood`):
+  lists strictly `~/.kinoko/shims/` (`list_attached_harnesses`, rejecting path traversal and
+  non-attached binaries), advertises `attachedHarnesses` in `hello` and `harnesses` in `projects`,
+  and lets `start` with `"harness"` spawn a detached transparent `tmux` session for any attached
+  harness right from the mobile app.
 - Verification: `blood check`, `blood lint` (0 warnings), `blood test --engine native --release`
-  474/474; `./gradlew testDebugUnitTest assembleDebug` passed; live E2E verified with `kinoko
-  attach --install`, `kinoko detach`, `kinoko agents`, `kinoko send`, `/api/hub/capture`, and
-  Flux delivery to OnePlus 12R + Lenovo Legion Tab 88 3.
+  475/475.

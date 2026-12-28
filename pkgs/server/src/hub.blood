@@ -113,6 +113,7 @@ pub struct HubState {
     pub claimed: Map<u64, ConnJob> = Map.new(),
     pub next_link: u64 = 1u64,
     pub claimed_links: Map<u64, LinkJob> = Map.new(),
+    pub attached_harnesses: Vec<str> = [],
     pub stop: bool = false,
 }
 
@@ -160,6 +161,12 @@ pub fn hub_agent_state(state: std.sync.Shared<std.sync.Mutex<HubState>>, id: str
     })
 }
 
+pub fn hub_set_attached_harnesses(state: std.sync.Shared<std.sync.Mutex<HubState>>, harnesses: Vec<str>) {
+    std.sync.Shared.with_mutex<HubState, ()>(state, |mut st: HubState| {
+        st.attached_harnesses = harnesses.clone()
+    })
+}
+
 pub fn hub_hello_json(state: std.sync.Shared<std.sync.Mutex<HubState>>, device_id: str, device_name: str) -> str {
     std.sync.Shared.with_mutex<HubState, str>(state, |mut st: HubState| -> str {
         let o: std.json.ObjectBuilder = jobj()
@@ -171,6 +178,9 @@ pub fn hub_hello_json(state: std.sync.Shared<std.sync.Mutex<HubState>>, device_i
         dev.push("name", jstr(device_name.clone()))
         o.push("device", dev.finish())
         o.push("agents", hub_agents_json(st))
+        let harr: std.json.Value = jarr()
+        for h in st.attached_harnesses.clone() { jpush(mut harr, jstr(h)) }
+        o.push("attachedHarnesses", harr)
         if st.cfg.lan_urls.len() > 0u64 {
             let l: std.json.ObjectBuilder = jobj()
             let arr: std.json.Value = jarr()

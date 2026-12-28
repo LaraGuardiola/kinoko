@@ -455,6 +455,9 @@ priv fn handle_device_msg(
         o.push("type", jstr("projects"))
         if id.len() > 0u64 { o.push("id", jstr(id)) }
         o.push("projects", projects_json(hub_sessions_dir(state)))
+        let harr: std.json.Value = jarr()
+        for h in list_attached_harnesses(hub_home(state)) { jpush(mut harr, jstr(h)) }
+        o.push("harnesses", harr)
         send_conn(state, conn_id, o.finish())
     } else if kind == "folders" {
         let path: str = field_str(msg, "path") ?? ""
@@ -478,6 +481,22 @@ priv fn handle_device_msg(
         }
         if !exists {
             reply_error(state, conn_id, id, "no directory ${raw_cwd}")
+            return
+        }
+        let harness: str = std.text.trim(field_str(msg, "harness") ?? "")
+        if harness.len() > 0u64 && harness != "kinoko" {
+            match start_attached_harness(state, home, harness, cwd) {
+                .Ok(rec) => {
+                    let new_id: str = rec.id.clone()
+                    if new_id.len() > 0u64 && !attached.contains(new_id.clone()) { attached.push(new_id) }
+                    let o: std.json.ObjectBuilder = jobj()
+                    o.push("type", jstr("ok"))
+                    if id.len() > 0u64 { o.push("id", jstr(id)) }
+                    o.push("agent", hub_agent_info_json(rec))
+                    send_conn(state, conn_id, o.finish())
+                },
+                .Err(detail) => reply_error(state, conn_id, id, detail),
+            }
             return
         }
         let session: str = field_str(msg, "session") ?? ""
