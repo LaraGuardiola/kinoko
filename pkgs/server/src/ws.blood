@@ -638,11 +638,9 @@ priv fn parse_uploads(msg: std.json.Value) -> Vec<integrations.uploads.Upload> {
 
 priv fn render_simple_lines(text: str, width: u64) -> std.json.Value {
     let out: std.json.Value = jarr()
-    let lines: Vec<str> = std.text.split(text, "\n")
-    for line in lines {
-        let l: str = line.clone()
-        let shown: str = if l.len() > width * 4u64 { l[0..l.floor_char_boundary(width * 4u64)].clone() } else { l }
-        jpush(mut out, jstr(shown))
+    let rows: Vec<str> = render.render_markdown(text, width, true)
+    for row in rows {
+        jpush(mut out, jstr(row))
     }
     out
 }

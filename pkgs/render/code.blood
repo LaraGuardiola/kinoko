@@ -2,9 +2,9 @@
 /// gutter line numbers and editor-style soft wrapping. Ported from src/tui/code.ts.
 namespace render
 
-const PANEL_BG: str = "\x1b[48;2;36;38;52m"
-const CODE_LABEL: str = "\x1b[3m\x1b[38;2;150;156;182m"
-const CODE_MARK: str = "\x1b[38;2;150;156;182m"
+const PANEL_BG: str = "\x1b[48;2;20;18;15m"
+const CODE_LABEL: str = "\x1b[3m\x1b[38;2;155;146;131m"
+const CODE_MARK: str = "\x1b[38;2;155;146;131m"
 const CODE_FORMULA: str = "\x1b[38;2;238;222;186m"
 
 pub const COPY: str = "⧉"

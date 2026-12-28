@@ -2022,3 +2022,31 @@ Deferred, for whenever a second wire format is actually needed:
 - Bumped `package.blood` (root and package manifests), `src/version.blood` and version defaults/tests to `0.8.2`; added the `## 0.8.2` CHANGELOG section covering unique agent IDs, bounded outbox, non-blocking TUI link, and native LAN TLS WebSockets.
 - Merged `fix/hub-ws-flicker-crash` and `release/v0.8.2` into `main` (`--no-ff`), tagged `v0.8.2`, pushed `main` and the tag; rebuilt and installed `~/.local/bin/kinoko` (`kinoko 0.8.2`) and restarted `kinoko serve`.
 - Verification: `blood check`, `blood lint` (0 warnings), 471/471 tests.
+
+## feat/studio-palette-and-media: Kinoko Studio palette, /v1/file previews, and host/harness metadata
+- Aligned `pkgs/render/` (`style.blood`, `code.blood`, `diffview.blood`, `highlight.blood`,
+  `markdown.blood`, `table.blood`, `tree.blood`) and `pkgs/tui/src/panel.blood` to the official
+  Kinoko Studio (Mycelium) palette: warm obsidian surfaces (`#14120f`), brass (`#d2ad78` / `#ecd09d`),
+  warm ivory (`#efe8dc`), sage (`#a4bd92`), amber (`#e2b26c`), and rust (`#d47b62`).
+- Upgraded `pkgs/server/`:
+  - Added authenticated `GET /v1/file?agent=<id>&path=<path>` in `routes.blood` (device-token
+    protected, strictly limited to image MIME types up to 10 MB) so the Android app can display
+    `read` photo thumbnails even in resumed history sessions.
+  - Kept small live `tool_output` images (<= 700 KB base64) inline in `sanitize_event`.
+  - Replaced `render_simple_lines` in `ws.blood` with real `render.render_markdown(text, width, true)`
+    using the Kinoko Studio ANSI palette.
+  - Added `host: { name }` to `hello` and `kind: "kinoko"` / `harness: "kinoko"` to agent records
+    for multi-PC and future universal terminal/harness support.
+- Companion Android revamp on `kinoko-android` branch `feat/blood-studio-revamp`: native Blood
+  `android-arm64` cdylib (`blood-core/`, `libkinoko_blood.so` + `libkinoko_jni.so`), official
+  Kinoko Studio palette + typography (Instrument Serif, Hanken Grotesk, JetBrains Mono; Amanita
+  launcher icon untouched), rich interactive Tool Cards (`write` code, `edit` colored diff + stats,
+  `read` photo thumbnails + zoomable lightbox, `bash` command + ANSI + exit code, `search`, `todo`),
+  and multi-PC host strip (`HubStore` multi-host migration + `+ PC` pairing).
+- Verification: `blood check`, `blood lint` (0 warnings), `blood test --engine native --release`
+  472/472; rebuilt and installed `~/.local/bin/kinoko`; `blood-core/build.sh` (5/5 Blood tests,
+  arm64-v8a + linux-x64 `.so`); `kinoko-android` `./gradlew testDebugUnitTest assembleDebug` passed
+  with native Blood core executing in JVM tests; installed and live-verified on OnePlus (`df6030eb`)
+  with `libkinoko_blood.so` + `libkinoko_jni.so` loading cleanly over `omarchy · LAN`.
+- NOT done / next branch: universal PTY/tmux terminal bridge (`kinoko attach -- <cmd>`) for
+  non-Kinoko harnesses (Claude/Codex/OpenCode/bash) and cross-PC/cross-session messaging bus.
