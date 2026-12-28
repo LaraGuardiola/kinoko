@@ -49,7 +49,7 @@ pub fn startup_panel(parts: StartupParts) -> str {
     let art: Vec<str> = mushroom_art(parts.face.clone())
     let mid: u64 = if art.len() >= 2u64 { art.len() / 2u64 - 1u64 } else { 0u64 }
     let beside: Vec<str> = [
-        "${render.ANSI_AMANITA}kinoko${render.ANSI_RESET} ${render.ANSI_CREAM}v${parts.version}${render.ANSI_RESET}",
+        "${render.ANSI_BOLD}${render.ANSI_STUDIO_CORAL}kinoko${render.ANSI_RESET} ${render.ANSI_STUDIO_HONEY}v${parts.version}${render.ANSI_RESET}",
         if parts.tagline.len > 0u64 { "${render.ANSI_DIM}${parts.tagline}${render.ANSI_RESET}" } else { "" },
     ]
     let lines: Vec<str> = []
@@ -62,12 +62,12 @@ pub fn startup_panel(parts: StartupParts) -> str {
         }
     }
     lines.push("")
-    lines.push("\u{1b}[38;5;214m[Capabilities]\u{1b}[0m")
-    lines.push("  Profile: ${if parts.profile != "" { "${render.ANSI_CREAM}${parts.profile}${render.ANSI_RESET}" } else { "none (/profile)" }}")
-    lines.push("  Context: ${names(parts.context, "none")}")
-    lines.push("  Skills: ${names(parts.skills, "none")}")
-    lines.push("  Extensions: ${names(parts.extensions, "none")}")
-    lines.push("  Integrations: ${if parts.integrations != "" { parts.integrations } else { "none (/integrations)" }}")
+    lines.push("${render.ANSI_BOLD}${render.ANSI_STUDIO_HONEY}[Capabilities]${render.ANSI_RESET}")
+    lines.push("  ${render.ANSI_BOLD}${render.ANSI_STUDIO_CORAL}Profile:${render.ANSI_RESET} ${if parts.profile != "" { "${render.ANSI_CREAM}${parts.profile}${render.ANSI_RESET}" } else { "${render.ANSI_DIM}none (/profile)${render.ANSI_RESET}" }}")
+    lines.push("  ${render.ANSI_BOLD}${render.ANSI_STUDIO_CYAN}Context:${render.ANSI_RESET} ${names(parts.context, "none")}")
+    lines.push("  ${render.ANSI_BOLD}${render.ANSI_STUDIO_MINT}Skills:${render.ANSI_RESET} ${names(parts.skills, "none")}")
+    lines.push("  ${render.ANSI_BOLD}${render.ANSI_STUDIO_LAVENDER}Extensions:${render.ANSI_RESET} ${names(parts.extensions, "none")}")
+    lines.push("  ${render.ANSI_BOLD}${render.ANSI_STUDIO_PEACH}Integrations:${render.ANSI_RESET} ${if parts.integrations != "" { parts.integrations } else { "${render.ANSI_DIM}none (/integrations)${render.ANSI_RESET}" }}")
     lines.push("")
     lines.push("Kinoko can inspect and change this project. Ask it to work on a coding task.")
     std.text.join(lines, "\n")

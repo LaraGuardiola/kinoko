@@ -5,9 +5,22 @@ pub const COMPACT_ROWS: u64 = 3u64
 pub const EDIT_ROWS: u64 = 12u64
 pub const WRITE_ROWS: u64 = 12u64
 
+/// Official Kinoko Studio (:4200) per-tool accent color (1-1 with Android ToolCard.kt):
+/// write/todo=mint, edit=honey, read=cyan, bash=lavender, search=peach.
+pub fn tool_color(name: str) -> str {
+    let low: str = std.text.ascii_lower_str(name)
+    if low == "write" || low == "create" || low == "todo" || low == "plan" { return render.ANSI_STUDIO_MINT }
+    if low == "edit" { return render.ANSI_STUDIO_HONEY }
+    if low == "read" { return render.ANSI_STUDIO_CYAN }
+    if low == "bash" || low == "shell" { return render.ANSI_STUDIO_LAVENDER }
+    if low == "search" || low == "grep" || low == "glob" { return render.ANSI_STUDIO_PEACH }
+    render.ANSI_STUDIO_CYAN
+}
+
 pub fn tool_head(name: str, args: str, dot: str) -> str {
     let suffix: str = if args == "" { "" } else { " ${render.ANSI_WHITE}${args}" }
-    "${dot}●${render.ANSI_RESET} ${render.ANSI_TOOL}${name}${render.ANSI_RESET}${suffix}${render.ANSI_RESET}"
+    let color: str = tool_color(name.clone())
+    "${dot}●${render.ANSI_RESET} ${render.ANSI_BOLD}${color}${name}${render.ANSI_RESET}${suffix}${render.ANSI_RESET}"
 }
 
 pub fn pulse_level(now_ms: u64) -> f64 {
@@ -210,7 +223,9 @@ fn band(rows: Vec<str>, bg: str, inner: u64) -> str {
 }
 
 pub fn tool_block(tool: ToolView, full: bool, width: u64) -> str {
-    let head: str = tool_head(tool.name.clone(), tool.args.clone(), render.ANSI_TOOL_DOT)
+    let failed: bool = tool_failed(tool.output.clone())
+    let dot: str = if failed { render.ANSI_STUDIO_CORAL } else { tool_color(tool.name.clone()) }
+    let head: str = tool_head(tool.name.clone(), tool.args.clone(), dot)
     if tool.aborted { return "${head} ${render.ANSI_DIM}aborted${render.ANSI_RESET}" }
     if tool.diff is .Some(diff) { return edit_block(tool.clone(), diff.clone(), full, width) }
     if tool.code is .Some(code) { return write_block(tool.clone(), code.clone(), full, width) }
@@ -227,7 +242,7 @@ pub fn tool_block(tool: ToolView, full: bool, width: u64) -> str {
         rows.push("  ${render.ANSI_DIM}… ${all.len() - shown.len()} more lines (click to expand)${render.ANSI_RESET}")
     }
     rows.push("")
-    let bg: str = if tool_failed(tool.output.clone()) { render.ANSI_BG_ERR } else { render.ANSI_BG_OK }
+    let bg: str = if failed { render.ANSI_BG_ERR } else { render.ANSI_BG_OK }
     band(rows, bg, inner)
 }
 
@@ -242,7 +257,7 @@ fn edit_block(tool: ToolView, diff: str, full: bool, width: u64) -> str {
     let shown: Vec<str> = if full { all.clone() } else { all.slice(0u64, std.num.min<u64>(EDIT_ROWS, all.len())) }
     let st: render.DiffStat = render.diff_stat(diff.clone())
     let stat: str = "${render.SYNTAX_ADDED}+${st.added}${render.ANSI_RESET} ${render.SYNTAX_REMOVED}−${st.removed}${render.ANSI_RESET}"
-    let head: str = "${tool_head(tool.name.clone(), tool.args.clone(), render.ANSI_TOOL_DOT)} ${stat}"
+    let head: str = "${tool_head(tool.name.clone(), tool.args.clone(), tool_color(tool.name.clone()))} ${stat}"
     let opts: render.CodeOptions = render.CodeOptions {
         lang: "diff",
         width: if width > 14u64 { width - 2u64 } else { 12u64 },
@@ -267,7 +282,7 @@ fn write_block(tool: ToolView, code: str, full: bool, width: u64) -> str {
     let clean: str = strip_trailing_blank(std.text.replace(code, "\r\n", "\n"))
     let all: Vec<str> = clean.split("\n")
     let shown: Vec<str> = if full { all.clone() } else { all.slice(0u64, std.num.min<u64>(WRITE_ROWS, all.len())) }
-    let head: str = "${tool_head(tool.name.clone(), tool.args.clone(), render.ANSI_TOOL_DOT)} ${render.SYNTAX_ADDED}+${all.len()}${render.ANSI_RESET}"
+    let head: str = "${tool_head(tool.name.clone(), tool.args.clone(), tool_color(tool.name.clone()))} ${render.SYNTAX_ADDED}+${all.len()}${render.ANSI_RESET}"
     let opts: render.CodeOptions = render.CodeOptions {
         lang: lang_of_path(tool.args.clone()),
         width: if width > 14u64 { width - 2u64 } else { 12u64 },

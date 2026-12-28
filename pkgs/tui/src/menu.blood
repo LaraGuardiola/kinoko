@@ -1,7 +1,7 @@
 /// The slash menu state and its rows. Pages carry their action as data; the App dispatches.
 namespace tui
 
-pub const ORANGE: str = "\u{1b}[38;5;214m"
+pub const ORANGE: str = "\u{1b}[38;2;255;215;95m"
 pub const MENU_ROWS: u64 = 8u64
 
 pub struct MenuItem {

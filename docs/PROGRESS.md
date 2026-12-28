@@ -2052,3 +2052,50 @@ Deferred, for whenever a second wire format is actually needed:
   with `libkinoko_blood.so` + `libkinoko_jni.so` loading cleanly over `omarchy · LAN`.
 - NOT done / next branch: universal PTY/tmux terminal bridge (`kinoko attach -- <cmd>`) for
   non-Kinoko harnesses (Claude/Codex/OpenCode/bash) and cross-PC/cross-session messaging bus.
+
+## feat/universal-terminals: universal terminal/harness discovery, tmux attach & inter-session bus
+- Added `pkgs/server/src/discover.blood` and `discover_supervisor` in `kinoko serve`:
+  - Periodically scans live `tmux` panes (`kind: "tmux"`, `interactive: true`) and external
+    coding-agent harnesses running on interactive PTYs (`opencode`, `claude`, `codex`, `gemini`,
+    `copilot`, `crush`, `pi`, `aider`; `kind: "external"`, `interactive: false`).
+  - Idempotent reconciliation (`hub_sync_discovered`) broadcasts `agents` only on actual changes.
+  - Streams live `tmux capture-pane` updates to attached devices, forwards `prompt`/`steer` via
+    `tmux send-keys`, `abort` via `C-c`, and reads recent Claude Code `.jsonl` messages for
+    external Claude sessions.
+- Added local/authenticated inter-session bus endpoints in `pkgs/server/src/routes.blood`:
+  - `GET /api/hub/agents`, `POST /api/hub/send` (dispatches to Kinoko RPC, linked Kinoko TUI, or
+    `tmux` panes and publishes on `hub:bus`), and `GET /api/hub/capture?agent=<id>`.
+- Added `src/bridge_cli.blood` and root CLI subcommands in `src/main.blood`:
+  - `kinoko agents [--json]`
+  - `kinoko send <agent-id> <message...>`
+  - `kinoko attach [--name <label>] [--] <cmd...>` (transparent `tmux` session bridged to hub).
+- Companion `kinoko-android` branch `feat/universal-terminals`:
+  - Parses `interactive`, `pid`, `tty`, `pane` in `Protocol.kt`; replaces live `tmux` console
+    snapshots in place in `Transcript.kt`.
+  - Color-coded Kinoko Studio harness pills (`opencode` mint, `claude` coral, `codex` lavender,
+    `gemini` honey, `kinoko` cyan, `copilot`/`crush`/`pi`/`aider` peach) + harness filter strip in
+    `AgentsScreen.kt`.
+  - Refresh button, `Send Ctrl+C` safely in top-right overflow menu (never beside composer), direct
+    `Mono` box-drawing rendering for `console`/`terminal` code blocks, and observe-only banner in
+    `ChatScreen.kt`.
+- Structured OpenCode SQLite reader (`pkgs/server/src/opencode_read.blood`): queries indexed
+  `session`/`message`/`part` tables in ~3ms via `sqlite3 -readonly -json`, extracts clean model
+  IDs (never raw JSON), detects live busy/idle state (`running` when tool parts are active, user
+  turn pending, or assistant unfinished), enriches OpenCode cards with real title/model/state,
+  and streams real structured messages (reasoning + Rich Tool Cards) via outbox `kind == 5`.
+- TUI 1-1 Kinoko Studio (`:4200`) alignment: added per-tool colors in `pkgs/tui/src/tools.blood`
+  matching Android `ToolCard.kt` (`write`/`todo` mint, `edit` honey, `read` cyan, `bash` lavender,
+  `search` peach, failed coral), bold colored `[Capabilities]` labels (`Profile:` coral, `Context:`
+  cyan, `Skills:` mint, `Extensions:` lavender, `Integrations:` peach) in `startup_panel.blood`,
+  and true-color Studio honey in `menu.blood`/`view.blood`.
+- Persistent one-time shims (`kinoko attach <harness>`, `kinoko attach --install <harness>`,
+  `kinoko attach --list`, `kinoko detach <harness> | --all`): writes executable shim under
+  `~/.kinoko/shims/<harness>` and registers `~/.kinoko/shims` in `~/.bashrc`/`~/.zshrc` so future
+  terminals auto-bridge without re-typing `kinoko attach`.
+- Attached-harness session launcher (`pkgs/server/src/discover.blood`, `hub.blood`, `ws.blood`):
+  lists strictly `~/.kinoko/shims/` (`list_attached_harnesses`, rejecting path traversal and
+  non-attached binaries), advertises `attachedHarnesses` in `hello` and `harnesses` in `projects`,
+  and lets `start` with `"harness"` spawn a detached transparent `tmux` session for any attached
+  harness right from the mobile app.
+- Verification: `blood check`, `blood lint` (0 warnings), `blood test --engine native --release`
+  475/475.

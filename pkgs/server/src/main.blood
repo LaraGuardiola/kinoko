@@ -485,6 +485,10 @@ pub fn run_serve(args: ServeArgs) -> u8
                 let owned = std.sync.Shared.share(state)
                 bridge_task(move owned, home.clone())
             }
+            let discover_task_f = fork {
+                let owned = std.sync.Shared.share(state)
+                discover_supervisor(move owned)
+            }
             let lan_task_f: Option<std.tasks.Task<(), std.sys.IoError>> = if mut_lan_ready && !local && !no_lan {
                 .Some(fork {
                     let lan_state = std.sync.Shared.share(state)
@@ -520,6 +524,7 @@ pub fn run_serve(args: ServeArgs) -> u8
             std.tasks.Task.join_ok<()>(move ws_task)
             std.tasks.Task.join_ok<()>(move link_task)
             std.tasks.Task.join_ok<()>(move bridge_task_f)
+            std.tasks.Task.join_ok<()>(move discover_task_f)
             match lan_task_f {
                 .Some(t) => { let _ = std.tasks.Task.join<(), std.sys.IoError>(move t) },
                 .None => (),

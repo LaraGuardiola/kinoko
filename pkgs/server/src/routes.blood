@@ -14,6 +14,9 @@ const R_LAB: u32 = 10
 const R_STATUS: u32 = 11
 const R_STATIC: u32 = 12
 const R_FILE: u32 = 13
+const R_HUB_AGENTS: u32 = 14
+const R_HUB_SEND: u32 = 15
+const R_HUB_CAPTURE: u32 = 16
 
 struct PendingUpgrade {
     rid: u64,
@@ -52,6 +55,9 @@ pub layer HubRoutes(
         b.add(http.Method.Get, "/ws", R_PUBSUB, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
         b.add(http.Method.Get, "/ws/sessions", R_PUBSUB_SESSIONS, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
         b.add(http.Method.Get, "/api/hub/status", R_STATUS)?
+        b.add(http.Method.Get, "/api/hub/agents", R_HUB_AGENTS)?
+        b.add(http.Method.Post, "/api/hub/send", R_HUB_SEND)?
+        b.add(http.Method.Get, "/api/hub/capture", R_HUB_CAPTURE)?
         b.add(http.Method.Get, "/lab", R_LAB)?
         b.add(http.Method.Get, "/*rest", R_STATIC)?
     }
@@ -114,6 +120,27 @@ pub layer HubRoutes(
             R_FILE => match auth_device(req, devices_file) {
                 .None => http.Outcome.Reply(unauthorized()),
                 .Some(_) => http.Outcome.Reply(handle_file_preview(req, state)),
+            },
+            R_HUB_AGENTS => {
+                if is_lan && (auth_device(req, devices_file) is .None) {
+                    return http.Outcome.Reply(unauthorized())
+                }
+                let o: std.json.ObjectBuilder = jobj()
+                o.push("host", jstr(hub_host_name(state)))
+                o.push("agents", hub_agents_list_json(state))
+                http.Outcome.Reply(http.Response.json(200u16, o.finish()))
+            },
+            R_HUB_SEND => {
+                if is_lan && (auth_device(req, devices_file) is .None) {
+                    return http.Outcome.Reply(unauthorized())
+                }
+                http.Outcome.Reply(handle_hub_send(req, state))
+            },
+            R_HUB_CAPTURE => {
+                if is_lan && (auth_device(req, devices_file) is .None) {
+                    return http.Outcome.Reply(unauthorized())
+                }
+                http.Outcome.Reply(handle_hub_capture(req, state))
             },
             R_DEVICE => match auth_device(req, devices_file) {
                 .None => http.Outcome.Reply(unauthorized()),
@@ -429,4 +456,80 @@ priv fn handle_file_preview(req: http.Request, state: std.sync.Shared<std.sync.M
         .Ok(bytes) => http.Response.with_content_type(http.Response.bytes(200u16, move bytes), mime),
         .Err(_) => http.Response.json(404u16, err_obj("not found")),
     }
+}
+
+priv fn handle_hub_send(req: http.Request, state: std.sync.Shared<std.sync.Mutex<HubState>>) -> http.Response
+    needs { std.sys.Process, std.sys.Clock } {
+    let body_str: str = std.text.from_utf8_lossy(req.body_bytes())
+    let parsed: Option<std.json.Value> = parse(body_str)
+    let .Some(body) = parsed else {
+        return http.Response.json(400u16, err_obj("invalid JSON body"))
+    }
+    let to: str = std.text.trim(field_str(body, "to") ?? "")
+    let text: str = field_str(body, "text") ?? ""
+    let from: str = std.text.trim(field_str(body, "from") ?? "bus")
+    if to.len() == 0u64 || text.len() == 0u64 {
+        return http.Response.json(400u16, err_obj("to and text are required"))
+    }
+    let rec_opt: Option<AgentRec> = hub_agent_rec(state, to.clone())
+    let .Some(rec) = rec_opt else {
+        return http.Response.json(404u16, err_obj("no agent ${to}"))
+    }
+    if rec.state == "exited" {
+        return http.Response.json(409u16, err_obj("agent ${to} has exited"))
+    }
+    if rec.origin == "discovered" {
+        if !rec.interactive || rec.kind != "tmux" {
+            return http.Response.json(400u16, err_obj("agent ${to} (${rec.harness}) is observe-only: launch with `kinoko attach ${rec.harness}` or tmux"))
+        }
+        match tmux_send_text(rec.pane.clone(), text.clone()) {
+            .Ok(_) => {
+                hub_publish_bus(state, from, to.clone(), text)
+                let _ = emit_tmux_refresh(state, rec.clone())
+                let o: std.json.ObjectBuilder = jobj()
+                o.push("ok", jbool(true))
+                o.push("to", jstr(to))
+                o.push("harness", jstr(rec.harness))
+                http.Response.json(200u16, o.finish())
+            },
+            .Err(why) => http.Response.json(500u16, err_obj(why)),
+        }
+    } else {
+        let cmd: std.json.ObjectBuilder = jobj()
+        cmd.push("type", jstr("prompt"))
+        cmd.push("text", jstr(text.clone()))
+        hub_queue_agent_cmd(state, to.clone(), 0u8, encode(cmd.finish()))
+        hub_publish_bus(state, from, to.clone(), text)
+        let o: std.json.ObjectBuilder = jobj()
+        o.push("ok", jbool(true))
+        o.push("to", jstr(to))
+        o.push("harness", jstr(rec.harness))
+        http.Response.json(200u16, o.finish())
+    }
+}
+
+priv fn handle_hub_capture(req: http.Request, state: std.sync.Shared<std.sync.Mutex<HubState>>) -> http.Response
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let agent: str = url_decode(query_param(req.query(), "agent"))
+    if agent.len() == 0u64 {
+        return http.Response.json(400u16, err_obj("agent required"))
+    }
+    let rec_opt: Option<AgentRec> = hub_agent_rec(state, agent.clone())
+    let .Some(rec) = rec_opt else {
+        return http.Response.json(404u16, err_obj("no agent ${agent}"))
+    }
+    let text: str = if rec.kind == "tmux" {
+        capture_tmux_pane(rec.pane.clone())
+    } else if rec.last.len() > 0u64 {
+        rec.last.clone()
+    } else {
+        rec.title.clone()
+    }
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("agent", jstr(agent))
+    o.push("harness", jstr(rec.harness))
+    o.push("kind", jstr(rec.kind))
+    o.push("interactive", jbool(rec.interactive))
+    o.push("text", jstr(text))
+    http.Response.json(200u16, o.finish())
 }

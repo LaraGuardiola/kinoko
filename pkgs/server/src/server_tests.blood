@@ -477,6 +477,111 @@ test "hub hello carries host name and agent records declare kind/harness" {
     }
 }
 
+test "discover classifies harnesses, tmux panes, ps PTYs and syncs idempotently" {
+    provide { std.sys.Clock.Live } {
+        assert detect_harness("opencode", "/usr/bin/opencode") == .Some("opencode")
+        assert detect_harness("node", "node /home/u/.local/bin/claude --resume") == .Some("claude")
+        assert detect_harness("codex", "codex") == .Some("codex")
+        assert detect_harness("gemini", "gemini -p hi") == .Some("gemini")
+        assert detect_harness("antigravity", "/opt/antigravity/antigravity sidecar gemini") is .None
+        assert detect_harness("kinoko", "/home/u/.local/bin/kinoko") is .None
+
+        let tmux_raw: str = "%0\tmain:0.0\t1234\topencode\t/home/u/Projects/demo\topencode\n%1\tmain:0.1\t1235\tkinoko\t/home/u/Projects/demo\tkinoko\n%2\tmain:0.2\t1236\tbash\t/home/u/Projects/app\tbash\n"
+        let panes: Vec<AgentRec> = parse_tmux_panes(tmux_raw, 1000u64)
+        assert panes.len() == 2u64
+        assert panes[0].id == "tmux:%0"
+        assert panes[0].harness == "opencode"
+        assert panes[0].interactive
+        assert panes[1].id == "tmux:%2"
+        assert panes[1].harness == "bash"
+
+        let ps_raw: str = "2001 1000 pts/2 Sl+ opencode opencode .\n2002 1 ? Ssl opencode /usr/bin/opencode daemon\n2003 1001 pts/3 Rl+ node node /usr/bin/claude\n"
+        let exts: Vec<AgentRec> = parse_ps_harnesses(ps_raw, 1000u64)
+        assert exts.len() == 2u64
+        assert exts[0].id == "ext:2001"
+        assert exts[0].harness == "opencode"
+        assert !exts[0].interactive
+        assert exts[1].id == "ext:2003"
+        assert exts[1].harness == "claude"
+        assert exts[1].state == "running"
+
+        let state = hub_new(["kinoko"], "0.8.2")
+        let _ = hub_add_terminal_agent(state, "/tmp/k", "m", "s1", false)
+        assert hub_sync_discovered(state, panes.clone())
+        assert !hub_sync_discovered(state, panes.clone())
+        let list: std.json.Value = hub_agents_list_json(state)
+        assert (core.jsonx.array_len(list) ?? 0u64) == 3u64
+        std.sync.Shared.release_mutex(move state)
+    }
+}
+
+test "opencode_rows_to_messages maps user, assistant reasoning and tool parts chronologically" {
+    let asst_row: std.json.Value = parse("{\"id\":\"m2\",\"time_created\":200,\"mdata\":\"{\\\"role\\\":\\\"assistant\\\",\\\"modelID\\\":\\\"hy4-flash\\\"}\",\"parts\":\"[{\\\"type\\\":\\\"reasoning\\\",\\\"text\\\":\\\"checking\\\"},{\\\"type\\\":\\\"tool\\\",\\\"tool\\\":\\\"bash\\\",\\\"callID\\\":\\\"c1\\\",\\\"status\\\":\\\"completed\\\",\\\"input\\\":{\\\"command\\\":\\\"ls\\\"},\\\"output\\\":\\\"ok\\\"},{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"Done!\\\"}]\"}") ?? jobj().finish()
+    let user_row: std.json.Value = parse("{\"id\":\"m1\",\"time_created\":100,\"mdata\":\"{\\\"role\\\":\\\"user\\\"}\",\"parts\":\"[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"hola\\\"}]\"}") ?? jobj().finish()
+    let (msgs, model): (std.json.Value, str) = opencode_rows_to_messages([asst_row, user_row])
+    assert model == "hy4-flash"
+    let items: Vec<std.json.Value> = core.jsonx.array_elems(msgs) ?? []
+    assert items.len() == 3u64
+    assert (field_str(items[0], "role") ?? "") == "user"
+    assert (field_str(items[0], "content") ?? "") == "hola"
+    assert (field_str(items[1], "role") ?? "") == "assistant"
+    assert (field_str(items[1], "thinking") ?? "") == "checking"
+    assert (field_str(items[1], "content") ?? "") == "Done!"
+    assert (field_str(items[2], "role") ?? "") == "tool"
+    assert (field_str(items[2], "toolCallId") ?? "") == "c1"
+    assert (field_str(items[2], "content") ?? "") == "ok"
+
+    assert extract_opencode_model("{\"id\":\"hy4-flash\",\"providerID\":\"opencode-go\"}", "") == "hy4-flash"
+    assert extract_opencode_model("", "{\"modelID\":\"qwen3.6-35b\"}") == "qwen3.6-35b"
+    assert detect_opencode_running("{\"role\":\"user\"}", 0u64, 1_000_000u64, 1_005_000u64)
+    assert detect_opencode_running("{\"role\":\"assistant\",\"finish\":\"tool-calls\"}", 0u64, 1_000_000u64, 1_005_000u64)
+    assert detect_opencode_running("{\"role\":\"assistant\",\"time\":{\"created\":1000}}", 0u64, 1_000_000u64, 1_005_000u64)
+    assert !detect_opencode_running("{\"role\":\"assistant\",\"finish\":\"stop\",\"time\":{\"created\":1000,\"completed\":1005}}", 0u64, 1_000_000u64, 1_005_000u64)
+    assert !detect_opencode_running("{\"role\":\"user\"}", 0u64, 1_000u64, 1_000_000u64)
+}
+
+test "attached harness validation, shim parsing and listing ignore unsafe names" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        assert is_valid_harness_name("opencode")
+        assert is_valid_harness_name("gemini-cli")
+        assert !is_valid_harness_name("")
+        assert !is_valid_harness_name("..")
+        assert !is_valid_harness_name("../sh")
+        assert !is_valid_harness_name("a/b")
+        assert !is_valid_harness_name(".hidden")
+        assert !is_valid_harness_name("foo bar")
+
+        let script: str = "#!/bin/sh\n# kinoko-shim: opencode\nREAL=\"/home/u/.opencode/bin/opencode\"\nexec \"$$REAL\"\n"
+        assert parse_shim_real(script) == .Some("/home/u/.opencode/bin/opencode")
+        assert parse_shim_real("#!/bin/sh\necho hi\n") is .None
+
+        let tmp: str = "/tmp/kinoko-test-shims-${now_ms()}"
+        let shims: str = std.path.join(std.path.join(tmp.clone(), ".kinoko"), "shims")
+        let _ = try { std.sys.Fs.make_dir_all(shims.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.write_atomic(std.path.join(shims.clone(), "opencode"), script.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.write_atomic(std.path.join(shims.clone(), "claude"), script.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.write_atomic(std.path.join(shims.clone(), ".keep"), "")?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.write_atomic(std.path.join(shims, "kinoko"), "")?; true } catch { std.sys.IoError { .. } => false }
+        let found: Vec<str> = list_attached_harnesses(tmp.clone())
+        assert found.len() == 2u64
+        assert found[0] == "claude"
+        assert found[1] == "opencode"
+
+        let state = hub_new(["kinoko"], "0.8.2")
+        hub_set_attached_harnesses(state, found)
+        let hello: str = hub_hello_json(state, "d1", "Phone")
+        assert std.text.contains(hello, "\"attachedHarnesses\":[\"claude\",\"opencode\"]")
+        std.sync.Shared.release_mutex(move state)
+
+        for name in ["opencode", "claude", ".keep", "kinoko"] {
+            let _ = try { std.sys.Fs.remove(std.path.join(shims, name))?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let _ = try { std.sys.Fs.remove(shims)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(std.path.join(tmp.clone(), ".kinoko"))?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
 priv fn body_len_pair(code: str) -> u64 {
     let body: str = "{\"code\":${std.json.encode<str>(code)},\"name\":\"Test Phone\"}"
     body.len()

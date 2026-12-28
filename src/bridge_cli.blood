@@ -1,0 +1,372 @@
+/// Universal CLI commands for the Kinoko hub:
+/// - `kinoko agents [--json]`         list every live Kinoko session, tmux pane, and external harness
+/// - `kinoko send <id> <message...>`  send a message into any interactive session or terminal
+/// - `kinoko attach [--] <cmd...>`    run any harness/shell in a transparent tmux PTY bridged to the hub
+namespace kinoko;
+
+priv fn hub_port_from_state(home: str) -> u16 needs { std.sys.Fs } {
+    let path: str = std.path.join(std.path.join(home, ".kinoko"), "hub.json")
+    let raw: str = std.sys.Fs.read_text(path) ?? ""
+    if raw.len() == 0u64 { return 7878u16 }
+    let parsed: Option<std.json.Value> = try { Option.Some(core.jsonx.parse(raw)?) } catch { std.json.Bad { .. } => Option.None }
+    let .Some(v) = parsed else { return 7878u16 }
+    match core.jsonx.lookup(v, "port") {
+        .Some(pv) => match pv.as_u64() {
+            .Some(n) if n > 0u64 && n <= 65535u64 => n.to_u16(),
+            _ => 7878u16,
+        },
+        .None => 7878u16,
+    }
+}
+
+priv fn hub_http_get(url: str) -> Option<(u16, str)> needs { http.Client } {
+    let req0: http.ClientRequest = http.ClientRequest.get(url)
+    let req: http.ClientRequest = req0.with_timeout(http.ClientTimeout {
+        connect_ms: 2_000u64,
+        headers_ms: 3_000u64,
+        total_ms: 5_000u64,
+        idle_ms: 3_000u64,
+    })
+    let resp: http.ClientResponse = try { http.Client.execute(req)? } catch {
+        http.ClientError.Request { .. } => return .None,
+        http.ClientError.Response { .. } => return .None,
+    }
+    let body: str = try { resp.text()? } catch {
+        http.ClientError.Request { .. } => return .None,
+        http.ClientError.Response { .. } => return .None,
+    }
+    .Some((resp.status, body))
+}
+
+priv fn hub_http_post_json(url: str, payload: str) -> Option<(u16, str)> needs { http.Client } {
+    let req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_json_body(payload)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 2_000u64,
+            headers_ms: 3_000u64,
+            total_ms: 5_000u64,
+            idle_ms: 3_000u64,
+        })
+    let resp: http.ClientResponse = try { http.Client.execute(req)? } catch {
+        http.ClientError.Request { .. } => return .None,
+        http.ClientError.Response { .. } => return .None,
+    }
+    let body: str = try { resp.text()? } catch {
+        http.ClientError.Request { .. } => return .None,
+        http.ClientError.Response { .. } => return .None,
+    }
+    .Some((resp.status, body))
+}
+
+priv fn jstr_field(v: std.json.Value, key: str) -> str {
+    match core.jsonx.lookup(v, key) {
+        .Some(f) => f.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn jbool_field(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match core.jsonx.lookup(v, key) {
+        .Some(f) => f.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    "${s}${std.text.repeat(" ", width - s.len())}"
+}
+
+pub fn run_agents_cli(args: Vec<str>, home: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, http.Client } {
+    let as_json: bool = false
+    for a in args { if a == "--json" { as_json = true } }
+    let port: u16 = hub_port_from_state(home)
+    let url: str = "http://127.0.0.1:${port}/api/hub/agents"
+    let got: Option<(u16, str)> = hub_http_get(url)
+    let .Some((status, body)) = got else {
+        root_err("kinoko serve is not running: start it with `kinoko serve` or open `kinoko`\n")
+        return 1u8
+    }
+    if status != 200u16 {
+        root_err("hub returned HTTP ${status}: ${body}\n")
+        return 1u8
+    }
+    if as_json {
+        root_out("${body}\n")
+        return 0u8
+    }
+    let parsed: Option<std.json.Value> = try { Option.Some(core.jsonx.parse(body.clone())?) } catch { std.json.Bad { .. } => Option.None }
+    let .Some(root) = parsed else {
+        root_out("${body}\n")
+        return 0u8
+    }
+    let items: Vec<std.json.Value> = match core.jsonx.lookup(root, "agents") {
+        .Some(arr) => core.jsonx.array_elems(arr) ?? [],
+        .None => [],
+    }
+    if items.len() == 0u64 {
+        root_out("no active sessions or external harnesses detected\n")
+        return 0u8
+    }
+    root_out("${pad_right("ID", 10u64)} ${pad_right("HARNESS", 10u64)} ${pad_right("STATE", 9u64)} ${pad_right("MODE", 6u64)} ${pad_right("PROJECT", 18u64)} TITLE\n")
+    for item in items {
+        let id: str = jstr_field(item, "id")
+        let harness: str = jstr_field(item, "harness")
+        let st: str = jstr_field(item, "state")
+        let mode: str = if jbool_field(item, "interactive", true) { "live" } else { "obs" }
+        let proj: str = jstr_field(item, "project")
+        let title: str = jstr_field(item, "title")
+        root_out("${pad_right(id, 10u64)} ${pad_right(harness, 10u64)} ${pad_right(st, 9u64)} ${pad_right(mode, 6u64)} ${pad_right(proj, 18u64)} ${title}\n")
+    }
+    0u8
+}
+
+pub fn run_send_cli(args: Vec<str>, home: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, http.Client } {
+    if args.len() < 2u64 {
+        root_err("usage: kinoko send <agent-id> <message...>\n")
+        return 1u8
+    }
+    let to: str = args[0u64].clone()
+    let parts: Vec<str> = []
+    for i in 1u64..args.len() { parts.push(args[i].clone()) }
+    let text: str = std.text.join(parts, " ")
+    let port: u16 = hub_port_from_state(home)
+    let url: str = "http://127.0.0.1:${port}/api/hub/send"
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("to", std.json.Value.Str(to.clone()))
+    o.push("text", std.json.Value.Str(text))
+    o.push("from", std.json.Value.Str("cli"))
+    let payload: str = std.json.encode<std.json.Value>(o.finish())
+    let got: Option<(u16, str)> = hub_http_post_json(url, payload)
+    let .Some((status, body)) = got else {
+        root_err("kinoko serve is not running: start it with `kinoko serve` or open `kinoko`\n")
+        return 1u8
+    }
+    if status != 200u16 {
+        root_err("send failed (${status}): ${body}\n")
+        return 1u8
+    }
+    root_out("sent to ${to}\n")
+    0u8
+}
+
+priv fn shims_dir(home: str) -> str {
+    std.path.join(std.path.join(home, ".kinoko"), "shims")
+}
+
+priv fn resolve_real_bin(name: str, skip_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if name.contains("/") {
+        return if std.sys.Fs.exists(name.clone()) ?? false { .Some(name.clone()) } else { .None }
+    }
+    let raw_path: str = std.sys.Env.var("PATH") ?? ""
+    for dir in std.text.split(raw_path, ":") {
+        let d: str = std.text.trim(dir)
+        if d.len() == 0u64 || d == skip_dir { continue }
+        let cand: str = std.path.join(d, name)
+        let st_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.stat(cand.clone())?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let ok: bool = match st_opt {
+            .Some(st) => st.kind is std.sys.FileKind.File,
+            .None => false,
+        }
+        if ok { return .Some(cand) }
+    }
+    .None
+}
+
+priv fn ensure_shims_on_shell_rc(home: str, rc_name: str) needs { std.sys.Fs } {
+    let path: str = std.path.join(home, rc_name)
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return }
+    let existing: str = std.sys.Fs.read_text(path.clone()) ?? ""
+    if existing.contains("# kinoko-shims") { return }
+    let sep: str = if existing.len() > 0u64 && !existing.ends_with("\n") { "\n" } else { "" }
+    let line: str = "${sep}\n# Kinoko universal harness shims (managed by `kinoko attach` / `kinoko detach`)\nexport PATH=\"$$HOME/.kinoko/shims:$$PATH\" # kinoko-shims\n"
+    let next: str = "${existing}${line}"
+    let _ = try { std.sys.Fs.write_atomic(path, next)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn install_harness_shim(home: str, exe: str, name: str, real_bin: str) -> bool
+    needs { std.sys.Fs, std.sys.Process } {
+    let dir: str = shims_dir(home.clone())
+    let _ = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+    let shim: str = std.path.join(dir, name.clone())
+    let script: str = "#!/bin/sh\n# kinoko-shim: ${name}\nREAL=\"${real_bin}\"\nif [ ! -x \"$$REAL\" ]; then\n  REAL=\"$$(PATH=\"$$(printf '%s' \"$$PATH\" | tr ':' '\\n' | grep -vxF \"$$HOME/.kinoko/shims\" | paste -sd: -)\" command -v \"${name}\")\"\nfi\ncase \"$$1\" in\n  -h|--help|-v|-V|--version|run|serve|auth|mcp|models|export|import|upgrade|uninstall|completion) exec \"$$REAL\" \"$$@\" ;;\nesac\nif [ -n \"$$KINOKO_ATTACHED\" ] || [ -n \"$$TMUX\" ] || [ ! -t 0 ] || [ ! -t 1 ] || [ \"$$TERM\" = \"dumb\" ]; then\n  exec \"$$REAL\" \"$$@\"\nfi\nexec \"${exe}\" attach --once --real \"$$REAL\" -- \"${name}\" \"$$@\"\n"
+    let wrote: bool = try { std.sys.Fs.write_atomic(shim.clone(), script)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return false }
+    let c: std.sys.Command = std.sys.command("chmod")
+    std.sys.arg(mut c, "755")
+    std.sys.arg(mut c, shim)
+    let _ = try { let _ = std.sys.Process.run_status(c)?; true } catch { std.sys.IoError { .. } => false }
+    ensure_shims_on_shell_rc(home.clone(), ".bashrc")
+    ensure_shims_on_shell_rc(home, ".zshrc")
+    true
+}
+
+priv fn list_attached_shims(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir: str = shims_dir(home)
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    let out: Vec<str> = []
+    for e in entries {
+        if e.name.len() > 0u64 && !e.name.starts_with(".") {
+            out.push(e.name.clone())
+        }
+    }
+    out
+}
+
+pub fn run_detach_cli(args: Vec<str>, home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() == 0u64 {
+        let attached: Vec<str> = list_attached_shims(home)
+        if attached.len() == 0u64 {
+            root_out("no harnesses currently attached (run `kinoko attach opencode` to auto-bridge one)\n")
+        } else {
+            root_out("attached harnesses: ${std.text.join(attached, ", ")}\n")
+            root_out("usage: kinoko detach <harness> | kinoko detach --all\n")
+        }
+        return 0u8
+    }
+    let dir: str = shims_dir(home.clone())
+    if args[0u64] == "--all" || args[0u64] == "-a" {
+        let attached: Vec<str> = list_attached_shims(home)
+        for name in attached.clone() {
+            let _ = try { std.sys.Fs.remove(std.path.join(dir, name))?; true } catch { std.sys.IoError { .. } => false }
+        }
+        root_out("detached ${attached.len()} harness(es)\n")
+        return 0u8
+    }
+    let removed: u64 = 0u64
+    for name in args {
+        let path: str = std.path.join(dir, name)
+        if std.sys.Fs.exists(path.clone()) ?? false {
+            let ok: bool = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+            if ok {
+                root_out("detached '${name}' from Kinoko\n")
+                removed += 1u64
+            }
+        } else {
+            root_err("'${name}' is not attached to Kinoko\n")
+        }
+    }
+    if removed > 0u64 { 0u8 } else { 1u8 }
+}
+
+pub fn run_attach_cli(args: Vec<str>, home: str, exe: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.tasks.Tasks } {
+    let start: u64 = 0u64
+    let label: str = ""
+    let once: bool = false
+    let install_only: bool = false
+    let real_override: str = ""
+    while start < args.len() {
+        let a: str = args[start].clone()
+        if a == "--" {
+            start += 1u64
+            break
+        } else if a == "--list" || a == "-l" {
+            let attached: Vec<str> = list_attached_shims(home)
+            if attached.len() == 0u64 {
+                root_out("no harnesses permanently attached yet (run `kinoko attach opencode`)\n")
+            } else {
+                root_out("attached harnesses: ${std.text.join(attached, ", ")}\n")
+            }
+            return 0u8
+        } else if a == "--once" {
+            once = true
+            start += 1u64
+        } else if a == "--install" || a == "--hook" {
+            install_only = true
+            start += 1u64
+        } else if a == "--real" && start + 1u64 < args.len() {
+            real_override = args[start + 1u64].clone()
+            start += 2u64
+        } else if (a == "--name" || a == "-n") && start + 1u64 < args.len() {
+            label = args[start + 1u64].clone()
+            start += 2u64
+        } else {
+            break
+        }
+    }
+    if start >= args.len() {
+        root_err("usage: kinoko attach [--once | --install | --list] [--name <label>] [--] <command...>\n")
+        root_err("       kinoko detach <harness> | --all\n")
+        root_err("example: kinoko attach opencode   (hooks opencode permanently & launches it)\n")
+        root_err("         kinoko detach opencode   (removes the auto-bridge hook)\n")
+        return 1u8
+    }
+    let prog_arg: str = args[start].clone()
+    let base: str = if label.len() > 0u64 { label } else { std.path.file_name(prog_arg.clone()) ?? "term" }
+    let sdir: str = shims_dir(home.clone())
+    let real_bin: str = if real_override.len() > 0u64 {
+        real_override
+    } else {
+        resolve_real_bin(prog_arg.clone(), sdir.clone()) ?? prog_arg.clone()
+    }
+    if !once && !prog_arg.contains("/") {
+        let shim_path: str = std.path.join(sdir, base.clone())
+        let already: bool = std.sys.Fs.exists(shim_path) ?? false
+        if !already {
+            if install_harness_shim(home.clone(), exe.clone(), base.clone(), real_bin.clone()) {
+                root_err("[kinoko] attached '${base}' permanently -> future terminals auto-bridge (undo: kinoko detach ${base})\n")
+            }
+        } else if install_only {
+            root_out("'${base}' is already attached to Kinoko (undo: kinoko detach ${base})\n")
+        }
+    }
+    if install_only { return 0u8 }
+
+    let _ = root_ensure_hub(home, exe)
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    let sess: str = "kinoko-${base}-${pid}"
+    let cmd: std.sys.Command = std.sys.command("tmux")
+    std.sys.arg(mut cmd, "new-session")
+    std.sys.arg(mut cmd, "-s")
+    std.sys.arg(mut cmd, sess.clone())
+    std.sys.arg(mut cmd, "-e")
+    std.sys.arg(mut cmd, "KINOKO_ATTACHED=1")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, real_bin)
+    for i in (start + 1u64)..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    // Hide the tmux status bar in this session so it looks 100% transparent in the user's terminal.
+    std.sys.arg(mut cmd, ";")
+    std.sys.arg(mut cmd, "set-option")
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, sess)
+    std.sys.arg(mut cmd, "status")
+    std.sys.arg(mut cmd, "off")
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+        Result.Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let child: std.sys.IoChild = match spawned {
+        .Ok(c) => c,
+        .Err(_) => {
+            root_err("kinoko attach requires `tmux` in PATH\n")
+            return 1u8
+        },
+    }
+    let ex_opt: Option<std.sys.Exit> = try {
+        .Some(std.sys.IoChild.wait(move child)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match ex_opt {
+        .Some(std.sys.Exit.Code { code }) => code,
+        .Some(std.sys.Exit.Signal { number }) => 128u8 + number,
+        _ => 1u8,
+    }
+}

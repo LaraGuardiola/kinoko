@@ -212,7 +212,7 @@ fn labelled_rule(width: u64, label: str, jobs: str, extension: str, glow: Option
     out
 }
 
-const JOBS_COLOR: str = "\u{1b}[38;5;214m"
+const JOBS_COLOR: str = "\u{1b}[38;2;255;215;95m"
 
 fn place_row(place: str) -> str {
     let open: i64 = -1i64
@@ -291,7 +291,7 @@ pub fn live_region(input: RegionInput) -> Region {
     if input.tools.len() > 0u64 && input.tool_gap { tail.push("") }
     for t in input.tools {
         if t.live {
-            let dot: str = match input.pulse { .Some(p) => pulse_dot(p), .None => render.ANSI_TOOL_DOT }
+            let dot: str = match input.pulse { .Some(p) => pulse_dot(p), .None => tool_color(t.name.clone()) }
             tail.push("${tool_head(t.name.clone(), t.args.clone(), dot)} ${render.ANSI_DIM}…${render.ANSI_RESET}")
         } else {
             let suffix: str = if t.args == "" { "" } else { " ${t.args}" }
