@@ -2,7 +2,7 @@
 /// approvals, jobs, inspection, extensions hooks and event stream (1-1 with src/loop.ts etc.).
 Package {
     name: "agent"
-    version: "0.8.1"
+    version: "0.8.2"
     src: "src"
     caps: [.Env, .Fs, .Net, .Process, .Clock, .Random, .Stdio, .Scheduler]
     test_caps: [.Env, .Fs, .Net, .Process, .Clock, .Random, .Stdio, .Scheduler]

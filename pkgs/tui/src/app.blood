@@ -52,7 +52,7 @@ pub struct TuiOptions {
     pub session_id: str = ""
     pub session_path: str = ""
     pub place: str = ""
-    pub version: str = "0.8.1"
+    pub version: str = "0.8.2"
     pub profile: str = ""
     pub tagline: str = ""
     pub face: str = ""
