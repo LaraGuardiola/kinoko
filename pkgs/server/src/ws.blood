@@ -50,7 +50,7 @@ priv fn ws_queue_close(mut tx: std.bytes.Bytes, code: u16, reason: str) {
 pub fn ws_supervisor(move state: std.sync.Shared<std.sync.Mutex<HubState>>)
     needs {
         std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock,
-        std.sys.Fs,
+        std.sys.Fs, std.sys.Process,
     } {
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -85,7 +85,7 @@ pub fn ws_supervisor(move state: std.sync.Shared<std.sync.Mutex<HubState>>)
 priv fn ws_conn_task(job_id: u64, move state: std.sync.Shared<std.sync.Mutex<HubState>>)
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Clock,
-        std.sys.Fs,
+        std.sys.Fs, std.sys.Process,
     } {
     let job_opt: Option<ConnJob> = hub_take_conn(state, job_id)
     let .Some(job) = job_opt else {
@@ -308,7 +308,7 @@ priv fn dispatch_ws_text(
     mut topics: Vec<str>,
     payload: [u8],
     mut tx: std.bytes.Bytes,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let text: str = try {
         std.bytes.to_str(payload)?
     } catch {
@@ -436,7 +436,7 @@ priv fn handle_device_msg(
     device_name: str,
     mut attached: Vec<str>,
     msg: std.json.Value,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let id: str = field_str(msg, "id") ?? ""
     let kind: str = field_str(msg, "type") ?? ""
     let agent: str = field_str(msg, "agent") ?? ""
@@ -487,13 +487,24 @@ priv fn handle_device_msg(
         o.push("agent", info)
         send_conn(state, conn_id, o.finish())
     } else if kind == "attach" {
-        match hub_agent_info(state, agent) {
+        match hub_agent_rec(state, agent) {
             .None => reply_error(state, conn_id, id, "no agent ${agent}"),
-            .Some(_) => {
+            .Some(rec) => {
                 if !attached.contains(agent.clone()) { attached.push(agent.clone()) }
-                let cmd: std.json.Value = obj_with_type("get_messages")
-                if !queue_rpc(state, conn_id, id, agent, 4u8, "", mut cmd) {
-                    reply_error(state, conn_id, id, "the agent exited")
+                if rec.origin == "discovered" {
+                    let o: std.json.ObjectBuilder = jobj()
+                    o.push("type", jstr("history"))
+                    if id.len() > 0u64 { o.push("id", jstr(id)) }
+                    o.push("agent", jstr(agent))
+                    o.push("info", hub_agent_info_json(rec.clone()))
+                    o.push("messages", external_history_messages(rec, hub_home(state)))
+                    o.push("live", jarr())
+                    send_conn(state, conn_id, o.finish())
+                } else {
+                    let cmd: std.json.Value = obj_with_type("get_messages")
+                    if !queue_rpc(state, conn_id, id, agent, 4u8, "", mut cmd) {
+                        reply_error(state, conn_id, id, "the agent exited")
+                    }
                 }
             },
         }
@@ -503,6 +514,43 @@ priv fn handle_device_msg(
         }
         reply_ok(state, conn_id, id)
     } else if kind == "prompt" || kind == "steer" || kind == "follow_up" || kind == "abort" {
+        match hub_agent_rec(state, agent) {
+            .Some(rec) if rec.origin == "discovered" => {
+                if !rec.interactive || rec.kind != "tmux" {
+                    reply_error(state, conn_id, id, "observe-only terminal: launch via `kinoko attach ${rec.harness}` or tmux for remote input")
+                    return
+                }
+                if kind == "abort" {
+                    match tmux_send_interrupt(rec.pane.clone()) {
+                        .Ok(_) => {
+                            let _ = emit_tmux_refresh(state, rec)
+                            reply_ok(state, conn_id, id)
+                        },
+                        .Err(why) => reply_error(state, conn_id, id, why),
+                    }
+                    return
+                }
+                let text: str = field_str(msg, "text") ?? ""
+                match tmux_send_text(rec.pane.clone(), text.clone()) {
+                    .Ok(_) => {
+                        hub_publish_bus(state, device_name, agent.clone(), text.clone())
+                        let uev: std.json.ObjectBuilder = jobj()
+                        uev.push("type", jstr("message_end"))
+                        let um: std.json.ObjectBuilder = jobj()
+                        um.push("role", jstr("user"))
+                        um.push("content", jstr(text))
+                        um.push("ts", ju64(now_ms()))
+                        uev.push("message", um.finish())
+                        hub_apply_event(state, agent.clone(), uev.finish())
+                        let _ = emit_tmux_refresh(state, rec)
+                        reply_ok(state, conn_id, id)
+                    },
+                    .Err(why) => reply_error(state, conn_id, id, why),
+                }
+                return
+            },
+            _ => (),
+        }
         let e = agent_ready(state, agent)
         if e is .Some(detail) { reply_error(state, conn_id, id, detail); return }
         let text0: str = field_str(msg, "text") ?? ""
@@ -564,6 +612,29 @@ priv fn handle_device_msg(
             reply_error(state, conn_id, id, "no agent ${agent}")
         }
     } else if kind == "commands" {
+        match hub_agent_rec(state, agent) {
+            .Some(rec) if rec.origin == "discovered" => {
+                let cmds: std.json.Value = jarr()
+                let r: std.json.ObjectBuilder = jobj()
+                r.push("name", jstr("refresh"))
+                r.push("description", jstr("Capture the latest terminal output"))
+                jpush(mut cmds, r.finish())
+                if rec.kind == "tmux" {
+                    let c: std.json.ObjectBuilder = jobj()
+                    c.push("name", jstr("ctrl-c"))
+                    c.push("description", jstr("Send Ctrl+C interrupt to this terminal"))
+                    jpush(mut cmds, c.finish())
+                }
+                let o: std.json.ObjectBuilder = jobj()
+                o.push("type", jstr("commands"))
+                if id.len() > 0u64 { o.push("id", jstr(id)) }
+                o.push("agent", jstr(agent))
+                o.push("commands", cmds)
+                send_conn(state, conn_id, o.finish())
+                return
+            },
+            _ => (),
+        }
         let cmd: std.json.Value = obj_with_type("get_commands")
         if !queue_rpc(state, conn_id, id, agent, 1u8, "", mut cmd) {
             reply_error(state, conn_id, id, agent_ready(state, agent) ?? "no agent")
@@ -571,6 +642,32 @@ priv fn handle_device_msg(
     } else if kind == "command" {
         let name: str = field_str(msg, "name") ?? ""
         let arg: str = field_str(msg, "arg") ?? ""
+        match hub_agent_rec(state, agent) {
+            .Some(rec) if rec.origin == "discovered" => {
+                if name == "refresh" {
+                    if rec.kind == "tmux" {
+                        let _ = emit_tmux_refresh(state, rec)
+                    } else {
+                        let o: std.json.ObjectBuilder = jobj()
+                        o.push("type", jstr("history"))
+                        o.push("agent", jstr(agent.clone()))
+                        o.push("info", hub_agent_info_json(rec.clone()))
+                        o.push("messages", external_history_messages(rec, hub_home(state)))
+                        o.push("live", jarr())
+                        send_conn(state, conn_id, o.finish())
+                    }
+                    reply_ok(state, conn_id, id)
+                } else if name == "ctrl-c" && rec.kind == "tmux" {
+                    let _ = tmux_send_interrupt(rec.pane.clone())
+                    let _ = emit_tmux_refresh(state, rec)
+                    reply_ok(state, conn_id, id)
+                } else {
+                    reply_error(state, conn_id, id, "unknown command /${name}")
+                }
+                return
+            },
+            _ => (),
+        }
         let cmd: std.json.Value = obj_with_type("command")
         let _ = core.jsonx.set_field(mut cmd, "name", jstr(name))
         let _ = core.jsonx.set_field(mut cmd, "arg", jstr(arg))
@@ -601,7 +698,7 @@ priv fn handle_device_msg(
     } else if kind == "stop" {
         match hub_agent_origin(state, agent) {
             .None => reply_error(state, conn_id, id, "no agent ${agent}"),
-            .Some(origin) => if origin == "terminal" {
+            .Some(origin) => if origin == "terminal" || origin == "discovered" {
                 reply_error(state, conn_id, id, "this agent runs in a terminal: it stops there")
             } else {
                 hub_queue_agent_cmd(state, agent, 1u8, "{}")

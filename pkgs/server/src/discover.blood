@@ -1,0 +1,469 @@
+/// Universal terminal and external harness discovery for `kinoko serve`:
+/// detects live `tmux` panes (interactive: capture-pane + send-keys + Ctrl+C) and external
+/// coding-agent harnesses running on interactive PTYs (`opencode`, `claude`, `codex`, `gemini`,
+/// `copilot`, `crush`, `pi`, `aider`), plus Claude Code local JSONL transcript previews.
+namespace server
+
+const DISCOVER_INTERVAL_MS: u64 = 2500u64
+const DISCOVER_CMD_TIMEOUT_NS: u64 = 1_500_000_000u64
+const CAPTURE_MAX_BYTES: u64 = 24_576u64
+
+priv fn run_quick(argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    if argv.len() == 0u64 { return .None }
+    let c: std.sys.Command = std.sys.command(argv[0].clone())
+    std.sys.timeout(mut c, DISCOVER_CMD_TIMEOUT_NS)
+    for i in 1..argv.len() {
+        std.sys.arg(mut c, argv[i].clone())
+    }
+    let res: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok(std.sys.Process.run_status(c)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(out) => match out.status {
+            std.sys.Exit.Code { code } if code == 0 => .Some(out.stdout),
+            _ => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn contains_word(hay: str, word: str) -> bool {
+    if hay.len() == 0u64 || word.len() == 0u64 { return false }
+    let low: str = std.text.ascii_lower_str(hay)
+    if low == word { return true }
+    if low.starts_with("${word} ") || low.ends_with("/${word}") || low.ends_with(" ${word}") { return true }
+    low.contains("/${word} ") || low.contains(" ${word} ") || low.contains("/${word}/")
+}
+
+/// Classifies a process command + full argv into a known external coding-agent harness.
+pub fn detect_harness(comm: str, args: str) -> Option<str> {
+    let c: str = std.text.ascii_lower_str(std.text.trim(comm))
+    if c == "kinoko" || contains_word(args, "kinoko") { return .None }
+    if c == "opencode" || contains_word(args, "opencode") { return .Some("opencode") }
+    if c == "claude" || contains_word(args, "claude") { return .Some("claude") }
+    if c == "codex" || contains_word(args, "codex") { return .Some("codex") }
+    if c == "gemini" || contains_word(args, "gemini-cli") || c == "gemini-cli" || contains_word(args, "gemini") {
+        // Ignore Antigravity/Electron internal workers; only match CLI invocations.
+        let low: str = std.text.ascii_lower_str(args)
+        if !low.contains("antigravity") && !low.contains("sidecar") {
+            return .Some("gemini")
+        }
+    }
+    if c == "copilot" || contains_word(args, "copilot") { return .Some("copilot") }
+    if c == "crush" || contains_word(args, "crush") { return .Some("crush") }
+    if c == "aider" || contains_word(args, "aider") { return .Some("aider") }
+    if c == "pi" || contains_word(args, "/pi/pi") || contains_word(args, "pi-coding-agent") { return .Some("pi") }
+    .None
+}
+
+priv fn normalize_shell(comm: str) -> str {
+    let c: str = std.text.ascii_lower_str(std.text.trim(comm))
+    if c == "bash" || c == "-bash" { return "bash" }
+    if c == "zsh" || c == "-zsh" { return "zsh" }
+    if c == "fish" || c == "-fish" { return "fish" }
+    if c == "sh" || c == "-sh" { return "sh" }
+    if c.len() > 0u64 { c } else { "tmux" }
+}
+
+priv fn parse_u64_quiet(raw: str) -> u64 {
+    try {
+        std.num.parse_u64(std.text.trim(raw))?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+/// Parses `tmux list-panes -a -F "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_title}"`.
+pub fn parse_tmux_panes(raw: str, now: u64) -> Vec<AgentRec> {
+    let out: Vec<AgentRec> = []
+    for line in std.text.split(raw, "\n") {
+        let trimmed: str = std.text.trim(line)
+        if trimmed.len() == 0u64 { continue }
+        let cols: Vec<str> = std.text.split(trimmed, "\t")
+        if cols.len() < 5u64 { continue }
+        let pane_id: str = std.text.trim(cols[0].clone())
+        let target: str = std.text.trim(cols[1].clone())
+        let pid: u64 = parse_u64_quiet(cols[2].clone())
+        let cmd: str = std.text.trim(cols[3].clone())
+        let cwd: str = std.text.trim(cols[4].clone())
+        let title_raw: str = if cols.len() >= 6u64 { std.text.trim(cols[5].clone()) } else { "" }
+        if pane_id.len() == 0u64 || std.text.ascii_lower_str(cmd) == "kinoko" { continue }
+        let harness: str = match detect_harness(cmd.clone(), "${cmd} ${title_raw}") {
+            .Some(h) => h,
+            .None => normalize_shell(cmd.clone()),
+        }
+        let project: str = if cwd.len() > 0u64 { base_name(cwd.clone()) } else { target.clone() }
+        let title: str = if title_raw.len() > 0u64 && title_raw != project {
+            cap_title("${target} · ${title_raw}")
+        } else {
+            cap_title("${target} · ${cmd}")
+        }
+        out.push(AgentRec {
+            id: "tmux:${pane_id}",
+            origin: "discovered",
+            kind: "tmux",
+            harness,
+            interactive: true,
+            pid,
+            tty: target,
+            pane: pane_id,
+            cwd,
+            project,
+            model: cmd,
+            state: "idle",
+            session: "",
+            title,
+            started: now,
+            activity: now,
+            error: "",
+            ended: "",
+            last: "",
+            jobs: 0u64,
+            approval_id: "",
+            approval_call: .Null,
+            approval_reason: "",
+            live: [],
+        })
+    }
+    out
+}
+
+/// Parses `ps -eo pid=,ppid=,tty=,stat=,comm=,args=` and extracts live external harnesses on PTYs.
+pub fn parse_ps_harnesses(raw: str, now: u64) -> Vec<AgentRec> {
+    let out: Vec<AgentRec> = []
+    let seen_ttys: Vec<str> = []
+    for line in std.text.split(raw, "\n") {
+        let trimmed: str = std.text.trim(line)
+        if trimmed.len() == 0u64 { continue }
+        let parts: Vec<str> = split_ws_fields(trimmed, 6u64)
+        if parts.len() < 6u64 { continue }
+        let pid: u64 = parse_u64_quiet(parts[0].clone())
+        let tty: str = parts[2].clone()
+        let stat: str = parts[3].clone()
+        let comm: str = parts[4].clone()
+        let args: str = parts[5].clone()
+        if pid == 0u64 || !(tty.starts_with("pts/") || tty.starts_with("tty")) { continue }
+        let harness_opt: Option<str> = detect_harness(comm, args)
+        let .Some(harness) = harness_opt else { continue }
+        // Avoid duplicate parent/child wrapper entries on the same TTY + harness.
+        let key: str = "${tty}:${harness}"
+        if seen_ttys.contains(key.clone()) { continue }
+        seen_ttys.push(key)
+        let running: bool = stat.contains("R")
+        out.push(AgentRec {
+            id: "ext:${pid}",
+            origin: "discovered",
+            kind: "external",
+            harness: harness.clone(),
+            interactive: false,
+            pid,
+            tty: tty.clone(),
+            pane: "",
+            cwd: "",
+            project: harness.clone(),
+            model: "",
+            state: if running { "running" } else { "idle" },
+            session: "",
+            title: cap_title("${harness} · ${tty} (pid ${pid})"),
+            started: now,
+            activity: now,
+            error: "",
+            ended: "",
+            last: "",
+            jobs: 0u64,
+            approval_id: "",
+            approval_call: .Null,
+            approval_reason: "",
+            live: [],
+        })
+    }
+    out
+}
+
+priv fn split_ws_fields(s: str, max_fields: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n && out.len() + 1u64 < max_fields {
+        while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i += 1u64 }
+        if i >= n { break }
+        let start: u64 = i
+        while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 { i += 1u64 }
+        out.push(s[start..i].clone())
+    }
+    while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i += 1u64 }
+    if i < n { out.push(s[i..n].clone()) }
+    out
+}
+
+priv fn resolve_pid_cwd(pid: u64) -> str needs { std.sys.Process } {
+    match run_quick(["readlink", "-f", "/proc/${pid}/cwd"]) {
+        .Some(p) => std.text.trim(p),
+        .None => "",
+    }
+}
+
+priv fn read_proc_cmdline(pid: u64) -> str needs { std.sys.Fs } {
+    let raw: Vec<u8> = std.sys.Fs.read("/proc/${pid}/cmdline") ?? []
+    if raw.len() == 0u64 { return "" }
+    let clean: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        clean.push(if b == 0u8 { 32u8 } else { b })
+    }
+    std.text.trim(std.text.from_utf8_lossy(clean.view_of()))
+}
+
+priv fn trim_capture(raw: str) -> str {
+    let lines: Vec<str> = std.text.split(raw, "\n")
+    let end: u64 = lines.len()
+    while end > 0u64 && std.text.trim(lines[end - 1u64].clone()).len() == 0u64 {
+        end -= 1u64
+    }
+    let body: str = std.text.join(lines.slice(0u64, end), "\n")
+    if body.len() <= CAPTURE_MAX_BYTES {
+        body
+    } else {
+        let start: u64 = body.floor_char_boundary(body.len() - CAPTURE_MAX_BYTES)
+        body[start..body.len()].clone()
+    }
+}
+
+pub fn capture_tmux_pane(pane: str) -> str needs { std.sys.Process } {
+    if pane.len() == 0u64 { return "" }
+    let raw: str = run_quick(["tmux", "capture-pane", "-p", "-S", "-120", "-t", pane.clone()]) ?? ""
+    trim_capture(raw)
+}
+
+pub fn tmux_send_text(pane: str, text: str) -> Result<(), str> needs { std.sys.Process } {
+    if pane.len() == 0u64 { return .Err("missing tmux pane") }
+    if text.len() > 0u64 {
+        match run_quick(["tmux", "send-keys", "-t", pane.clone(), "-l", "--", text.clone()]) {
+            .Some(_) => (),
+            .None => return .Err("tmux send-keys failed"),
+        }
+    }
+    match run_quick(["tmux", "send-keys", "-t", pane.clone(), "Enter"]) {
+        .Some(_) => .Ok(()),
+        .None => .Err("tmux Enter failed"),
+    }
+}
+
+pub fn tmux_send_interrupt(pane: str) -> Result<(), str> needs { std.sys.Process } {
+    if pane.len() == 0u64 { return .Err("missing tmux pane") }
+    match run_quick(["tmux", "send-keys", "-t", pane.clone(), "C-c"]) {
+        .Some(_) => .Ok(()),
+        .None => .Err("tmux interrupt failed"),
+    }
+}
+
+priv fn make_terminal_msg(role: str, content: str, now: u64) -> std.json.Value {
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("role", jstr(role))
+    o.push("content", jstr(content))
+    o.push("ts", ju64(now))
+    o.finish()
+}
+
+priv fn format_terminal_screen(rec: AgentRec, screen: str) -> str {
+    let header: str = "**${rec.harness}** · `${rec.tty}` · `${rec.cwd}`"
+    if screen.len() == 0u64 {
+        "${header}\n\n_(empty terminal buffer)_"
+    } else {
+        "${header}\n\n```console\n${screen}\n```"
+    }
+}
+
+priv fn encode_claude_cwd(cwd: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(cwd.len())
+    for i in 0..cwd.len() {
+        let b: u8 = cwd.byte(i)
+        if b == 47u8 || b == 46u8 || b == 95u8 { out.push(45u8) } else { out.push(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn read_claude_tail_messages(home: str, cwd: str, now: u64) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    if home.len() == 0u64 || cwd.len() == 0u64 { return out }
+    let proj_dir: str = std.path.join(std.path.join(std.path.join(home, ".claude"), "projects"), encode_claude_cwd(cwd))
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(proj_dir.clone()) ?? []
+    let best_path: str = ""
+    let best_mtime: i64 = -1i64
+    for e in entries {
+        if !e.name.ends_with(".jsonl") { continue }
+        let full: str = std.path.join(proj_dir, e.name)
+        let st_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.stat(full.clone())?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let mtime: i64 = match st_opt {
+            .Some(st) => st.modified.ns,
+            .None => -1i64,
+        }
+        if mtime > best_mtime {
+            best_mtime = mtime
+            best_path = full
+        }
+    }
+    if best_path.len() == 0u64 { return out }
+    let text: str = std.sys.Fs.read_text(best_path) ?? ""
+    if text.len() == 0u64 { return out }
+    let lines: Vec<str> = std.text.split(text, "\n")
+    let start: u64 = if lines.len() > 80u64 { lines.len() - 80u64 } else { 0u64 }
+    for i in start..lines.len() {
+        let ln: str = std.text.trim(lines[i].clone())
+        if ln.len() == 0u64 { continue }
+        let v_opt: Option<std.json.Value> = parse(ln)
+        let .Some(v) = v_opt else { continue }
+        let t: str = field_str(v, "type") ?? ""
+        if t != "user" && t != "assistant" { continue }
+        match field(v, "message") {
+            .Some(m) => {
+                let role: str = field_str(m, "role") ?? t
+                let content_text: str = extract_claude_content(m)
+                if content_text.len() > 0u64 {
+                    out.push(make_terminal_msg(role, content_text, now))
+                }
+            },
+            .None => (),
+        }
+    }
+    if out.len() > 24u64 { out.slice(out.len() - 24u64, out.len()) } else { out }
+}
+
+priv fn extract_claude_content(m: std.json.Value) -> str {
+    if field_str(m, "content") is .Some(s) {
+        return std.text.trim(s)
+    }
+    let parts: Vec<str> = []
+    for blk in field_arr(m, "content") {
+        let bt: str = field_str(blk, "type") ?? ""
+        if bt == "text" {
+            let txt: str = std.text.trim(field_str(blk, "text") ?? "")
+            if txt.len() > 0u64 { parts.push(txt) }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// Builds a synthetic `messages` array for `attach` on a discovered `tmux` or `external` agent.
+pub fn external_history_messages(rec: AgentRec, home: str) -> std.json.Value
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let now: u64 = now_ms()
+    let arr: std.json.Value = jarr()
+    if rec.kind == "tmux" {
+        let screen: str = capture_tmux_pane(rec.pane.clone())
+        jpush(mut arr, make_terminal_msg("assistant", format_terminal_screen(rec, screen), now))
+        return arr
+    }
+    if rec.harness == "claude" {
+        let hist: Vec<std.json.Value> = read_claude_tail_messages(home, rec.cwd.clone(), now)
+        for m in hist { jpush(mut arr, m) }
+    }
+    let note: str = "**${rec.harness}** detected on `${rec.tty}` (PID `${rec.pid}`)\n\n- Project: `${rec.project}`\n- Directory: `${rec.cwd}`\n\nThis terminal is in **observation mode**. Launch it with `kinoko attach ${rec.harness}` (or inside `tmux`) for live screen streaming and remote input from your phone or `kinoko send`."
+    jpush(mut arr, make_terminal_msg("assistant", note, now))
+    arr
+}
+
+/// Emits a live terminal screen refresh event to any device attached to a tmux agent.
+pub fn emit_tmux_refresh(state: std.sync.Shared<std.sync.Mutex<HubState>>, rec: AgentRec) -> str
+    needs { std.sys.Process, std.sys.Clock } {
+    let screen: str = capture_tmux_pane(rec.pane.clone())
+    let _ = hub_set_capture(state, rec.id.clone(), screen.clone())
+    let now: u64 = now_ms()
+    let ev: std.json.ObjectBuilder = jobj()
+    ev.push("type", jstr("message_end"))
+    ev.push("message", make_terminal_msg("assistant", format_terminal_screen(rec, screen.clone()), now))
+    hub_apply_event(state, rec.id.clone(), ev.finish())
+    screen
+}
+
+priv fn discover_once(state: std.sync.Shared<std.sync.Mutex<HubState>>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let now: u64 = now_ms()
+    let found: Vec<AgentRec> = []
+    let tmux_pids: Vec<u64> = []
+    let tmux_cwds: Vec<str> = []
+
+    // 1. Discover interactive tmux panes.
+    if run_quick(["tmux", "list-panes", "-a", "-F", "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_title}"]) is .Some(raw_tmux) {
+        let panes: Vec<AgentRec> = parse_tmux_panes(raw_tmux, now)
+        for p in panes {
+            let rec: AgentRec = p.clone()
+            if rec.pid > 0u64 {
+                tmux_pids.push(rec.pid)
+                let cmdline: str = read_proc_cmdline(rec.pid)
+                if detect_harness(rec.model.clone(), cmdline) is .Some(h) {
+                    rec.harness = h
+                }
+            }
+            if rec.cwd.len() > 0u64 { tmux_cwds.push(rec.cwd.clone()) }
+            found.push(rec)
+        }
+    }
+
+    // 2. Discover external coding-agent harnesses running on interactive PTYs.
+    if run_quick(["ps", "-eo", "pid=,ppid=,tty=,stat=,comm=,args="]) is .Some(raw_ps) {
+        let exts: Vec<AgentRec> = parse_ps_harnesses(raw_ps, now)
+        for e in exts {
+            if tmux_pids.contains(e.pid) { continue }
+            let rec: AgentRec = e.clone()
+            let cwd: str = resolve_pid_cwd(rec.pid)
+            if cwd.len() > 0u64 {
+                rec.cwd = cwd.clone()
+                rec.project = base_name(cwd.clone())
+                // Skip if a tmux pane already covers this exact harness+cwd.
+                let dup_tmux: bool = false
+                for f in found.clone() {
+                    if f.kind == "tmux" && f.harness == rec.harness && f.cwd == rec.cwd {
+                        dup_tmux = true
+                        break
+                    }
+                }
+                if dup_tmux { continue }
+            }
+            found.push(rec)
+        }
+    }
+
+    let _ = hub_sync_discovered(state, found)
+
+    // 3. Stream screen updates for any tmux panes whose content changed.
+    let panes_now: Vec<AgentRec> = hub_tmux_agents(state)
+    for rec in panes_now {
+        let screen: str = capture_tmux_pane(rec.pane.clone())
+        if screen.len() > 0u64 && hub_set_capture(state, rec.id.clone(), screen.clone()) {
+            let ev: std.json.ObjectBuilder = jobj()
+            ev.push("type", jstr("message_end"))
+            ev.push("message", make_terminal_msg("assistant", format_terminal_screen(rec.clone(), screen), now))
+            hub_apply_event(state, rec.id.clone(), ev.finish())
+        }
+    }
+}
+
+/// Background task that periodically discovers local tmux panes and external harnesses.
+pub fn discover_supervisor(move state: std.sync.Shared<std.sync.Mutex<HubState>>)
+    needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    loop {
+        if hub_is_stopped(state) { break }
+        discover_once(state)
+        let waited: u64 = 0u64
+        while waited < DISCOVER_INTERVAL_MS {
+            if hub_is_stopped(state) { break }
+            let slept: bool = try {
+                std.tasks.sleep(std.time.millis(50i64))?
+                true
+            } catch {
+                std.tasks.Cancelled { .. } => false,
+            }
+            if !slept { break }
+            waited += 50u64
+        }
+    }
+    std.sync.Shared.release_mutex(move state)
+}

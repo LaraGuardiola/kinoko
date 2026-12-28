@@ -30,6 +30,13 @@ pub struct AgentSession {
 pub struct AgentRec {
     pub id: str,
     pub origin: str,
+    pub kind: str = "kinoko",
+    pub harness: str = "kinoko",
+    pub interactive: bool = true,
+    pub pid: u64 = 0u64,
+    pub tty: str = "",
+    pub pane: str = "",
+    pub last_capture: str = "",
     pub cwd: str,
     pub project: str,
     pub model: str,
@@ -328,8 +335,12 @@ pub fn hub_agent_info_json(a: AgentRec) -> std.json.Value {
     let o: std.json.ObjectBuilder = jobj()
     o.push("id", jstr(a.id))
     o.push("origin", jstr(a.origin))
-    o.push("kind", jstr("kinoko"))
-    o.push("harness", jstr("kinoko"))
+    o.push("kind", jstr(if a.kind.len() > 0u64 { a.kind } else { "kinoko" }))
+    o.push("harness", jstr(if a.harness.len() > 0u64 { a.harness } else { "kinoko" }))
+    o.push("interactive", jbool(a.interactive))
+    if a.pid > 0u64 { o.push("pid", ju64(a.pid)) }
+    if a.tty.len() > 0u64 { o.push("tty", jstr(a.tty)) }
+    if a.pane.len() > 0u64 { o.push("pane", jstr(a.pane)) }
     o.push("cwd", jstr(a.cwd))
     o.push("project", jstr(a.project))
     o.push("model", jstr(a.model))
@@ -433,6 +444,129 @@ pub fn hub_agent_cwd(state: std.sync.Shared<std.sync.Mutex<HubState>>, id: str) 
             .Some(i) => .Some(st.agents[i].cwd.clone()),
             .None => .None,
         }
+    })
+}
+
+pub fn hub_agent_rec(state: std.sync.Shared<std.sync.Mutex<HubState>>, id: str) -> Option<AgentRec> {
+    std.sync.Shared.with_mutex<HubState, Option<AgentRec>>(state, |mut st: HubState| -> Option<AgentRec> {
+        match hub_find_agent(st, id) {
+            .Some(i) => .Some(st.agents[i].clone()),
+            .None => .None,
+        }
+    })
+}
+
+pub fn hub_host_name(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> str {
+    std.sync.Shared.with_mutex<HubState, str>(state, |mut st: HubState| -> str { st.cfg.host_name.clone() })
+}
+
+pub fn hub_tmux_agents(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> Vec<AgentRec> {
+    std.sync.Shared.with_mutex<HubState, Vec<AgentRec>>(state, |mut st: HubState| -> Vec<AgentRec> {
+        let out: Vec<AgentRec> = []
+        for i in 0..st.agents.len() {
+            if st.agents[i].kind == "tmux" && st.agents[i].pane.len() > 0u64 {
+                out.push(st.agents[i].clone())
+            }
+        }
+        out
+    })
+}
+
+pub fn hub_set_capture(state: std.sync.Shared<std.sync.Mutex<HubState>>, id: str, text: str) -> bool
+    needs { std.sys.Clock } {
+    let now: u64 = now_ms()
+    std.sync.Shared.with_mutex<HubState, bool>(state, |mut st: HubState| -> bool {
+        match hub_find_agent(st, id) {
+            .Some(i) => {
+                if st.agents[i].last_capture == text {
+                    false
+                } else {
+                    st.agents[i].last_capture = text.clone()
+                    st.agents[i].activity = now
+                    true
+                }
+            },
+            .None => false,
+        }
+    })
+}
+
+pub fn hub_publish_bus(state: std.sync.Shared<std.sync.Mutex<HubState>>, from: str, to: str, text: str)
+    needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex<HubState, ()>(state, |mut st: HubState| {
+        let o: std.json.ObjectBuilder = jobj()
+        o.push("from", jstr(from))
+        o.push("to", jstr(to))
+        o.push("text", jstr(text))
+        o.push("at", ju64(now_ms()))
+        hub_pubsub_unlocked(mut st, "hub:bus", o.finish())
+    })
+}
+
+priv fn discovered_same(a: AgentRec, b: AgentRec) -> bool {
+    a.id == b.id
+        && a.kind == b.kind
+        && a.harness == b.harness
+        && a.interactive == b.interactive
+        && a.cwd == b.cwd
+        && a.project == b.project
+        && a.state == b.state
+        && a.title == b.title
+        && a.pane == b.pane
+        && a.tty == b.tty
+}
+
+/// Reconciles discovered external/tmux agents against HubState without disturbing native
+/// Kinoko sessions, broadcasting `agents` only when the discovered set actually changes.
+pub fn hub_sync_discovered(state: std.sync.Shared<std.sync.Mutex<HubState>>, found: Vec<AgentRec>) -> bool
+    needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex<HubState, bool>(state, |mut st: HubState| -> bool {
+        let existing: Vec<AgentRec> = []
+        let kept: Vec<AgentRec> = []
+        for i in 0..st.agents.len() {
+            let a: AgentRec = st.agents[i].clone()
+            if a.origin == "discovered" {
+                existing.push(a)
+            } else {
+                kept.push(a)
+            }
+        }
+        let merged: Vec<AgentRec> = []
+        for f in found {
+            let rec: AgentRec = f.clone()
+            for e in existing.clone() {
+                if e.id == rec.id {
+                    rec.started = e.started
+                    rec.last_capture = e.last_capture.clone()
+                    if e.last_capture.len() > 0u64 && e.activity > rec.activity {
+                        rec.activity = e.activity
+                    }
+                    break
+                }
+            }
+            merged.push(rec)
+        }
+        let changed: bool = existing.len() != merged.len()
+        if !changed {
+            for i in 0..merged.len() {
+                let matched: bool = false
+                for j in 0..existing.len() {
+                    if discovered_same(existing[j], merged[i]) {
+                        matched = true
+                        break
+                    }
+                }
+                if !matched {
+                    changed = true
+                    break
+                }
+            }
+        }
+        if !changed { return false }
+        for m in merged { kept.push(m.clone()) }
+        st.agents = kept
+        hub_broadcast_agents_unlocked(mut st)
+        true
     })
 }
 
