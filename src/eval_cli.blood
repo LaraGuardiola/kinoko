@@ -1,0 +1,372 @@
+/// Reusable harness benchmark runner: `kinoko eval`.
+/// Runs the exact same task across one or more coding-agent harnesses in fresh isolated workspaces,
+/// runs an optional verification command, extracts session metrics (turns, tool calls, tokens, cost),
+/// and writes both a Markdown comparison table (`report.md`) and structured JSON (`report.json`).
+namespace kinoko;
+
+pub struct EvalOptions {
+    pub task: str = "",
+    pub harnesses: Vec<str> = [],
+    pub model: str = "",
+    pub repo: str = "",
+    pub check_cmd: str = "",
+    pub out_dir: str = "",
+    pub timeout_sec: u64 = 900u64,
+    pub as_json: bool = false,
+    pub dry_run: bool = false,
+}
+
+pub struct EvalMetrics {
+    pub turns: u64 = 0u64,
+    pub tool_calls: u64 = 0u64,
+    pub tool_errors: u64 = 0u64,
+    pub input_tokens: u64 = 0u64,
+    pub cached_tokens: u64 = 0u64,
+    pub output_tokens: u64 = 0u64,
+    pub cost: f64 = 0.0,
+}
+
+pub struct EvalRunResult {
+    pub harness: str,
+    pub workspace: str,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub files_changed: u64,
+    pub commits: u64,
+    pub check_ran: bool,
+    pub check_ok: bool,
+    pub metrics: EvalMetrics,
+    pub note: str = "",
+}
+
+pub fn eval_usage() -> str {
+    "usage: kinoko eval --task \"<prompt>\" | --task-file <path> [options]\n  --harnesses <csv>   harnesses to compare (default: kinoko; supports kinoko,opencode,pi,claude,codex)\n  --model <id>        model id passed to each harness\n  --repo <dir>        git repo or directory to copy cleanly for each harness\n  --check <cmd>       shell verification command run in each workspace after completion\n  --out <dir>         output dir for workspaces + report.md + report.json\n  --timeout <sec>     per-harness timeout in seconds (default: 900)\n  --json              print JSON report to stdout\n  --dry-run           print resolved commands without running harnesses\n"
+}
+
+pub fn parse_eval_args(args: Vec<str>) -> Result<EvalOptions, str> needs { std.sys.Fs } {
+    let opts: EvalOptions = EvalOptions {}
+    let i: u64 = 0u64
+    let task_file: str = ""
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if (a == "--task" || a == "-t") && i + 1u64 < args.len() {
+            opts.task = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--task-file" && i + 1u64 < args.len() {
+            task_file = args[i + 1u64].clone()
+            i += 2u64
+        } else if (a == "--harnesses" || a == "--harness") && i + 1u64 < args.len() {
+            for h in std.text.split(args[i + 1u64].clone(), ",") {
+                let t: str = std.text.trim(h)
+                if t.len > 0u64 && !opts.harnesses.contains(t.clone()) {
+                    opts.harnesses.push(t)
+                }
+            }
+            i += 2u64
+        } else if (a == "--model" || a == "-m") && i + 1u64 < args.len() {
+            opts.model = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--repo" && i + 1u64 < args.len() {
+            opts.repo = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--check" && i + 1u64 < args.len() {
+            opts.check_cmd = args[i + 1u64].clone()
+            i += 2u64
+        } else if (a == "--out" || a == "-o") && i + 1u64 < args.len() {
+            opts.out_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--timeout" && i + 1u64 < args.len() {
+            let secs: u64 = try { std.num.parse_u64(args[i + 1u64].clone())? } catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if secs == 0u64 { return .Err("eval: --timeout must be a positive number of seconds") }
+            opts.timeout_sec = secs
+            i += 2u64
+        } else if a == "--json" {
+            opts.as_json = true
+            i += 1u64
+        } else if a == "--dry-run" {
+            opts.dry_run = true
+            i += 1u64
+        } else if a == "-h" || a == "--help" {
+            return .Err("HELP")
+        } else if !a.starts_with("-") && opts.task.len == 0u64 {
+            opts.task = a
+            i += 1u64
+        } else {
+            return .Err("eval: unknown argument: ${a}")
+        }
+    }
+    if task_file.len > 0u64 {
+        let body: Option<str> = try { Option.Some(std.sys.Fs.read_text(task_file.clone())?) } catch {
+            std.sys.IoError { .. } => Option.None,
+            std.Malformed { .. } => Option.None,
+        }
+        match body {
+            .Some(text) => opts.task = std.text.trim(text),
+            .None => return .Err("eval: could not read task file: ${task_file}"),
+        }
+    }
+    if opts.task.len == 0u64 { return .Err("eval: missing --task or --task-file") }
+    if opts.harnesses.len() == 0u64 { opts.harnesses.push("kinoko") }
+    .Ok(opts)
+}
+
+pub fn eval_harness_argv(harness: str, exe: str, model: str, task: str) -> Result<Vec<str>, str> {
+    let h: str = std.text.ascii_lower_str(std.text.trim(harness))
+    let argv: Vec<str> = []
+    if h == "kinoko" {
+        argv.push(if exe.len > 0u64 { exe.clone() } else { "kinoko" })
+        argv.push("--mode")
+        argv.push("print")
+        argv.push("--no-serve")
+        if model.len > 0u64 { argv.push("--model"); argv.push(model.clone()) }
+        argv.push(task.clone())
+    } else if h == "opencode" {
+        argv.push("opencode")
+        argv.push("run")
+        if model.len > 0u64 { argv.push("-m"); argv.push(model.clone()) }
+        argv.push(task.clone())
+    } else if h == "pi" {
+        argv.push("pi")
+        argv.push("-p")
+        if model.len > 0u64 { argv.push("--model"); argv.push(model.clone()) }
+        argv.push(task.clone())
+    } else if h == "claude" {
+        argv.push("claude")
+        argv.push("-p")
+        argv.push("--permission-mode")
+        argv.push("acceptEdits")
+        if model.len > 0u64 { argv.push("--model"); argv.push(model.clone()) }
+        argv.push(task.clone())
+    } else if h == "codex" {
+        argv.push("codex")
+        argv.push("exec")
+        argv.push("--skip-git-repo-check")
+        argv.push("-s")
+        argv.push("workspace-write")
+        if model.len > 0u64 { argv.push("-m"); argv.push(model.clone()) }
+        argv.push(task.clone())
+    } else {
+        return .Err("unsupported harness '${harness}' (supported: kinoko, opencode, pi, claude, codex)")
+    }
+    .Ok(argv)
+}
+
+/// Parses a Kinoko session JSONL log into aggregate eval metrics (turns, tool calls, tokens, cost).
+pub fn parse_kinoko_jsonl_metrics(jsonl: str) -> EvalMetrics {
+    let m: EvalMetrics = EvalMetrics {}
+    for raw in std.text.split(jsonl, "\n") {
+        let line: str = std.text.trim(raw)
+        if line.len == 0u64 { continue }
+        let v_opt: Option<std.json.Value> = try { Option.Some(core.jsonx.parse(line)?) } catch {
+            std.json.Bad { .. } => Option.None,
+        }
+        let .Some(v) = v_opt else { continue }
+        if (core.jsonx.object_get_str(v, "type") ?? "") != "message" { continue }
+        let .Some(msg) = core.jsonx.object_get(v, "message") else { continue }
+        let role: str = core.jsonx.object_get_str(msg, "role") ?? ""
+        if role == "assistant" {
+            m.turns += 1u64
+            if core.jsonx.object_get(msg, "toolCalls") is .Some(tc) {
+                m.tool_calls += core.jsonx.array_len(tc) ?? 0u64
+            }
+            if core.jsonx.object_get(msg, "usage") is .Some(u) {
+                m.input_tokens += core.jsonx.object_get_u64(u, "input") ?? 0u64
+                m.cached_tokens += core.jsonx.object_get_u64(u, "cached") ?? 0u64
+                m.output_tokens += core.jsonx.object_get_u64(u, "output") ?? 0u64
+                if core.jsonx.object_get(u, "cost") is .Some(cv) {
+                    if cv.as_f64() is .Some(c) { m.cost += c }
+                }
+            }
+        } else if role == "tool" {
+            let content: str = core.jsonx.object_get_str(msg, "content") ?? ""
+            if content.starts_with("ERROR:") { m.tool_errors += 1u64 }
+        }
+    }
+    m
+}
+
+priv fn run_cmd(argv: Vec<str>, cwd: str, timeout_sec: u64) -> (i32, str, str) needs { std.sys.Process } {
+    if argv.len() == 0u64 { return (1i32, "", "empty command") }
+    let c: std.sys.Command = std.sys.command(argv[0].clone())
+    if cwd.len > 0u64 { std.sys.in_dir(mut c, cwd) }
+    if timeout_sec > 0u64 { std.sys.timeout(mut c, timeout_sec * 1_000_000_000u64) }
+    for i in 1..argv.len() { std.sys.arg(mut c, argv[i].clone()) }
+    let res: Result<std.sys.Output, std.sys.IoError> = try { Result.Ok(std.sys.Process.run_status(c)?) } catch { e => Result.Err(e) }
+    match res {
+        .Ok(out) => {
+            let code: i32 = match out.status {
+                std.sys.Exit.Code { code } => code.to_i32(),
+                std.sys.Exit.Signal { number } => 128i32 + number.to_i32(),
+                _ => 1i32,
+            }
+            (code, out.stdout, out.stderr)
+        },
+        .Err(err) => (127i32, "", err.kind.message()),
+    }
+}
+
+priv fn prepare_workspace(ws: str, repo: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let _ = try { std.sys.Fs.make_dir_all(ws.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if repo.len > 0u64 {
+        let git_dir: str = std.path.join(repo.clone(), ".git")
+        if std.sys.Fs.exists(git_dir) ?? false {
+            let (code, _, err): (i32, str, str) = run_cmd(["git", "clone", "--local", "--no-hardlinks", "-q", repo.clone(), ws.clone()], "", 120u64)
+            if code != 0i32 { return .Err("git clone failed: ${err}") }
+            return .Ok(())
+        }
+        let (code, _, err): (i32, str, str) = run_cmd(["cp", "-a", "${repo}/.", ws.clone()], "", 120u64)
+        if code != 0i32 { return .Err("copy repo failed: ${err}") }
+        let _ = run_cmd(["git", "init", "-q"], ws, 30u64)
+        return .Ok(())
+    }
+    let _ = run_cmd(["git", "init", "-q"], ws, 30u64)
+    .Ok(())
+}
+
+priv fn git_stats(ws: str) -> (u64, u64) needs { std.sys.Process } {
+    let (_, st_out, _): (i32, str, str) = run_cmd(["git", "status", "--porcelain"], ws.clone(), 15u64)
+    let files: u64 = 0u64
+    for ln in std.text.split(st_out, "\n") {
+        if std.text.trim(ln).len > 0u64 { files += 1u64 }
+    }
+    let (c_code, c_out, _): (i32, str, str) = run_cmd(["git", "rev-list", "--count", "HEAD"], ws, 15u64)
+    let commits: u64 = if c_code == 0i32 {
+        try { std.num.parse_u64(std.text.trim(c_out))? } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+    } else { 0u64 }
+    (files, commits)
+}
+
+priv fn collect_harness_metrics(harness: str, home: str, ws: str) -> EvalMetrics needs { std.sys.Fs } {
+    if harness == "kinoko" {
+        if store.session.latest_session(home, ws) is .Some(path) {
+            let raw: str = std.sys.Fs.read_text(path) ?? ""
+            if raw.len > 0u64 { return parse_kinoko_jsonl_metrics(raw) }
+        }
+    }
+    EvalMetrics {}
+}
+
+pub fn format_eval_markdown(opts: EvalOptions, results: Vec<EvalRunResult>) -> str {
+    let out: str = "# Kinoko Eval Report\n\n"
+    out.push("- **Task:** ${opts.task}\n")
+    if opts.model.len > 0u64 { out.push("- **Model:** `${opts.model}`\n") }
+    if opts.check_cmd.len > 0u64 { out.push("- **Check:** `${opts.check_cmd}`\n") }
+    out.push("- **Output:** `${opts.out_dir}`\n\n")
+    out.push("| Harness | Exit | Check | Time | Turns | Calls | Calls/Turn | Prompt tok | Out tok | Files | Commits |\n")
+    out.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+    for r in results {
+        let chk: str = if !r.check_ran { "-" } else if r.check_ok { "PASS" } else { "FAIL" }
+        let sec_whole: u64 = r.duration_ms / 1000u64
+        let sec_tenth: u64 = (r.duration_ms % 1000u64) / 100u64
+        let cpt: str = if r.metrics.turns > 0u64 {
+            let scaled: u64 = (r.metrics.tool_calls * 10u64) / r.metrics.turns
+            "${scaled / 10u64}.${scaled % 10u64}"
+        } else { "-" }
+        let turns_s: str = if r.metrics.turns > 0u64 { "${r.metrics.turns}" } else { "-" }
+        let calls_s: str = if r.metrics.tool_calls > 0u64 { "${r.metrics.tool_calls}" } else { "-" }
+        let in_s: str = if r.metrics.input_tokens > 0u64 { "${r.metrics.input_tokens}" } else { "-" }
+        let out_s: str = if r.metrics.output_tokens > 0u64 { "${r.metrics.output_tokens}" } else { "-" }
+        out.push("| ${r.harness} | ${r.exit_code} | ${chk} | ${sec_whole}.${sec_tenth}s | ${turns_s} | ${calls_s} | ${cpt} | ${in_s} | ${out_s} | ${r.files_changed} | ${r.commits} |\n")
+    }
+    out
+}
+
+pub fn eval_report_json(opts: EvalOptions, results: Vec<EvalRunResult>) -> str {
+    let root: std.json.ObjectBuilder = core.jsonx.builder()
+    root.push("task", core.jsonx.str_value(opts.task))
+    root.push("model", core.jsonx.str_value(opts.model))
+    root.push("check", core.jsonx.str_value(opts.check_cmd))
+    root.push("outDir", core.jsonx.str_value(opts.out_dir))
+    let arr: std.json.Value = core.jsonx.array()
+    for r in results {
+        let o: std.json.ObjectBuilder = core.jsonx.builder()
+        o.push("harness", core.jsonx.str_value(r.harness))
+        o.push("workspace", core.jsonx.str_value(r.workspace))
+        o.push("exitCode", core.jsonx.i64_value(r.exit_code.to_i64()))
+        o.push("durationMs", core.jsonx.u64_value(r.duration_ms))
+        o.push("filesChanged", core.jsonx.u64_value(r.files_changed))
+        o.push("commits", core.jsonx.u64_value(r.commits))
+        o.push("checkRan", core.jsonx.bool_value(r.check_ran))
+        o.push("checkOk", core.jsonx.bool_value(r.check_ok))
+        o.push("turns", core.jsonx.u64_value(r.metrics.turns))
+        o.push("toolCalls", core.jsonx.u64_value(r.metrics.tool_calls))
+        o.push("toolErrors", core.jsonx.u64_value(r.metrics.tool_errors))
+        o.push("inputTokens", core.jsonx.u64_value(r.metrics.input_tokens))
+        o.push("cachedTokens", core.jsonx.u64_value(r.metrics.cached_tokens))
+        o.push("outputTokens", core.jsonx.u64_value(r.metrics.output_tokens))
+        let _ = core.jsonx.push_item(mut arr, o.finish())
+    }
+    root.push("results", arr)
+    core.jsonx.stringify(root.finish())
+}
+
+pub fn run_eval_cli(args: Vec<str>, home: str, exe: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let opts: EvalOptions = match parse_eval_args(args) {
+        .Ok(o) => o,
+        .Err(why) => {
+            if why == "HELP" { root_out(eval_usage()); return 0u8 }
+            root_err("${why}\n\n${eval_usage()}")
+            return 1u8
+        },
+    }
+    if opts.out_dir.len == 0u64 {
+        opts.out_dir = "/tmp/kinoko-eval-${root_now_ms()}"
+    }
+    let out_dir: str = opts.out_dir.clone()
+    let model: str = opts.model.clone()
+    let task: str = opts.task.clone()
+    let repo: str = opts.repo.clone()
+    let check_cmd: str = opts.check_cmd.clone()
+    if opts.dry_run {
+        for h in opts.harnesses.clone() {
+            match eval_harness_argv(h, exe, model, task) {
+                .Ok(argv) => root_out("[dry-run] ${h} -> ${std.path.join(out_dir, h)}: ${std.text.join(argv, " ")}\n"),
+                .Err(e) => { root_err("eval: ${e}\n"); return 1u8 },
+            }
+        }
+        return 0u8
+    }
+    let _ = try { std.sys.Fs.make_dir_all(out_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let results: Vec<EvalRunResult> = []
+    for h in opts.harnesses.clone() {
+        let argv: Vec<str> = match eval_harness_argv(h, exe, model, task) {
+            .Ok(a) => a,
+            .Err(e) => { root_err("eval: ${e}\n"); return 1u8 },
+        }
+        let ws: str = std.path.join(out_dir, h)
+        if prepare_workspace(ws, repo) is .Err(e) {
+            root_err("eval: ${h}: ${e}\n")
+            return 1u8
+        }
+        root_err("[eval] running ${h} in ${ws}...\n")
+        let t0: i64 = root_now_ms()
+        let (code, stdout, stderr): (i32, str, str) = run_cmd(argv, ws, opts.timeout_sec)
+        let elapsed_i: i64 = root_now_ms() - t0
+        let duration_ms: u64 = if elapsed_i > 0i64 { elapsed_i.to_u64() } else { 0u64 }
+        let log_body: str = "=== STDOUT ===\n${stdout}\n=== STDERR ===\n${stderr}\n"
+        let _ = try { std.sys.Fs.write_atomic(std.path.join(out_dir, "${h}.log"), log_body)?; true } catch { std.sys.IoError { .. } => false }
+        let (files_changed, commits): (u64, u64) = git_stats(ws)
+        let metrics: EvalMetrics = collect_harness_metrics(h, home, ws)
+        let check_ran: bool = check_cmd.len > 0u64
+        let check_ok: bool = false
+        if check_ran {
+            let (cc, co, ce): (i32, str, str) = run_cmd(["sh", "-c", check_cmd.clone()], ws, 300u64)
+            check_ok = cc == 0i32
+            let _ = try { std.sys.Fs.write_atomic(std.path.join(out_dir, "${h}.check.log"), "${co}\n${ce}\n")?; true } catch { std.sys.IoError { .. } => false }
+        }
+        results.push(EvalRunResult { harness: h.clone(), workspace: ws, exit_code: code, duration_ms, files_changed, commits, check_ran, check_ok, metrics })
+    }
+    let md: str = format_eval_markdown(opts.clone(), results.clone())
+    let js: str = eval_report_json(opts.clone(), results.clone())
+    let _ = try { std.sys.Fs.write_atomic(std.path.join(out_dir, "report.md"), md.clone())?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.write_atomic(std.path.join(out_dir, "report.json"), "${js}\n")?; true } catch { std.sys.IoError { .. } => false }
+    if opts.as_json { root_out("${js}\n") } else { root_out(md) }
+    0u8
+}

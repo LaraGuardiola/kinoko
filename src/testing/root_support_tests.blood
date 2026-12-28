@@ -95,3 +95,38 @@ test "shell: user shell argv, kill hints, group/left note" {
     assert kinoko.user_shell_argv_with("", no_shell, "win32", ps2) == ["powershell"]
 
 }
+
+test "eval: parses flags, builds harness argv, extracts JSONL metrics and formats table" {
+    provide { std.sys.MemFs } {
+        let parsed: Result<kinoko.EvalOptions, str> = kinoko.parse_eval_args([
+            "--task", "build demo",
+            "--harnesses", "kinoko,opencode,pi",
+            "--model", "qwen3.6",
+            "--check", "npm test",
+            "--timeout", "120",
+            "--dry-run",
+        ])
+        let .Ok(opts) = parsed else { assert false; return }
+        assert opts.task == "build demo"
+        assert opts.harnesses.len() == 3u64
+        assert opts.harnesses[0] == "kinoko" && opts.harnesses[1] == "opencode" && opts.harnesses[2] == "pi"
+        assert opts.model == "qwen3.6" && opts.check_cmd == "npm test" && opts.timeout_sec == 120u64 && opts.dry_run
+
+        let k_argv: Result<Vec<str>, str> = kinoko.eval_harness_argv("kinoko", "/bin/kinoko", "m1", "hi")
+        assert k_argv == .Ok(["/bin/kinoko", "--mode", "print", "--no-serve", "--model", "m1", "hi"])
+        let oc_argv: Result<Vec<str>, str> = kinoko.eval_harness_argv("opencode", "/bin/kinoko", "m1", "hi")
+        assert oc_argv == .Ok(["opencode", "run", "-m", "m1", "hi"])
+        assert kinoko.eval_harness_argv("unknown_harness", "", "", "hi") is .Err(_)
+
+        let sample_jsonl: str = "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"toolCalls\":[{\"id\":\"1\"},{\"id\":\"2\"}],\"usage\":{\"input\":1000,\"cached\":600,\"output\":250,\"cost\":0.02}}}\n{\"type\":\"message\",\"message\":{\"role\":\"tool\",\"content\":\"ok\"}}\n{\"type\":\"message\",\"message\":{\"role\":\"tool\",\"content\":\"ERROR: boom\"}}\n"
+        let m: kinoko.EvalMetrics = kinoko.parse_kinoko_jsonl_metrics(sample_jsonl)
+        assert m.turns == 1u64 && m.tool_calls == 2u64 && m.tool_errors == 1u64
+        assert m.input_tokens == 1000u64 && m.cached_tokens == 600u64 && m.output_tokens == 250u64
+
+        let md: str = kinoko.format_eval_markdown(opts, [kinoko.EvalRunResult {
+            harness: "kinoko", workspace: "/tmp/w", exit_code: 0i32, duration_ms: 4200u64,
+            files_changed: 3u64, commits: 1u64, check_ran: true, check_ok: true, metrics: m,
+        }])
+        assert md.contains("| kinoko | 0 | PASS | 4.2s | 1 | 2 | 2.0 | 1000 | 250 | 3 | 1 |")
+    }
+}

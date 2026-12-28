@@ -4,13 +4,13 @@ pub fn default_specs() -> Vec<core.ToolSpec> {
     let specs: Vec<core.ToolSpec> = Vec.with_capacity(6u64);
     specs.push(core.ToolSpec {
         name: "read",
-        description: r##"Read a text file (or multiple files in parallel via `paths`), returning line-numbered lines ("  12: text"). offset = 1-based first line, limit = max lines (default 2000). An image (PNG, JPEG, GIF, WebP) is attached to the result for a vision model. Other binary files are refused."##,
-        schema: schema(r##"{"type":"object","properties":{"path":{"type":"string"},"paths":{"type":"array","items":{"type":"string"},"description":"optional list of text file paths to read in parallel in one native batch"},"offset":{"type":"number","description":"1-based first line (default 1)"},"limit":{"type":"number","description":"max lines (default 2000)"}},"required":["path"]}"##),
+        description: r##"Read a text file via `path`, or multiple text files in one batch via `paths`, returning line-numbered lines ("  12: text"). Provide `path` or `paths`. offset = 1-based first line, limit = max lines (default 2000). An image (PNG, JPEG, GIF, WebP) is attached to the result for a vision model. Other binary files are refused."##,
+        schema: schema(r##"{"type":"object","properties":{"path":{"type":"string","description":"single file or image path"},"paths":{"type":"array","items":{"type":"string"},"description":"list of text file paths to read together in one batch"},"offset":{"type":"number","description":"1-based first line (default 1)"},"limit":{"type":"number","description":"max lines (default 2000)"}}}"##),
     });
     specs.push(core.ToolSpec {
         name: "write",
-        description: r"Create or overwrite a file with the given content (parent dirs are created). An existing file must have been read and be unchanged since.",
-        schema: schema(r##"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}"##),
+        description: r"Create or overwrite a file (`path` + `content`), or batch several files in one call via `files: [{path, content}]` (parent dirs are created). Any existing file must have been read and be unchanged since.",
+        schema: schema(r##"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"files":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]},"description":"optional batch of files to create/overwrite in one call"}}}"##),
     });
     specs.push(core.ToolSpec {
         name: "edit",

@@ -56,5 +56,26 @@ test "default specs: six tools in TS order with schemas" {
     assert specs[0].description.contains("line-numbered");
     assert specs[3].description.contains("background: true");
     assert specs[5].description.contains("add it to the same list, keeping the done items, even after everything was done");
-    assert core.jsonx.object_get_str(specs[4].schema, "type") is .Some(_)
+    assert core.jsonx.object_get_str(specs[4].schema, "type") is .Some(_);
+    // read schema allows paths without requiring path, and write accepts batch files.
+    assert core.jsonx.object_get(specs[0].schema, "required") is .None;
+    assert core.jsonx.object_get(specs[1].schema, "required") is .None
+}
+
+test "write batch files and edit shorthand single edit" {
+    provide { std.sys.MemFs, TrackerStore.Memory } {
+        tracker_reset();
+        std.sys.Fs.make_dir_all("/batch")?;
+        let w_args: std.json.Value = core.jsonx.parse(r#"{"files":[{"path":"a.txt","content":"alpha\n"},{"path":"sub/b.txt","content":"beta\n"}]}"#)?;
+        let e_args: std.json.Value = core.jsonx.parse(r#"{"path":"a.txt","old":"alpha","new":"ALPHA"}"#)?;
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new();
+        let ctx: core.ToolContext = core.ToolContext { cwd: "/batch", cancel: src.token() };
+        let wr: core.ToolResult = write_tool(w_args, ctx.clone());
+        let er: core.ToolResult = edit_tool(e_args, ctx);
+        std.tasks.CancelSource.close(move src);
+        assert wr.ok && wr.text.contains("a.txt") && wr.text.contains("sub/b.txt");
+        assert std.sys.Fs.read_text("/batch/sub/b.txt")? == "beta\n";
+        assert er.ok;
+        assert std.sys.Fs.read_text("/batch/a.txt")? == "ALPHA\n"
+    }
 }

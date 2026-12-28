@@ -1,27 +1,19 @@
 namespace ktools;
 
-pub fn write_tool(args: std.json.Value, ctx: core.ToolContext) -> core.ToolResult needs { std.sys.Fs, TrackerStore } {
-    let path: str = match core.jsonx.object_get_str(args, "path") {
-        .Some(value) => value,
-        .None => return core.ToolResult { text: "ERROR: write: missing path (string)", ok: false },
-    };
-    let content: str = match core.jsonx.object_get_str(args, "content") {
-        .Some(value) => value,
-        .None => return core.ToolResult { text: "ERROR: write: missing content (string)", ok: false },
-    };
-    let abs: str = resolve_path(ctx.cwd, path);
+fn write_one(path: str, content: str, cwd: str) -> Result<str, str> needs { std.sys.Fs, TrackerStore } {
+    let abs: str = resolve_path(cwd, path);
     let exists: bool = try { std.sys.Fs.exists(abs)? } catch { std.sys.IoError { .. } => false };
     let text: str = content.clone();
     if exists {
         let before_opt: Option<str> = try {
             Option.Some { value: std.sys.Fs.read_text(abs)? }
         } catch {
-            std.sys.IoError { kind, .. } => return core.ToolResult { text: "ERROR: write: ${path}: ${kind.message()}", ok: false },
-            std.Malformed { .. } => return core.ToolResult { text: "ERROR: write refused: ${path} looks binary", ok: false },
+            std.sys.IoError { kind, .. } => return Result.Err { error: "ERROR: write: ${path}: ${kind.message()}" },
+            std.Malformed { .. } => return Result.Err { error: "ERROR: write refused: ${path} looks binary" },
         };
         let before: str = match before_opt { .Some(value) => value, .None => content.clone() };
         if check_read(abs, Option.Some(before.clone())) is .Some(err) {
-            return core.ToolResult { text: err, ok: false }
+            return Result.Err { error: err }
         };
         text = with_endings(content, is_crlf(before))
     };
@@ -29,14 +21,53 @@ pub fn write_tool(args: std.json.Value, ctx: core.ToolContext) -> core.ToolResul
         ensure_parent_dir(abs)?;
         std.sys.Fs.write_atomic(abs, std.bytes.of_str(text))?
     } catch {
-        std.sys.IoError { kind, .. } => return core.ToolResult { text: "ERROR: write: ${path}: ${kind.message()}", ok: false },
+        std.sys.IoError { kind, .. } => return Result.Err { error: "ERROR: write: ${path}: ${kind.message()}" },
     };
     remember(abs, text);
     let lines: u64 = line_count(content);
-    let summary: str = "wrote ${lines} lines (${content.len} chars) to ${path}";
-    if content.len == 0u64 {
-        core.ToolResult { text: summary, ok: true }
-    } else {
-        core.ToolResult { text: summary, code: Option.Some { value: content.clone() }, ok: true }
+    Result.Ok { value: "wrote ${lines} lines (${content.len} chars) to ${path}" }
+}
+
+pub fn write_tool(args: std.json.Value, ctx: core.ToolContext) -> core.ToolResult needs { std.sys.Fs, TrackerStore } {
+    if core.jsonx.object_get(args, "files") is .Some(fv) {
+        if core.jsonx.array_elems(fv) is .Some(items) {
+            if items.len() == 0u64 {
+                return core.ToolResult { text: "ERROR: write: files must be a non-empty array of { path, content }", ok: false }
+            };
+            let summaries: Vec<str> = Vec.with_capacity(items.len());
+            let any_err: bool = false;
+            for i in 0..items.len() {
+                let item: std.json.Value = items[i];
+                let p_opt: Option<str> = core.jsonx.object_get_str(item, "path");
+                let c_opt: Option<str> = core.jsonx.object_get_str(item, "content");
+                match (p_opt, c_opt) {
+                    (.Some(p), .Some(c)) => match write_one(p, c, ctx.cwd) {
+                        .Ok { value: msg } => summaries.push(msg),
+                        .Err { error: err } => { summaries.push(err); any_err = true },
+                    },
+                    _ => {
+                        summaries.push("ERROR: write: file #${i + 1u64} missing string path/content");
+                        any_err = true
+                    },
+                }
+            };
+            return core.ToolResult { text: std.text.join(summaries, "\n"), ok: !any_err }
+        }
+    };
+    let path: str = match core.jsonx.object_get_str(args, "path") {
+        .Some(value) => value,
+        .None => return core.ToolResult { text: "ERROR: write: missing path (string) or files array", ok: false },
+    };
+    let content: str = match core.jsonx.object_get_str(args, "content") {
+        .Some(value) => value,
+        .None => return core.ToolResult { text: "ERROR: write: missing content (string)", ok: false },
+    };
+    match write_one(path, content.clone(), ctx.cwd) {
+        .Ok { value: summary } => if content.len == 0u64 {
+            core.ToolResult { text: summary, ok: true }
+        } else {
+            core.ToolResult { text: summary, code: Option.Some { value: content }, ok: true }
+        },
+        .Err { error } => core.ToolResult { text: error, ok: false },
     }
 }
