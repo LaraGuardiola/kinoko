@@ -653,6 +653,7 @@ priv fn run_loop(
         let callback_aborted: bool = false
         let first_token: bool = false
         let prefill_at: i64 = 0i64
+        let req_started_at: i64 = 0i64
         let guards_text: RepeatGuard = RepeatGuard.new()
         let guards_thinking: RepeatGuard = RepeatGuard.new()
 
@@ -706,8 +707,9 @@ priv fn run_loop(
                 st.last_request = .Some(request_json(req.clone()))
             })
             let size: core.RequestSize = request_size(req.clone())
+            req_started_at = now_ms()
             emit_event(a, core.AgentEvent.RequestStart {
-                at: now_ms(),
+                at: req_started_at,
                 model: req.model.clone(),
                 messages: size.messages,
                 tools: size.tools,
@@ -868,19 +870,45 @@ priv fn run_loop(
             content: text.clone(),
             stop: .Some(msg_stop),
         }
-        if usage_opt is .Some(u) { assistant_msg.usage = .Some(u.clone()) }
+        let turn_ended_at: i64 = now_ms()
+        let current_model: str = std.sync.Shared.with_mutex<AgentState, str>(a, |mut st: AgentState| -> str { st.model.clone() })
+        let resolved_usage: Option<core.Usage> = match usage_opt {
+            .Some(u0) => {
+                let u: core.Usage = u0.clone()
+                let srv_model: str = match u.model {
+                    .Some(m) => std.text.trim(m),
+                    .None => "",
+                }
+                let srv_low: str = std.text.ascii_lower_str(srv_model.clone())
+                let use_srv: bool = srv_model.len() > 0u64 && srv_low != "model" && srv_low != "local" && srv_low != "default" && srv_low != "unknown"
+                let effective_model: str = if use_srv { srv_model } else { current_model.clone() }
+                u.model = .Some(effective_model)
+                let elapsed: i64 = if turn_ended_at > req_started_at { turn_ended_at - req_started_at } else { 0i64 }
+                if u.duration_ms is .None && elapsed > 0i64 {
+                    u.duration_ms = .Some(elapsed.to_u64())
+                }
+                if u.tok_per_sec is .None && u.output > 0u64 && elapsed > 0i64 {
+                    let secs: f64 = elapsed.to_f64() / 1000.0
+                    if secs > 0.05 {
+                        u.tok_per_sec = .Some(u.output.to_f64() / secs)
+                    }
+                }
+                .Some(u)
+            },
+            .None => .None,
+        }
+        if resolved_usage is .Some(u) { assistant_msg.usage = .Some(u.clone()) }
         if thinking.len() > 0u64 && !looping { assistant_msg.thinking = .Some(thinking.clone()) }
         if tool_calls.len() > 0u64 { assistant_msg.tool_calls = tool_calls.clone() }
         let replay: Option<std.json.Value> = last_replay(stream_events)
         if replay is .Some(data) { assistant_msg.replay = .Some(data) }
         let _ = push_message(a, assistant_msg.clone(), core.AppendKind.Reply);
-        if usage_opt is .Some(u) {
-            let at: i64 = now_ms()
-            let current_model: str = std.sync.Shared.with_mutex<AgentState, str>(a, |mut st: AgentState| -> str { st.model.clone() })
+        if resolved_usage is .Some(u) {
+            let usage_model: str = u.model ?? current_model.clone()
             std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| {
-                st.last_usage = .Some(UsageInfo { model: current_model.clone(), usage: u.clone(), at })
+                st.last_usage = .Some(UsageInfo { model: usage_model.clone(), usage: u.clone(), at: turn_ended_at })
             })
-            UsageHook.on_usage(current_model, u.clone(), at)
+            UsageHook.on_usage(usage_model, u.clone(), turn_ended_at)
         }
         Extensions.turn_end(assistant_msg.clone());
         emit_event(a, core.AgentEvent.MessageEnd { message: assistant_msg.clone() });

@@ -161,7 +161,7 @@ pub layer Provider.Fake: Provider needs { FakeCtl, std.tasks.Tasks } {
             match ev {
                 .Done { stop: s, usage: u } => {
                     stop = s
-                    if u is .Some(val) { usage = .Some(val) }
+                    if u is .Some(val) { usage = .Some(val.clone()) }
                 },
                 _ => (),
             }

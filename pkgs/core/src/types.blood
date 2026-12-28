@@ -87,6 +87,10 @@ pub struct Usage {
     pub cache_read: Option<u64> = Option.None,
     pub cache_write: Option<u64> = Option.None,
     pub cost: Option<f64> = Option.None,
+    pub model: Option<str> = Option.None,
+    pub tok_per_sec: Option<f64> = Option.None,
+    pub prompt_per_sec: Option<f64> = Option.None,
+    pub duration_ms: Option<u64> = Option.None,
 }
 
 pub struct Image {

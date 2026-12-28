@@ -333,13 +333,20 @@ pub fn run_attach_cli(args: Vec<str>, home: str, exe: str) -> u8
     for i in (start + 1u64)..args.len() {
         std.sys.arg(mut cmd, args[i].clone())
     }
-    // Hide the tmux status bar in this session so it looks 100% transparent in the user's terminal.
+    // Hide the tmux status bar and destroy the session as soon as the terminal window closes
+    // (detaches), so closed third-party harnesses never linger as orphaned ghost sessions.
+    std.sys.arg(mut cmd, ";")
+    std.sys.arg(mut cmd, "set-option")
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, sess.clone())
+    std.sys.arg(mut cmd, "status")
+    std.sys.arg(mut cmd, "off")
     std.sys.arg(mut cmd, ";")
     std.sys.arg(mut cmd, "set-option")
     std.sys.arg(mut cmd, "-t")
     std.sys.arg(mut cmd, sess)
-    std.sys.arg(mut cmd, "status")
-    std.sys.arg(mut cmd, "off")
+    std.sys.arg(mut cmd, "destroy-unattached")
+    std.sys.arg(mut cmd, "on")
     let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Inherit,
         stdout: std.sys.Stream.Inherit,

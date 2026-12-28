@@ -166,6 +166,22 @@ pub fn usage_to_json(u: Usage) -> std.json.Value {
         .Some(v) => o.push("cost", value_f64(v)),
         .None => (),
     }
+    match u.model {
+        .Some(v) if v.len() > 0u64 => o.push("model", value_str(v)),
+        _ => (),
+    }
+    match u.tok_per_sec {
+        .Some(v) => o.push("tokPerSec", value_f64(v)),
+        .None => (),
+    }
+    match u.prompt_per_sec {
+        .Some(v) => o.push("promptPerSec", value_f64(v)),
+        .None => (),
+    }
+    match u.duration_ms {
+        .Some(v) => o.push("durationMs", value_u64(v)),
+        .None => (),
+    }
     o.finish()
 }
 
@@ -176,6 +192,10 @@ pub fn usage_from_json(v: std.json.Value) -> Usage {
         cache_read: core.jsonx.object_get_u64(v, "cacheRead"),
         cache_write: core.jsonx.object_get_u64(v, "cacheWrite"),
         cost: core.jsonx.object_get_f64(v, "cost"),
+        model: core.jsonx.object_get_str(v, "model"),
+        tok_per_sec: core.jsonx.object_get_f64(v, "tokPerSec"),
+        prompt_per_sec: core.jsonx.object_get_f64(v, "promptPerSec"),
+        duration_ms: core.jsonx.object_get_u64(v, "durationMs"),
     }
 }
 
