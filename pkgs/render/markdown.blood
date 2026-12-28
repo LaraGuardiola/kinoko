@@ -10,11 +10,11 @@ const MD_ITALIC: str = "\x1b[3m"
 const MD_UNDERLINE: str = "\x1b[4m"
 const MD_STRIKE: str = "\x1b[9m"
 const MD_DIM: str = "\x1b[2m"
-const MD_CODE: str = "\x1b[38;2;137;220;235m"
-const MD_RED: str = "\x1b[38;2;232;36;36m"
-const MD_CREAM: str = "\x1b[38;2;238;222;186m"
-const MD_QUOTE: str = "\x1b[38;2;150;156;182m"
-const MD_LINK_URL: str = "\x1b[38;2;120;126;154m"
+const MD_CODE: str = "\x1b[38;2;110;231;249m"
+const MD_RED: str = "\x1b[38;2;255;90;95m"
+const MD_CREAM: str = "\x1b[38;2;192;158;255m"
+const MD_QUOTE: str = "\x1b[38;2;196;188;175m"
+const MD_LINK_URL: str = "\x1b[38;2;56;189;248m"
 
 pub const STREAM_ROWS: u64 = 12u64
 

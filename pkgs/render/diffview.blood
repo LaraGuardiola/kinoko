@@ -6,10 +6,10 @@ namespace render
 const DV_FG_OFF: str = "\x1b[39m"
 const DV_BOLD_OFF: str = "\x1b[22m"
 
-pub const ADDED_BG: str = "\x1b[48;2;34;62;46m"
-pub const REMOVED_BG: str = "\x1b[48;2;70;36;44m"
-const ADDED_WORD: str = "\x1b[48;2;46;102;64m"
-const REMOVED_WORD: str = "\x1b[48;2;122;46;58m"
+pub const ADDED_BG: str = "\x1b[48;2;22;46;42m"
+pub const REMOVED_BG: str = "\x1b[48;2;52;24;38m"
+const ADDED_WORD: str = "\x1b[48;2;38;92;72m"
+const REMOVED_WORD: str = "\x1b[48;2;108;36;52m"
 
 @derive(std.Eq)
 pub struct DiffLine {

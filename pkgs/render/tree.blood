@@ -3,9 +3,9 @@
 /// wraps under its own name with the guides kept. Ported from src/tui/tree.ts.
 namespace render
 
-const TREE_GUIDE: str = "\x1b[38;2;92;98;124m"
-const TREE_FOLDER: str = "\x1b[1m\x1b[38;2;130;170;255m"
-const TREE_COMMENT: str = "\x1b[3m\x1b[38;2;120;126;154m"
+const TREE_GUIDE: str = "\x1b[38;2;114;106;132m"
+const TREE_FOLDER: str = "\x1b[1m\x1b[38;2;110;231;249m"
+const TREE_COMMENT: str = "\x1b[3m\x1b[38;2;133;127;138m"
 const TREE_OFF: str = "\x1b[39m\x1b[22m\x1b[23m"
 
 @derive(Copy)

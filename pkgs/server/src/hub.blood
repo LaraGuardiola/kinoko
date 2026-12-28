@@ -17,6 +17,7 @@ pub struct HubConfig {
     pub lan_urls: Vec<str> = [],
     pub lan_fingerprint: str = "",
     pub lan_host: str = "",
+    pub host_name: str = "",
 }
 
 pub struct AgentSession {
@@ -172,6 +173,11 @@ pub fn hub_hello_json(state: std.sync.Shared<std.sync.Mutex<HubState>>, device_i
             o.push("lan", l.finish())
         }
         if st.cfg.profile.len() > 0u64 { o.push("profile", jstr(st.cfg.profile)) }
+        if st.cfg.host_name.len() > 0u64 {
+            let h: std.json.ObjectBuilder = jobj()
+            h.push("name", jstr(st.cfg.host_name))
+            o.push("host", h.finish())
+        }
         encode(o.finish())
     })
 }
@@ -322,6 +328,8 @@ pub fn hub_agent_info_json(a: AgentRec) -> std.json.Value {
     let o: std.json.ObjectBuilder = jobj()
     o.push("id", jstr(a.id))
     o.push("origin", jstr(a.origin))
+    o.push("kind", jstr("kinoko"))
+    o.push("harness", jstr("kinoko"))
     o.push("cwd", jstr(a.cwd))
     o.push("project", jstr(a.project))
     o.push("model", jstr(a.model))
@@ -414,6 +422,15 @@ pub fn hub_agent_origin(state: std.sync.Shared<std.sync.Mutex<HubState>>, id: st
     std.sync.Shared.with_mutex<HubState, Option<str>>(state, |mut st: HubState| -> Option<str> {
         match hub_find_agent(st, id) {
             .Some(i) => .Some(st.agents[i].origin.clone()),
+            .None => .None,
+        }
+    })
+}
+
+pub fn hub_agent_cwd(state: std.sync.Shared<std.sync.Mutex<HubState>>, id: str) -> Option<str> {
+    std.sync.Shared.with_mutex<HubState, Option<str>>(state, |mut st: HubState| -> Option<str> {
+        match hub_find_agent(st, id) {
+            .Some(i) => .Some(st.agents[i].cwd.clone()),
             .None => .None,
         }
     })

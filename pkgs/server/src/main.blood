@@ -372,6 +372,12 @@ pub fn run_serve(args: ServeArgs) -> u8
     let socket_path: str = hub_socket_path(home)
     let speech_config: str = std.path.join(std.path.join(home, ".kinoko"), "voice.json")
     let speech_voices: str = std.path.join(std.path.join(home, ".kinoko"), "voices")
+    let host_env: str = std.text.trim(std.sys.Env.var("HOSTNAME") ?? "")
+    let host_name: str = if host_env.len() > 0u64 {
+        host_env
+    } else {
+        std.text.trim(read_text_quiet("/etc/hostname"))
+    }
     hub_configure(state, HubConfig {
         profile: "",
         sessions_dir: sessions_dir.clone(),
@@ -385,6 +391,7 @@ pub fn run_serve(args: ServeArgs) -> u8
         lan_urls: lan_urls.clone(),
         lan_fingerprint: mut_lan_fp.clone(),
         lan_host: mut_lan_host.clone(),
+        host_name,
     })
 
     let profile: str = read_text_quiet(std.path.join(std.path.join(home, ".kinoko"), "profile.json"))

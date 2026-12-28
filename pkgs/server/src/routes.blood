@@ -13,6 +13,7 @@ const R_PUBSUB_SESSIONS: u32 = 9
 const R_LAB: u32 = 10
 const R_STATUS: u32 = 11
 const R_STATIC: u32 = 12
+const R_FILE: u32 = 13
 
 struct PendingUpgrade {
     rid: u64,
@@ -47,6 +48,7 @@ pub layer HubRoutes(
         b.add(http.Method.Get, "/v1/ws", R_WS, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
         b.add(http.Method.Get, "/v1/speech", R_SPEECH_GET)?
         b.add(http.Method.Post, "/v1/speech", R_SPEECH_POST)?
+        b.add(http.Method.Get, "/v1/file", R_FILE)?
         b.add(http.Method.Get, "/ws", R_PUBSUB, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
         b.add(http.Method.Get, "/ws/sessions", R_PUBSUB_SESSIONS, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
         b.add(http.Method.Get, "/api/hub/status", R_STATUS)?
@@ -108,6 +110,10 @@ pub layer HubRoutes(
                     let res: http.Response = speech_response(method, req.body_bytes(), speech_config, speech_voices)
                     http.Outcome.Reply(res)
                 },
+            },
+            R_FILE => match auth_device(req, devices_file) {
+                .None => http.Outcome.Reply(unauthorized()),
+                .Some(_) => http.Outcome.Reply(handle_file_preview(req, state)),
             },
             R_DEVICE => match auth_device(req, devices_file) {
                 .None => http.Outcome.Reply(unauthorized()),
@@ -334,4 +340,93 @@ priv fn static_rel_path(raw: str) -> str {
         return raw[5u64..raw.len()].clone()
     }
     std.text.trim_matches(raw, "/")
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+priv fn url_decode(raw: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 43u8 {
+            out.push(32u8)
+            i += 1u64
+        } else if b == 37u8 && i + 2u64 < raw.len() {
+            match (hex_nibble(raw.byte(i + 1u64)), hex_nibble(raw.byte(i + 2u64))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push(hi * 16u8 + lo)
+                    i += 3u64
+                },
+                _ => {
+                    out.push(b)
+                    i += 1u64
+                },
+            }
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn image_mime_for(path: str) -> Option<str> {
+    let low: str = std.text.ascii_lower_str(path)
+    if low.ends_with(".png") { .Some("image/png") }
+    else if low.ends_with(".jpg") || low.ends_with(".jpeg") { .Some("image/jpeg") }
+    else if low.ends_with(".webp") { .Some("image/webp") }
+    else if low.ends_with(".gif") { .Some("image/gif") }
+    else if low.ends_with(".bmp") { .Some("image/bmp") }
+    else { .None }
+}
+
+priv fn handle_file_preview(req: http.Request, state: std.sync.Shared<std.sync.Mutex<HubState>>) -> http.Response
+    needs { std.sys.Fs } {
+    let agent: str = url_decode(query_param(req.query(), "agent"))
+    let raw_path: str = url_decode(query_param(req.query(), "path"))
+    if raw_path.len() == 0u64 {
+        return http.Response.json(400u16, err_obj("path required"))
+    }
+    let mime_opt: Option<str> = image_mime_for(raw_path.clone())
+    let .Some(mime) = mime_opt else {
+        return http.Response.json(403u16, err_obj("only image previews are served here"))
+    }
+    let resolved: str = if raw_path.starts_with("/") {
+        raw_path
+    } else if raw_path.starts_with("~/") {
+        expand_home(raw_path, hub_home(state))
+    } else {
+        match hub_agent_cwd(state, agent) {
+            .Some(cwd) if cwd.len() > 0u64 => std.path.join(cwd, raw_path),
+            _ => raw_path,
+        }
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.stat(resolved.clone())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match st_res {
+        .Ok(st) => {
+            if !(st.kind is std.sys.FileKind.File) || st.len > 10_485_760u64 {
+                return http.Response.json(413u16, err_obj("file unavailable or too large"))
+            }
+        },
+        .Err(_) => return http.Response.json(404u16, err_obj("not found")),
+    }
+    let data_res: Result<Vec<u8>, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.read(resolved)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match data_res {
+        .Ok(bytes) => http.Response.with_content_type(http.Response.bytes(200u16, move bytes), mime),
+        .Err(_) => http.Response.json(404u16, err_obj("not found")),
+    }
 }

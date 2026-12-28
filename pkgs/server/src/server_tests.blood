@@ -461,6 +461,22 @@ test "hub outbox is bounded and hub_out_since skips old entries" {
     }
 }
 
+test "hub hello carries host name and agent records declare kind/harness" {
+    provide { std.sys.Clock.Live } {
+        let state = hub_new(["kinoko"], "0.8.2")
+        hub_configure(state, HubConfig { version: "0.8.2", host_name: "omarchy" })
+        let a: std.json.Value = hub_add_terminal_agent(state, "/tmp/demo", "m", "s1", false)
+        assert (field_str(a.clone(), "kind") ?? "") == "kinoko"
+        assert (field_str(a, "harness") ?? "") == "kinoko"
+        let hello: str = hub_hello_json(state, "d1", "OnePlus")
+        assert std.text.contains(hello, "\"host\":{\"name\":\"omarchy\"}")
+        assert image_mime_for("shots/a.PNG") == .Some("image/png")
+        assert image_mime_for("/etc/passwd") is .None
+        assert url_decode("a%20b%2Fc.png") == "a b/c.png"
+        std.sync.Shared.release_mutex(move state)
+    }
+}
+
 priv fn body_len_pair(code: str) -> u64 {
     let body: str = "{\"code\":${std.json.encode<str>(code)},\"name\":\"Test Phone\"}"
     body.len()

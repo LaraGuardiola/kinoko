@@ -97,7 +97,8 @@ pub fn sanitize_message(msg: std.json.Value) -> std.json.Value {
     out.clone()
 }
 
-/// Sanitizes an AgentEvent JSON: `message_end` loses image bytes (matching server.ts).
+/// Sanitizes an AgentEvent JSON: `message_end` drops image bytes; `tool_output` keeps small
+/// thumbnails (<= 700 KB base64) inline and drops larger payloads so clients fetch via `/v1/file`.
 pub fn sanitize_event(e: std.json.Value) -> std.json.Value {
     let out: std.json.Value = e.clone()
     let kind: str = core.jsonx.object_get_str(out, "type") ?? ""
@@ -106,6 +107,25 @@ pub fn sanitize_event(e: std.json.Value) -> std.json.Value {
             .Some(msg) => {
                 let clean: std.json.Value = sanitize_message(msg)
                 out = set_field(out, "message", clean)
+            },
+            .None => (),
+        }
+    } else if kind == "tool_output" {
+        match core.jsonx.object_get(out, "images") {
+            .Some(images) => match core.jsonx.array_elems(images) {
+                .Some(list) => {
+                    let cleaned: std.json.Value = jarr()
+                    for img in list {
+                        let mime: str = core.jsonx.object_get_str(img, "mime") ?? ""
+                        let data: str = core.jsonx.object_get_str(img, "data") ?? ""
+                        let o: std.json.ObjectBuilder = jobj()
+                        o.push("mime", jstr(mime))
+                        o.push("data", jstr(if data.len() <= 700_000u64 { data } else { "" }))
+                        jpush(mut cleaned, o.finish())
+                    }
+                    out = set_field(out, "images", cleaned)
+                },
+                .None => (),
             },
             .None => (),
         }
