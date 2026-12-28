@@ -2079,9 +2079,15 @@ Deferred, for whenever a second wire format is actually needed:
     `Mono` box-drawing rendering for `console`/`terminal` code blocks, and observe-only banner in
     `ChatScreen.kt`.
 - Structured OpenCode SQLite reader (`pkgs/server/src/opencode_read.blood`): queries indexed
-  `session`/`message`/`part` tables in ~3ms via `sqlite3 -readonly -json`, enriching OpenCode
-  cards with real title/model and streaming real structured messages (reasoning + Rich Tool Cards)
-  via outbox `kind == 5` history pushes instead of raw TUI screen scraping.
+  `session`/`message`/`part` tables in ~3ms via `sqlite3 -readonly -json`, extracts clean model
+  IDs (never raw JSON), detects live busy/idle state (`running` when tool parts are active, user
+  turn pending, or assistant unfinished), enriches OpenCode cards with real title/model/state,
+  and streams real structured messages (reasoning + Rich Tool Cards) via outbox `kind == 5`.
+- TUI 1-1 Kinoko Studio (`:4200`) alignment: added per-tool colors in `pkgs/tui/src/tools.blood`
+  matching Android `ToolCard.kt` (`write`/`todo` mint, `edit` honey, `read` cyan, `bash` lavender,
+  `search` peach, failed coral), bold colored `[Capabilities]` labels (`Profile:` coral, `Context:`
+  cyan, `Skills:` mint, `Extensions:` lavender, `Integrations:` peach) in `startup_panel.blood`,
+  and true-color Studio honey in `menu.blood`/`view.blood`.
 - Persistent one-time shims (`kinoko attach <harness>`, `kinoko attach --install <harness>`,
   `kinoko attach --list`, `kinoko detach <harness> | --all`): writes executable shim under
   `~/.kinoko/shims/<harness>` and registers `~/.kinoko/shims` in `~/.bashrc`/`~/.zshrc` so future

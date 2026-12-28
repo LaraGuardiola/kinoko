@@ -4,7 +4,7 @@
 /// `copilot`, `crush`, `pi`, `aider`), plus Claude Code local JSONL transcript previews.
 namespace server
 
-const DISCOVER_INTERVAL_MS: u64 = 2500u64
+const DISCOVER_INTERVAL_MS: u64 = 1500u64
 const DISCOVER_CMD_TIMEOUT_NS: u64 = 1_500_000_000u64
 const CAPTURE_MAX_BYTES: u64 = 24_576u64
 
@@ -473,16 +473,18 @@ priv fn discover_once(state: std.sync.Shared<std.sync.Mutex<HubState>>)
         }
     }
 
-    // 3. Enrich discovered OpenCode instances with their real session title/model from opencode.db.
+    // 3. Enrich discovered OpenCode instances with their real session title, clean model & busy state.
     let oc_marks: Vec<(str, str)> = []
     for i in 0..found.len() {
         if found[i].harness == "opencode" && found[i].cwd.len() > 0u64 {
             if opencode_latest_session(home, found[i].cwd) is .Some(oc) {
                 found[i].session = oc.id.clone()
                 if oc.title.len() > 0u64 { found[i].title = cap_title(oc.title) }
-                if oc.model.len() > 0u64 { found[i].model = oc.model }
+                found[i].model = oc.model.clone()
+                found[i].state = if oc.running { "running" } else { "idle" }
                 if oc.updated > 0u64 { found[i].activity = oc.updated }
-                oc_marks.push((found[i].id.clone(), "oc:${oc.id}:${oc.updated}"))
+                let run_tag: str = if oc.running { "1" } else { "0" }
+                oc_marks.push((found[i].id.clone(), "oc:${oc.id}:${oc.updated}:${run_tag}"))
             }
         }
     }

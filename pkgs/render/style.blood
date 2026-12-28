@@ -19,6 +19,14 @@ pub const ANSI_WHITE: str = "\x1b[1;38;2;246;236;213m"
 pub const ANSI_BG_OK: str = "\x1b[48;2;22;46;42m"
 pub const ANSI_BG_ERR: str = "\x1b[48;2;52;24;38m"
 
+// Official Kinoko Studio (:4200) botanical-psychedelic accent palette (1-1 with Android APK).
+pub const ANSI_STUDIO_CORAL: str = "\x1b[38;2;255;90;95m"
+pub const ANSI_STUDIO_MINT: str = "\x1b[38;2;110;231;168m"
+pub const ANSI_STUDIO_HONEY: str = "\x1b[38;2;255;215;95m"
+pub const ANSI_STUDIO_LAVENDER: str = "\x1b[38;2;192;158;255m"
+pub const ANSI_STUDIO_CYAN: str = "\x1b[38;2;110;231;249m"
+pub const ANSI_STUDIO_PEACH: str = "\x1b[38;2;255;158;187m"
+
 // Short aliases used by the rendering modules.
 pub const RESET: str = ANSI_RESET
 pub const BOLD: str = ANSI_BOLD

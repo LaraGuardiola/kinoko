@@ -530,6 +530,14 @@ test "opencode_rows_to_messages maps user, assistant reasoning and tool parts ch
     assert (field_str(items[2], "role") ?? "") == "tool"
     assert (field_str(items[2], "toolCallId") ?? "") == "c1"
     assert (field_str(items[2], "content") ?? "") == "ok"
+
+    assert extract_opencode_model("{\"id\":\"hy4-flash\",\"providerID\":\"opencode-go\"}", "") == "hy4-flash"
+    assert extract_opencode_model("", "{\"modelID\":\"qwen3.6-35b\"}") == "qwen3.6-35b"
+    assert detect_opencode_running("{\"role\":\"user\"}", 0u64, 1_000_000u64, 1_005_000u64)
+    assert detect_opencode_running("{\"role\":\"assistant\",\"finish\":\"tool-calls\"}", 0u64, 1_000_000u64, 1_005_000u64)
+    assert detect_opencode_running("{\"role\":\"assistant\",\"time\":{\"created\":1000}}", 0u64, 1_000_000u64, 1_005_000u64)
+    assert !detect_opencode_running("{\"role\":\"assistant\",\"finish\":\"stop\",\"time\":{\"created\":1000,\"completed\":1005}}", 0u64, 1_000_000u64, 1_005_000u64)
+    assert !detect_opencode_running("{\"role\":\"user\"}", 0u64, 1_000u64, 1_000_000u64)
 }
 
 priv fn body_len_pair(code: str) -> u64 {

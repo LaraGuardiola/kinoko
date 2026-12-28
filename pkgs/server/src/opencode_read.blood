@@ -10,6 +10,7 @@ pub struct OpenCodeSession {
     pub title: str,
     pub model: str,
     pub updated: u64,
+    pub running: bool,
 }
 
 priv fn sql_quote(s: str) -> str {
@@ -31,30 +32,87 @@ priv fn run_sqlite_json(db: str, sql: str) -> Option<Vec<std.json.Value>>
     core.jsonx.array_elems(val)
 }
 
-/// Finds the newest OpenCode session matching `cwd` (exact directory first, then subtree).
+/// Extracts a clean model ID from OpenCode's `session.model` (which may be JSON `{"id":"..."}`)
+/// or from the newest message's `data` JSON (`modelID` / `model.modelID`).
+pub fn extract_opencode_model(raw_model: str, last_msg_raw: str) -> str {
+    let trimmed: str = std.text.trim(raw_model)
+    if trimmed.len() > 0u64 {
+        if trimmed.starts_with("{") {
+            if parse(trimmed.clone()) is .Some(v) {
+                let id: str = field_str(v.clone(), "id") ?? field_str(v.clone(), "modelID") ?? ""
+                if id.len() > 0u64 { return id }
+            }
+        } else {
+            return trimmed
+        }
+    }
+    if last_msg_raw.len() > 0u64 {
+        if parse(last_msg_raw) is .Some(m) {
+            let direct: str = field_str(m.clone(), "modelID") ?? ""
+            if direct.len() > 0u64 { return direct }
+            if field(m, "model") is .Some(mv) {
+                let nested: str = field_str(mv.clone(), "modelID") ?? field_str(mv, "id") ?? ""
+                if nested.len() > 0u64 { return nested }
+            }
+        }
+    }
+    ""
+}
+
+/// Determines whether an OpenCode session is actively working based on its newest message and
+/// any in-flight tool parts (ignoring stale/abandoned sessions older than 10 minutes).
+pub fn detect_opencode_running(last_msg_raw: str, active_parts: u64, updated: u64, now: u64) -> bool {
+    let fresh: bool = updated == 0u64 || now <= updated + 600_000u64
+    if !fresh { return false }
+    if active_parts > 0u64 { return true }
+    if last_msg_raw.len() == 0u64 { return false }
+    let parsed: Option<std.json.Value> = parse(last_msg_raw)
+    let .Some(m) = parsed else { return false }
+    let role: str = field_str(m.clone(), "role") ?? ""
+    if role == "user" { return true }
+    if role == "assistant" {
+        let finish: str = field_str(m.clone(), "finish") ?? ""
+        if finish == "tool-calls" { return true }
+        let completed: u64 = match field(m, "time") {
+            .Some(tv) => field_u64(tv, "completed") ?? 0u64,
+            .None => 0u64,
+        }
+        if completed == 0u64 && finish.len() == 0u64 { return true }
+    }
+    false
+}
+
+/// Finds the newest OpenCode session matching `cwd` (exact directory first, then global latest).
 pub fn opencode_latest_session(home: str, cwd: str) -> Option<OpenCodeSession>
-    needs { std.sys.Process, std.sys.Fs } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     if home.len() == 0u64 || cwd.len() == 0u64 { return .None }
     let db: str = opencode_db_path(home)
     let qcwd: str = sql_quote(cwd)
-    let sql: str = "SELECT id, directory, title, coalesce(model, '') AS model, time_updated FROM session WHERE directory = '${qcwd}' AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 1;"
+    let cols: str = "s.id, s.directory, s.title, coalesce(s.model, '') AS model, s.time_updated, coalesce((SELECT m.data FROM message m WHERE m.session_id = s.id ORDER BY m.time_created DESC, m.id DESC LIMIT 1), '') AS last_msg, (SELECT count(*) FROM part p WHERE p.session_id = s.id AND json_extract(p.data, '$.type') = 'tool' AND json_extract(p.data, '$.state.status') IN ('running', 'pending')) AS active_parts"
+    let sql: str = "SELECT ${cols} FROM session s WHERE s.directory = '${qcwd}' AND s.time_archived IS NULL ORDER BY s.time_updated DESC LIMIT 1;"
     let rows: Vec<std.json.Value> = run_sqlite_json(db.clone(), sql) ?? []
     let row_opt: Option<std.json.Value> = if rows.len() > 0u64 {
         .Some(rows[0].clone())
     } else {
-        let fallback_sql: str = "SELECT id, directory, title, coalesce(model, '') AS model, time_updated FROM session WHERE time_archived IS NULL ORDER BY time_updated DESC LIMIT 1;"
+        let fallback_sql: str = "SELECT ${cols} FROM session s WHERE s.time_archived IS NULL ORDER BY s.time_updated DESC LIMIT 1;"
         let fb: Vec<std.json.Value> = run_sqlite_json(db, fallback_sql) ?? []
         if fb.len() > 0u64 { .Some(fb[0].clone()) } else { .None }
     }
     let .Some(row) = row_opt else { return .None }
-    let id: str = field_str(row, "id") ?? ""
+    let id: str = field_str(row.clone(), "id") ?? ""
     if id.len() == 0u64 { return .None }
+    let raw_model: str = field_str(row.clone(), "model") ?? ""
+    let last_msg: str = field_str(row.clone(), "last_msg") ?? ""
+    let active_parts: u64 = field_u64(row.clone(), "active_parts") ?? 0u64
+    let updated: u64 = field_u64(row.clone(), "time_updated") ?? 0u64
+    let now: u64 = now_ms()
     .Some(OpenCodeSession {
         id,
-        directory: field_str(row, "directory") ?? cwd.clone(),
+        directory: field_str(row.clone(), "directory") ?? cwd.clone(),
         title: field_str(row, "title") ?? "",
-        model: field_str(row, "model") ?? "",
-        updated: field_u64(row, "time_updated") ?? 0u64,
+        model: extract_opencode_model(raw_model, last_msg.clone()),
+        updated,
+        running: detect_opencode_running(last_msg, active_parts, updated, now),
     })
 }
 
