@@ -555,7 +555,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         http.Client.Live,
     } {
         try {
-            run_serve(ServeArgs { argv, command, version: "0.8.1", home })?
+            run_serve(ServeArgs { argv, command, version: "0.8.2", home })?
         } catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("kinoko serve: could not start")

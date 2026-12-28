@@ -1,7 +1,7 @@
 /// Kinoko: a small, fast, hackable coding-agent harness, written in Blood.
 Package {
     name: "kinoko"
-    version: "0.8.1"
+    version: "0.8.2"
     src: "src"
     entry: "kinoko.main"
     caps: [.Clock, .Db, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]

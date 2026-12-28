@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.2
+
+Rock-solid hub connectivity, native LAN WebSockets, unique agent IDs and bounded hub memory.
+
+- Fixed duplicate agent IDs (`hub_add_app_agent` / `hub_add_terminal_agent` now use monotonic `st.next_agent` instead of `agents.len() + 1`), preventing Android Compose crashes (`Key "2" was already used`) when terminals disconnect and reconnect.
+- Fixed the TUI↔hub reconnect/flicker storm on large sessions: `src/tui_host.blood` now buffers non-blocking writes (`link_tx`/`link_flush`) across partial writes/`WouldBlock`, applies a 3 s reconnect backoff on disconnect, drains reads per tick and strips base64 image payloads from `get_messages`.
+- Bounded `HubState.outbox` (cap 2048, trim to 1024) and switched `hub_out_since` to O(1) idle checks + binary search, dropping idle `kinoko serve` usage from ~378 MB / 30% CPU to ~17 MB / ~2% CPU. Wired `__title` replies, UTF-8-safe `cap_title`/`gist` slicing, `/ws` pub/sub direct replies and writable polling in `link_conn_task`.
+- Replaced `BoundServer.run_tls` in `lan_server.blood` with a non-blocking TLS 1.3 → loopback proxy (`tls.io`), enabling native LAN WebSockets (`wss://<lan-ip>:7879/v1/ws`) without Tailscale.
+- Verification: `blood check`, `blood lint` (0 warnings), 471/471 tests; rebuilt and installed `~/.local/bin/kinoko` (`kinoko 0.8.2`).
+
 ## 0.8.1
 
 Hub-First startup, linked terminal sessions, wall-clock timestamps and UTF-8-safe edit hints.

@@ -29,7 +29,7 @@ pub struct HostConfig {
     pub loaded_extensions: Vec<str> = []
     pub context: Vec<agent.ContextFile> = []
     pub skills_entries: Vec<agent.SkillEntry> = []
-    pub version: str = "0.8.1"
+    pub version: str = "0.8.2"
     pub route: store.session.SessionRouteOptions = store.session.SessionRouteOptions {}
     pub no_model: bool = false
     pub configured: Option<core.SavedModel> = .None

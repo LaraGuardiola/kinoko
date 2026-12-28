@@ -2017,3 +2017,8 @@ Deferred, for whenever a second wire format is actually needed:
 - NOT done / assumptions: branches `fix/hub-ws-flicker-crash` (`kinoko`) and `fix/ws-stability`
   (`kinoko-android`) are ready for owner testing and not merged into `main` yet; `lan_server`
   proxy tasks are joined on hub shutdown (same pattern as `ws_supervisor`).
+
+## Release 0.8.2
+- Bumped `package.blood` (root and package manifests), `src/version.blood` and version defaults/tests to `0.8.2`; added the `## 0.8.2` CHANGELOG section covering unique agent IDs, bounded outbox, non-blocking TUI link, and native LAN TLS WebSockets.
+- Merged `fix/hub-ws-flicker-crash` and `release/v0.8.2` into `main` (`--no-ff`), tagged `v0.8.2`, pushed `main` and the tag; rebuilt and installed `~/.local/bin/kinoko` (`kinoko 0.8.2`) and restarted `kinoko serve`.
+- Verification: `blood check`, `blood lint` (0 warnings), 471/471 tests.
