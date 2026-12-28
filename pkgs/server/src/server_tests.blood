@@ -582,6 +582,31 @@ test "attached harness validation, shim parsing and listing ignore unsafe names"
     }
 }
 
+test "projects merges duplicate session directories sharing the same cwd" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base: str = "/tmp/kinoko-test-proj-${now_ms()}"
+        let work: str = "/home/enterprise/Projects/kinoko"
+        let s1: str = std.path.join(std.path.join(base.clone(), "sessions"), "hash_old")
+        let s2: str = std.path.join(std.path.join(base.clone(), "sessions"), "hash_new")
+        let _ = try { std.sys.Fs.make_dir_all(s1.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.make_dir_all(s2.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let log1: str = "{\"type\":\"session\",\"meta\":{\"id\":\"sid1\",\"cwd\":${std.json.encode<str>(work.clone())}}}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"first task\"}}\n"
+        let log2: str = "{\"type\":\"session\",\"meta\":{\"id\":\"sid2\",\"cwd\":${std.json.encode<str>(work.clone())}}}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"second task\"}}\n"
+        let _ = try { std.sys.Fs.write_atomic(std.path.join(s1.clone(), "sid1.jsonl"), log1)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.write_atomic(std.path.join(s2.clone(), "sid2.jsonl"), log2)?; true } catch { std.sys.IoError { .. } => false }
+        let list: Vec<ProjectSummary> = projects(std.path.join(base.clone(), "sessions"))
+        assert list.len() == 1u64
+        assert list[0].cwd == work
+        assert list[0].sessions.len() == 2u64
+        let _ = try { std.sys.Fs.remove(std.path.join(s1.clone(), "sid1.jsonl"))?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(std.path.join(s2.clone(), "sid2.jsonl"))?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(s1)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(s2)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(std.path.join(base.clone(), "sessions"))?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(base)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
 priv fn body_len_pair(code: str) -> u64 {
     let body: str = "{\"code\":${std.json.encode<str>(code)},\"name\":\"Test Phone\"}"
     body.len()

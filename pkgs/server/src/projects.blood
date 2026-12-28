@@ -173,7 +173,37 @@ pub fn projects(sessions_dir: str, limit: u64 = 20u64, per_project: u64 = 8u64) 
             std.sys.IoError { .. } => false,
         }
         if !exists { continue }
-        out.push(ProjectSummary { cwd: cwd.clone(), name: base_name(cwd), updated, sessions: session_list })
+        // Merge multiple session dirs pointing to the same cwd (e.g. legacy TS + Blood hashes)
+        // so clients never receive duplicate project keys.
+        let merged_idx: Option<u64> = .None
+        for idx in 0..out.len() {
+            if out[idx].cwd == cwd {
+                merged_idx = .Some(idx)
+                break
+            }
+        }
+        match merged_idx {
+            .Some(idx) => {
+                if updated > out[idx].updated { out[idx].updated = updated }
+                for s in session_list {
+                    let dup: bool = false
+                    for ex in out[idx].sessions {
+                        if ex.id == s.id { dup = true; break }
+                    }
+                    if !dup { out[idx].sessions.push(s.clone()) }
+                }
+                let sn: u64 = out[idx].sessions.len()
+                for si in 0..sn {
+                    for sj in 0..(sn - 1u64) {
+                        if out[idx].sessions[sj].updated < out[idx].sessions[sj + 1u64].updated {
+                            out[idx].sessions.swap(sj, sj + 1u64)
+                        }
+                    }
+                }
+                if out[idx].sessions.len() > per_project { out[idx].sessions.truncate(per_project) }
+            },
+            .None => out.push(ProjectSummary { cwd: cwd.clone(), name: base_name(cwd), updated, sessions: session_list }),
+        }
     }
     // Sort by updated desc.
     let m: u64 = out.len()

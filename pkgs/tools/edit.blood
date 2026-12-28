@@ -240,7 +240,15 @@ pub fn edit_tool(args: std.json.Value, ctx: core.ToolContext) -> core.ToolResult
     };
     let raw_opt: Option<Vec<std.json.Value>> = match core.jsonx.object_get(args, "edits") {
         .Some(v) => core.jsonx.array_elems(v),
-        .None => Option.None,
+        .None => {
+            let old_keys_top: Vec<str> = ["old", "old_text", "old_string", "oldText"];
+            let new_keys_top: Vec<str> = ["new", "new_text", "new_string", "newText"];
+            if value_of(args, old_keys_top) is .Some(_) || value_of(args, new_keys_top) is .Some(_) {
+                Option.Some { value: [args.clone()] }
+            } else {
+                Option.None
+            }
+        },
     };
     let raw_edits: Vec<std.json.Value> = match raw_opt {
         .Some(v) => v,
