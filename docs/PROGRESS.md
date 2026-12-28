@@ -2099,3 +2099,8 @@ Deferred, for whenever a second wire format is actually needed:
   harness right from the mobile app.
 - Verification: `blood check`, `blood lint` (0 warnings), `blood test --engine native --release`
   475/475.
+
+## release/v0.8.3 — DONE
+- Merged `feat/universal-terminals` (`--no-ff`), bumped package/CLI/server/TUI versions to `0.8.3`, added `## 0.8.3` entry to `CHANGELOG.md`, tagged `v0.8.3`, pushed `main` and `v0.8.3`.
+- Built optimized release binary with `blood build kinoko.main --release --opt z --lto full` (14 MB -> 11 MB), installed `~/.local/bin/kinoko`, restarted `kinoko serve`.
+- Verification: `blood check`, `blood lint` (0 warnings), `blood test --engine native --release` 475/475.

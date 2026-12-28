@@ -2,7 +2,7 @@
 /// side panel, approvals, streaming blocks, models/thinking/sessions/startup and host boundary.
 Package {
     name: "tui"
-    version: "0.8.2"
+    version: "0.8.3"
     src: "src"
     entry: "tui.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
