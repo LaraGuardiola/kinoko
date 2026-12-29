@@ -2124,3 +2124,13 @@ Deferred, for whenever a second wire format is actually needed:
 - Hardened `pkgs/server/src/ws.blood` (`ws_conn_task`): added server-side RFC 6455 Ping keepalive every 30s (`WS_PING_MS`), 90s dead-peer idle timeout (`WS_IDLE_TIMEOUT_MS`), and an 8 MiB stalled outbox queue cap (`WS_MAX_TX_QUEUE`) so half-open overnight mobile sockets are cleanly reaped instead of holding `max_conns` slots or bloating memory.
 - Verification: `blood check`, `blood lint` (0 warnings), `blood test --engine native --release` 478/478 passed; rebuilt and installed `~/.local/bin/kinoko`.
 - Not done: branch `fix/serve-ws-keepalive` committed and ready to merge into `main` once confirmed; `kinoko serve` left stopped post-reboot for the user to start when ready (or let us know).
+
+## feat/nemochonk-stability — DONE
+- Added `ThinkingReplay.Last` (`"thinkingReplay": "last"`) across `pkgs/core/src/types.blood`, `pkgs/sse/options.blood`, `pkgs/sse/body.blood`, and `pkgs/store/src/config.blood`: replays `reasoning_content` only on the single newest assistant message in the current turn, saving context and preventing multi-turn reasoning contamination. Enabled `"thinkingReplay": "last"` in `~/.kinoko/config.json` (keeping `contextWindow: 131072`).
+- Hardened loop guards (`pkgs/agent/src/guard.blood`, `engine.blood`):
+  - `RepeatGuard`: detects bold-word spam degeneration (`**word** **word**`, >=25% bold pairs over 60+ non-code words) on both complete lines and long streaming partial lines.
+  - `CallGuard.same_output`: catches consecutive identical non-trivial outputs (`>= 16` trimmed bytes) from the same tool even when args vary slightly (e.g. `tail -220`, `tail -230`, `tail -240`).
+- Added unit tests in `pkgs/sse/config_body_tests.blood` and `pkgs/agent/src/guard_tests.blood`.
+- Companion updates: added yellow background shell jobs badge (`agent.jobs`) to Native Blood Kinoko Studio (`feat/native-blood-ui`, commit `4796353`), tuned NemoChonk IQ2_XXS sampling (`temperature: 0.8, top_p: 0.95, min_p: 0.03`) in Amanita config, and added `~/.kinoko/skills/opencode-cli/SKILL.md`.
+- Verification: `blood check`, `blood lint` (0 warnings), `blood test --engine native --release` **481/481 passed**; rebuilt and installed `~/.local/bin/kinoko`.
+- Not done: branch `feat/nemochonk-stability` (based on `fix/serve-ws-keepalive`) committed and ready to merge once verified; running `ncx` (`:8084`), `kinoko serve`, and open Studio window were not restarted so the user's live environment wasn't interrupted.

@@ -369,3 +369,42 @@ test "replay turn keeps thinking since the last user turn and ignores kinoko nud
     assert cb_str(cb_at(msgs, 4u64), "reasoning_content") == "I was cut off; next: input/"
     assert cb_str(cb_at(msgs, 7u64), "reasoning_content") == "input/ next, then audio/"
 }
+
+test "replay last keeps only the single newest assistant thinking in the current turn" {
+    let cfg: core.Config = parse_config(r#"{"thinkingReplay":"last"}"#)?
+    assert (cfg.thinking_replay ?? "") == "last"
+    let opts: core.ProviderOptions = provider_options(cfg)
+    assert opts.thinking_replay is core.ThinkingReplay.Last
+
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move src)
+    let req = core.ProviderRequest {
+        model: "m",
+        system: "",
+        messages: [
+            core.Message { id: "1", role: core.Role.User, content: "debug ps1" },
+            core.Message {
+                id: "2",
+                role: core.Role.Assistant,
+                content: "",
+                thinking: Option.Some("step 1 thinking"),
+                tool_calls: [core.ToolCall { id: "a", name: "bash", args: std.json.Value.Null }],
+            },
+            core.Message { id: "3", role: core.Role.Tool, content: "out1", tool_call_id: Option.Some("a") },
+            core.Message {
+                id: "4",
+                role: core.Role.Assistant,
+                content: "",
+                thinking: Option.Some("step 2 thinking"),
+                tool_calls: [core.ToolCall { id: "b", name: "bash", args: std.json.Value.Null }],
+            },
+            core.Message { id: "5", role: core.Role.Tool, content: "out2", tool_call_id: Option.Some("b") },
+        ],
+        tools: [],
+        cancel: src.token(),
+    }
+    let body: std.json.Value = core.jsonx.parse(encode_body(req, opts))?
+    let msgs: std.json.Value = cb_get(body, "messages")
+    assert !(core.jsonx.object_get(cb_at(msgs, 1u64), "reasoning_content") is .Some(_))
+    assert cb_str(cb_at(msgs, 3u64), "reasoning_content") == "step 2 thinking"
+}

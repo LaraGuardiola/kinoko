@@ -10,7 +10,7 @@ priv fn valid_effort(s: str) -> bool {
 }
 
 priv fn valid_replay(s: str) -> bool {
-    s == "turn" || s == "none"
+    s == "turn" || s == "last" || s == "none"
 }
 
 priv fn number_u64(v: std.json.Value) -> Option<u64> {
@@ -135,7 +135,13 @@ pub fn parse_config(text: str) -> Result<core.Config, ConfigError> {
 
 pub fn provider_options(c: core.Config) -> core.ProviderOptions {
     let replay: core.ThinkingReplay = match c.thinking_replay {
-        .Some(mode) => if mode == "none" { core.ThinkingReplay.None } else { core.ThinkingReplay.Turn },
+        .Some(mode) => if mode == "none" {
+            core.ThinkingReplay.None
+        } else if mode == "last" {
+            core.ThinkingReplay.Last
+        } else {
+            core.ThinkingReplay.Turn
+        },
         .None => core.ThinkingReplay.Turn,
     }
     core.ProviderOptions {

@@ -4,13 +4,16 @@ namespace agent
 pub const REPEAT_LINES: u64 = 8
 pub const MIN_LINE: u64 = 24
 pub const REPEAT_RUN: u64 = 12
+pub const BOLD_MIN_WORDS: u64 = 60
+pub const BOLD_MIN_PAIRS: u64 = 30
+pub const SAME_OUT_MIN_LEN: u64 = 16
 pub const WARN_CALLS: u64 = 3
 pub const STOP_CALLS: u64 = 10
 pub const MAX_NUDGES: u64 = 3
 
 pub const NUDGE_LENGTH: str = "[kinoko] Your last reply hit the output token limit before you acted, so it was cut off. Do not restart your reasoning: continue from where it stopped and make the next tool call now. Do not draft whole files in your thinking; write large files in several smaller steps."
 pub const NUDGE_EMPTY: str = "[kinoko] Your last reply had no answer and no tool call (a tool call written inside your thinking does not run). Close your thinking, then either make the tool call or say that the task is done."
-pub const NUDGE_REPEAT: str = "[kinoko] Your last reply was cut because you kept repeating the same lines. Stop deliberating: pick one approach and make the next tool call now."
+pub const NUDGE_REPEAT: str = "[kinoko] Your last reply was cut because you kept repeating the same lines or degenerate formatting. Stop deliberating: pick one approach and make the next tool call now."
 
 pub const STOPPED_FOR_STEER: str = "ERROR: stopped: the user sent a message, read it next"
 pub const NOT_RUN_FOR_STEER: str = "ERROR: not run: the user sent a message first, read it next"
@@ -20,13 +23,47 @@ pub struct RepeatGuard {
     counts: Map<str, u64> = Map.new<str, u64>(),
     last: str = "",
     run: u64 = 0,
+    words: u64 = 0,
+    bold_stars: u64 = 0,
+    in_code: bool = false,
 }
 
 pub fn RepeatGuard.new() -> RepeatGuard {
     RepeatGuard {}
 }
 
-/// Feeds a delta; returns true when the reply is looping.
+priv fn count_line_words_and_stars(line: str) -> (u64, u64) {
+    let bytes: [u8] = line
+    let n: u64 = bytes.len()
+    let words: u64 = 0u64
+    let in_word: bool = false
+    let stars: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        let ws: bool = b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+        if !ws && !in_word {
+            words += 1u64
+            in_word = true
+        } else if ws {
+            in_word = false
+        }
+        if b == 42u8 && i + 1u64 < n && bytes[i + 1u64] == 42u8 {
+            stars += 1u64
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    (words, stars)
+}
+
+priv fn bold_spam_tripped(words: u64, stars: u64) -> bool {
+    let pairs: u64 = stars / 2u64
+    words >= BOLD_MIN_WORDS && pairs >= BOLD_MIN_PAIRS && pairs * 4u64 >= words
+}
+
+/// Feeds a delta; returns true when the reply is looping or degenerating into bold-token spam.
 pub fn RepeatGuard.push(mut g: RepeatGuard, delta: str) -> bool {
     let combined: str = "${g.partial}${delta}"
     let parts: Vec<str> = combined.split("\n")
@@ -41,6 +78,14 @@ pub fn RepeatGuard.push(mut g: RepeatGuard, delta: str) -> bool {
     for i in 0..complete {
         let line: str = parts[i].trim()
         if line.len() == 0u64 { continue }
+        if line.starts_with("```") {
+            g.in_code = !g.in_code
+        } else if !g.in_code {
+            let (lw, ls): (u64, u64) = count_line_words_and_stars(line)
+            g.words += lw
+            g.bold_stars += ls
+            if bold_spam_tripped(g.words, g.bold_stars) { return true }
+        }
         let next_run: u64 = if line == g.last { g.run + 1u64 } else { 1u64 }
         g.run = next_run
         g.last = line.clone()
@@ -50,6 +95,10 @@ pub fn RepeatGuard.push(mut g: RepeatGuard, delta: str) -> bool {
         let count: u64 = prev + 1u64
         let _ = g.counts.insert(line.clone(), count)
         if count >= REPEAT_LINES { return true }
+    }
+    if !g.in_code && g.partial.len() >= 240u64 {
+        let (pw, ps): (u64, u64) = count_line_words_and_stars(g.partial)
+        if bold_spam_tripped(g.words + pw, g.bold_stars + ps) { return true }
     }
     false
 }
@@ -63,6 +112,7 @@ pub struct FailureState {
 pub struct CallGuard {
     last: Map<str, (str, u64)> = Map.new<str, (str, u64)>(),
     failure: FailureState = FailureState {},
+    same_out: FailureState = FailureState {},
 }
 
 pub fn CallGuard.new() -> CallGuard {
@@ -102,6 +152,23 @@ pub fn CallGuard.failures(mut g: CallGuard, call: core.ToolCall, output: str) ->
         1u64
     }
     g.failure = FailureState { name: call.name.clone(), output: output.clone(), count }
+    count
+}
+
+/// Records a finished call; returns how many times in a row this tool returned the exact same
+/// non-trivial output even when arguments vary slightly (e.g. `tail -220`, `tail -230`).
+pub fn CallGuard.same_output(mut g: CallGuard, call: core.ToolCall, output: str) -> u64 {
+    let trimmed: str = output.trim()
+    if trimmed.len() < SAME_OUT_MIN_LEN {
+        g.same_out = FailureState {}
+        return 0u64
+    }
+    let count: u64 = if g.same_out.name == call.name && g.same_out.output == trimmed {
+        g.same_out.count + 1u64
+    } else {
+        1u64
+    }
+    g.same_out = FailureState { name: call.name.clone(), output: trimmed, count }
     count
 }
 
