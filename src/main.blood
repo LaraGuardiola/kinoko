@@ -456,7 +456,7 @@ priv fn run_kinoko(mut args: Vec<str>, home: str) -> u8 needs {
         let rc: u8 = provide {
             ExtHost.Live,
             ExtUiHost = ExtUiHost.Kinoko(move host_state_share(state)),
-            agent.ToolHost = ToolHost.WithJobs(std.sync.Shared.share(jobs_h)),
+            agent.ToolHost = ToolHost.WithJobs(std.sync.Shared.share(jobs_h), std.sync.Shared.share(agent_h)),
             agent.Events.None,
         } {
             let qdir: str = std.path.join(home.clone(), ".kinoko")
@@ -530,7 +530,7 @@ priv fn run_kinoko(mut args: Vec<str>, home: str) -> u8 needs {
     let rc: u8 = provide {
         ExtHost.Live,
         ExtUiHost.None,
-        agent.ToolHost = ToolHost.WithJobs(std.sync.Shared.share(jobs_h)),
+        agent.ToolHost = ToolHost.WithJobs(std.sync.Shared.share(jobs_h), std.sync.Shared.share(agent_h)),
         agent.Events.None,
         CatalogOps.Kinoko,
         CommandActions.Rpc(move rpc_state),

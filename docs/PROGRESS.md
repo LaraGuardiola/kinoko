@@ -2140,3 +2140,14 @@ Deferred, for whenever a second wire format is actually needed:
   - Added `ToolHost.WithJobs` (`src/main_support.blood`) and wired it into both `ArgsMode.Tui` and `ArgsMode.Rpc` (`src/main.blood`), routing `bash(background: true)` through `agent.jobs_start(jobs_h, ...)` instead of untracked `ktools.bash_background_try`.
   - Added a single continuous event pump in `src/rpc.blood` (`serve_stdio`) so `AgentEvent.Jobs { running }` and autonomous job-completion wake-up turns stream live to `kinoko serve`, Kinoko Studio, and the Android APK even while stdin is idle.
 - Verification: `blood check`, `blood lint` (0 warnings), `blood test --engine native --release` **481/481 passed**, rebuilt & installed `~/.local/bin/kinoko`, plus live E2E RPC test confirming `jobs: 1 -> 0` events and automatic idle wake-up on job completion.
+
+## feat/nemochonk-stability (update: instant jobs badge, non-blocking wake loop, compaction hardening) — DONE
+- Fixed delayed background-shell badge & burst-flicker in RPC mode:
+  - `ToolHost.WithJobs` (`src/main_support.blood`, `src/main.blood`) now calls `agent.jobs_sync_count(agent_h, jobs)` right after `agent.jobs_start`, emitting `AgentEvent.Jobs { running }` immediately (<1 ms) instead of waiting for the next poll tick.
+  - Added `agent.jobs_sync_count` and non-blocking `agent.jobs_poll_and_deliver` (`pkgs/agent/src/jobs.blood`) and refactored `root_jobs_loop` (`src/main_support.blood`) to run idle wake-up prompts in a dedicated forked worker task (`root_jobs_wake_worker`), coalescing simultaneous job exits into a single prompt and never blocking the 250ms job-polling loop during long agent runs.
+- Hardened compaction (`pkgs/agent/src/compact.blood`, `pkgs/store/src/session.blood`) to stop repeated 125k-token compaction loops and runaway summaries:
+  - Cleared `thinking = .None` on compacted tail messages in both `apply_edits_none` and `clean_tail_message` so stale multi-turn reasoning blobs are never carried past compaction.
+  - Capped compaction summary `max_output_tokens` to `SUMMARY_MAX_TOKENS` (3,072) and enforced `SUMMARY_MAX_CHARS` (16,000) in the stream callback, preventing 79–107 KB runaway summaries.
+  - Capped kept tail length to `MAX_TAIL_MESSAGES` (32) alongside `TAIL_TOKENS` (20,000) in `split_index` so compaction always shrinks context cleanly instead of advancing by 2 messages per turn.
+- Companion Native Blood Kinoko Studio (`feat/native-blood-ui`): made both header `N shells` and sidebar `N sh` pills clickable with an Amanita **Background Shells** inspector panel (live `/jobs` list, clickable shell log viewer showing last 300 lines, Refresh, and Stop action).
+- Verification: `blood check`, `blood lint` (0 warnings), `blood test --engine native --release` **483/483 passed**; rebuilt & installed `~/.local/bin/kinoko`.

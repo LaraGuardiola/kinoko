@@ -4,6 +4,9 @@ namespace agent
 
 pub const RESERVE: u64 = 16_384
 pub const TAIL_TOKENS: u64 = 20_000
+pub const MAX_TAIL_MESSAGES: u64 = 32
+pub const SUMMARY_MAX_TOKENS: u64 = 3_072
+pub const SUMMARY_MAX_CHARS: u64 = 16_000
 pub const SUMMARY_HEADING: str = "<compacted_summary>"
 pub const IMAGE_TOKENS: u64 = 1_600
 
@@ -92,6 +95,7 @@ pub fn is_context_overflow(message: str) -> bool {
 priv fn split_index(messages: Vec<core.Message>, tail_tokens: u64) -> Option<u64> {
     if messages.len() < 2u64 { return .None }
     let used: u64 = 0u64
+    let kept: u64 = 0u64
     let index: u64 = messages.len()
     while index > 0u64 {
         let m: core.Message = match messages.get_cloned(index - 1u64) {
@@ -99,8 +103,9 @@ priv fn split_index(messages: Vec<core.Message>, tail_tokens: u64) -> Option<u64
             .None => break,
         }
         let next: u64 = used + message_tokens(m)
-        if index < messages.len() && next > tail_tokens { break }
+        if index < messages.len() && (next > tail_tokens || kept >= MAX_TAIL_MESSAGES) { break }
         used = next
+        kept += 1u64
         index -= 1u64
     }
     if index == 0u64 { return .None }
@@ -117,6 +122,7 @@ priv fn split_index(messages: Vec<core.Message>, tail_tokens: u64) -> Option<u64
 priv fn apply_edits_none(m: core.Message) -> core.Message {
     let out: core.Message = m.clone()
     out.replay = .None
+    out.thinking = .None
     out.usage = .None
     out
 }
@@ -196,10 +202,17 @@ pub fn compact_history(
         budget: .None,
         cancel: opts.cancel,
     }
+    let compact_provider: core.ProviderOptions = opts.provider_options.clone()
+    let cap_tokens: u64 = match compact_provider.max_output_tokens {
+        .Some(n) => if n > 0u64 && n < SUMMARY_MAX_TOKENS { n } else { SUMMARY_MAX_TOKENS },
+        .None => SUMMARY_MAX_TOKENS,
+    }
+    compact_provider.max_output_tokens = .Some(cap_tokens)
     let out: str = ""
     let failed: bool = false
     let aborted_done: bool = false
-    let _res: core.StreamResult = Provider.stream(opts.provider_options, req, |ev: core.StreamEvent| -> bool {
+    let capped: bool = false
+    let _res: core.StreamResult = Provider.stream(compact_provider, req, |ev: core.StreamEvent| -> bool {
         if std.tasks.CancelToken.is_cancelled(opts.cancel) { failed = true; return false }
         match ev {
             .Progress { done, total } => on_progress(CompactProgress {
@@ -208,6 +221,18 @@ pub fn compact_history(
                 total: .Some(total),
             }),
             .Text { delta } => {
+                if out.len() + delta.len() >= SUMMARY_MAX_CHARS {
+                    let room: u64 = if SUMMARY_MAX_CHARS > out.len() { SUMMARY_MAX_CHARS - out.len() } else { 0u64 }
+                    let cut: u64 = delta.floor_char_boundary(room)
+                    if cut > 0u64 { out.push(delta[0u64..cut]) }
+                    capped = true
+                    on_progress(CompactProgress {
+                        phase: core.CompactPhase.Writing,
+                        done: ktools.estimate_tokens(out),
+                        total: .None,
+                    })
+                    return false
+                }
                 out.push(delta)
                 on_progress(CompactProgress {
                     phase: core.CompactPhase.Writing,
@@ -216,7 +241,7 @@ pub fn compact_history(
                 })
             },
             .Error { .. } => { failed = true; return false },
-            .Done { stop, .. } => if stop is core.StopReason.Aborted { aborted_done = true; return false },
+            .Done { stop, .. } => if stop is core.StopReason.Aborted && !capped { aborted_done = true; return false },
             _ => (),
         }
         true

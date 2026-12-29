@@ -424,6 +424,48 @@ pub fn jobs_kill_all(jobs: std.sync.Shared<std.sync.Mutex<JobsState>>) needs { s
     for id in ids { let _ = jobs_kill(jobs, id) }
 }
 
+/// Syncs `st.jobs_running` with `jobs` and emits `AgentEvent.Jobs` immediately when changed.
+pub fn jobs_sync_count(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    jobs: std.sync.Shared<std.sync.Mutex<JobsState>>,
+) needs { Events, Extensions } {
+    let running: u64 = jobs_running(jobs)
+    let last: u64 = std.sync.Shared.with_mutex<AgentState, u64>(a, |mut st: AgentState| -> u64 { st.jobs_running })
+    if running != last {
+        std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| { st.jobs_running = running })
+        announce(a, core.AgentEvent.Jobs { running })
+    }
+}
+
+/// Non-blocking job poll: updates running count, steers running agents, records killed notes,
+/// and returns idle wake-up prompt bodies so callers can run `prompt()` asynchronously.
+pub fn jobs_poll_and_deliver(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    jobs: std.sync.Shared<std.sync.Mutex<JobsState>>,
+) -> Vec<str> needs {
+    Extensions,
+    Events,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let ended: Vec<Job> = jobs_poll(jobs)
+    jobs_sync_count(a, jobs)
+    let wakes: Vec<str> = Vec.new<str>()
+    for job in ended {
+        let body: str = end_note(job, jobs_tail(jobs, job.id, 15u64))
+        let state: AgentRunState = agent_state(a)
+        if state is AgentRunState.Running {
+            steer(a, body, [])
+        } else if job.state is JobState.Killed {
+            note(a, body.replace("[kinoko] ", ""))
+        } else {
+            wakes.push(body)
+        }
+    }
+    wakes
+}
+
 /// Updates an agent with the jobs count (a `jobs` event on change) and delivers end notes.
 pub fn jobs_apply(
     a: std.sync.Shared<std.sync.Mutex<AgentState>>,
@@ -440,30 +482,16 @@ pub fn jobs_apply(
     std.sys.Random,
     std.tasks.Tasks,
 } {
-    let ended: Vec<Job> = jobs_poll(jobs)
-    let running: u64 = jobs_running(jobs)
-    let last: u64 = std.sync.Shared.with_mutex<AgentState, u64>(a, |mut st: AgentState| -> u64 { st.jobs_running })
-    if running != last {
-        std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| { st.jobs_running = running })
-        announce(a, core.AgentEvent.Jobs { running })
+    let wakes: Vec<str> = jobs_poll_and_deliver(a, jobs)
+    if wakes.len() == 0u64 { return }
+    let body: str = std.text.join(wakes, "\n\n")
+    let ok: bool = try {
+        let _ = prompt(a, body, [])?
+        true
+    } catch {
+        AgentError.AlreadyRunning => false,
+        AgentError.Session { .. } => false,
+        AgentError.MissingClient => false,
     }
-    for job in ended {
-        let body: str = end_note(job, jobs_tail(jobs, job.id, 15u64))
-        let state: AgentRunState = agent_state(a)
-        if state is AgentRunState.Running {
-            steer(a, body, [])
-        } else if job.state is JobState.Killed {
-            note(a, body.replace("[kinoko] ", ""))
-        } else {
-            let ok: bool = try {
-                let _ = prompt(a, body, [])?
-                true
-            } catch {
-                AgentError.AlreadyRunning => false,
-                AgentError.Session { .. } => false,
-                AgentError.MissingClient => false,
-            }
-            if !ok { steer(a, body, []) }
-        }
-    }
+    if !ok { steer(a, body, []) }
 }

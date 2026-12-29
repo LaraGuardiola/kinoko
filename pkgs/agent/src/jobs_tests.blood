@@ -148,3 +148,37 @@ test "jobs_apply announces running count and wakes an idle agent with the end no
         assert (last_assistant(a) ?? core.Message { id: "", role: core.Role.Assistant }).content == "saw it end"
     }
 }
+
+test "jobs_sync_count and jobs_poll_and_deliver do not block on idle wake prompts" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = temp_dir("e")
+        defer {
+            let _ = try { Result<(), std.sys.IoError>.Ok(std.sys.Fs.remove_tree(dir)?) } catch {
+                std.sys.IoError { .. } => Result<(), std.sys.IoError>.Err(std.sys.IoError { path: dir.clone(), kind: std.sys.IoKind.Other { code: 0i32 } }),
+            }
+        }
+        let jobs = jobs_new(dir)
+        defer jobs_close(move jobs)
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        let _ = take_events(a)
+        let job: Job = jobs_start(jobs, "sleep 0.1; echo async_done", dir)
+        jobs_sync_count(a, jobs)
+        assert jobs_wait_ended(jobs, job.id, 5000u64)
+        let wakes: Vec<str> = jobs_poll_and_deliver(a, jobs)
+        assert FakeCtl.request_count() == 0u64
+        assert wakes.len() == 1u64
+        assert (wakes.get_cloned(0u64) ?? "").contains("async_done")
+        let events: Vec<core.AgentEvent> = take_events(a)
+        let counts: Vec<u64> = []
+        for ev in events {
+            match ev {
+                core.AgentEvent.Jobs { running } => counts.push(running),
+                _ => (),
+            }
+        }
+        assert counts.len() == 2u64
+        assert (counts.get_cloned(0u64) ?? 0u64) == 1u64
+        assert (counts.get_cloned(1u64) ?? 0u64) == 0u64
+    }
+}

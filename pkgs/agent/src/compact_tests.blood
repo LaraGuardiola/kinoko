@@ -143,6 +143,7 @@ test "compaction drops replayed thinking from the kept tail" {
             id: "a2",
             role: core.Role.Assistant,
             content: "kept",
+            thinking: .Some("long stale thinking"),
             replay: .Some(core.jsonx.bool_value(true)),
         }
         let fixed: Vec<core.Message> = [
@@ -157,8 +158,28 @@ test "compaction drops replayed thinking from the kept tail" {
         let r: core.CompactResult = result ?? core.CompactResult { view: [], summary: core.Message { id: "", role: core.Role.User }, keep_from: "" }
         let mut_kept: Option<core.Message> = .None
         for m in r.view { if m.id == "a2" { mut_kept = .Some(m.clone()) } }
-        assert mut_kept is .Some(m) && m.content == "kept" && m.replay is .None
+        assert mut_kept is .Some(m) && m.content == "kept" && m.replay is .None && m.thinking is .None
         let _ = mut_msgs
+    }
+}
+
+test "compaction caps kept tail message count and runaway summary length" {
+    provide { Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let many: Vec<core.Message> = []
+        for i in 0u64..50u64 {
+            many.push(core.Message { id: "m${i}", role: core.Role.User, content: "tiny ${i}" })
+        }
+        let giant: str = rep(SUMMARY_MAX_CHARS + 5_000u64, "z")
+        FakeCtl.script([answer_turn(giant)])
+        let result: Option<core.CompactResult> = compact_history(many, base_opts(move src.token(), .Some(TAIL_TOKENS)), |p: CompactProgress| -> () { let _ = p })
+        assert result is .Some(_)
+        let r: core.CompactResult = result ?? core.CompactResult { view: [], summary: core.Message { id: "", role: core.Role.User }, keep_from: "" }
+        // 1 summary + at most MAX_TAIL_MESSAGES kept messages
+        assert r.view.len() <= MAX_TAIL_MESSAGES + 1u64
+        let head: core.Message = r.view.get_cloned(0u64) ?? core.Message { id: "", role: core.Role.User }
+        assert head.content.len() <= SUMMARY_MAX_CHARS + 64u64
     }
 }
 
