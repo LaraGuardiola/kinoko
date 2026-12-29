@@ -2119,3 +2119,8 @@ Deferred, for whenever a second wire format is actually needed:
 - Accurate per-turn model & speed usage tracking (`pkgs/core/src/types.blood`, `protocol.blood`, `pkgs/sse/parse.blood`, `pkgs/agent/src/engine.blood`, `src/omarchy.blood`): extended `Usage` with optional `model`, `tok_per_sec`, `prompt_per_sec`, and `duration_ms`; captured backend-reported `model` and `timings` (`predicted_per_second`, `prompt_per_second`, `prompt_ms`, `predicted_ms`) in `StreamParser`, stamped real per-turn model & elapsed speed in `engine.blood`, made `omarchy.blood` prefer per-turn `usage.model` and dynamic `tierLabel` instead of hardcoded `"Local · Qwen4 35B"`.
 - Verification: `blood check`, `blood lint` (0 warnings), `blood test --engine native --release` 478/478; rebuilt and installed `~/.local/bin/kinoko` (`--release`); restarted `kinoko serve`.
 - Not done: branch `fix/harness-close-and-usage-model` committed and ready to merge to `main` once confirmed.
+
+## fix/serve-ws-keepalive — DONE
+- Hardened `pkgs/server/src/ws.blood` (`ws_conn_task`): added server-side RFC 6455 Ping keepalive every 30s (`WS_PING_MS`), 90s dead-peer idle timeout (`WS_IDLE_TIMEOUT_MS`), and an 8 MiB stalled outbox queue cap (`WS_MAX_TX_QUEUE`) so half-open overnight mobile sockets are cleanly reaped instead of holding `max_conns` slots or bloating memory.
+- Verification: `blood check`, `blood lint` (0 warnings), `blood test --engine native --release` 478/478 passed; rebuilt and installed `~/.local/bin/kinoko`.
+- Not done: branch `fix/serve-ws-keepalive` committed and ready to merge into `main` once confirmed; `kinoko serve` left stopped post-reboot for the user to start when ready (or let us know).

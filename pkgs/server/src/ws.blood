@@ -4,6 +4,9 @@ namespace server
 
 const WS_POLL_TOKEN: u64 = 1u64
 const WS_MAX_FRAME: u64 = 32u64 * 1024u64 * 1024u64
+const WS_MAX_TX_QUEUE: u64 = 8u64 * 1024u64 * 1024u64
+const WS_PING_MS: u64 = 30_000u64
+const WS_IDLE_TIMEOUT_MS: u64 = 90_000u64
 const WS_READ_CHUNK: u64 = 32_768u64
 const WS_POLL_NS: u64 = 20_000_000u64
 
@@ -124,6 +127,8 @@ priv fn ws_conn_task(job_id: u64, move state: std.sync.Shared<std.sync.Mutex<Hub
     let device_id: str = job.device_id.clone()
     let device_name: str = job.device_name.clone()
     let events: Vec<std.sys.PollEvent> = []
+    let last_rx_ms: u64 = now_ms()
+    let last_ping_ms: u64 = last_rx_ms
 
     if is_device {
         ws_queue_text(mut tx, hub_hello_json(state, device_id, device_name))
@@ -159,6 +164,7 @@ priv fn ws_conn_task(job_id: u64, move state: std.sync.Shared<std.sync.Mutex<Hub
             match read_res {
                 .Ok(0u64) => done = true,
                 .Ok(_) => {
+                    last_rx_ms = now_ms()
                     let keep: bool = true
                     while keep {
                         match http.ws_decode_frame(rx.view_of(), WS_MAX_FRAME) {
@@ -281,6 +287,19 @@ priv fn ws_conn_task(job_id: u64, move state: std.sync.Shared<std.sync.Mutex<Hub
                 if is_device && attached.contains(m.agent.clone()) {
                     ws_queue_text(mut tx, m.json)
                 }
+            }
+        }
+
+        if !done {
+            let now: u64 = now_ms()
+            if now >= last_rx_ms + WS_IDLE_TIMEOUT_MS {
+                done = true
+            } else if now >= last_ping_ms + WS_PING_MS {
+                last_ping_ms = now
+                ws_queue_control(mut tx, http.WS_OPCODE_PING, b"hb")
+            }
+            if tx.len() > WS_MAX_TX_QUEUE {
+                done = true
             }
         }
 
