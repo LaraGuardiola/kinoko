@@ -210,6 +210,51 @@ pub layer ToolHost.WithExtensions: agent.ToolHost needs {
     }
 }
 
+/// Interactive/RPC tool host: routes `bash(background: true)` through `agent.JobsState` so jobs
+/// emit live `jobs` count events, show up in `/jobs`, and automatically wake the agent on exit.
+pub layer ToolHost.WithJobs(move jobs: std.sync.Shared<std.sync.Mutex<agent.JobsState>>): agent.ToolHost needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    ktools.TrackerStore,
+    ExtHost,
+} {
+    defer root_jobs_release(move jobs)
+    fn run(name: str, args: std.json.Value, ctx: core.ToolContext) -> core.ToolResult {
+        if name == "bash" && core.jsonx.object_get_bool(args, "background") == .Some(true) {
+            if !ctx.background {
+                return core.ToolResult { text: "ERROR: bash: background jobs only run in kinoko's interactive and rpc modes", ok: false }
+            }
+            let cmd_opt: Option<str> = match core.jsonx.object_get_str(args, "command") {
+                .Some(v) => Option.Some(v),
+                .None => core.jsonx.object_get_str(args, "cmd"),
+            }
+            let command: str = match cmd_opt {
+                .Some(v) => v,
+                .None => return core.ToolResult { text: "ERROR: bash: missing command (string)", ok: false },
+            }
+            let job: agent.Job = agent.jobs_start(jobs, command.clone(), ctx.cwd.clone())
+            if job.pid == 0u32 {
+                return core.ToolResult { text: "ERROR: bash: could not start background job", ok: false }
+            }
+            let text: str = "started background job #${job.id} (pid ${job.pid}): ${command}\nDo not wait for it: no wait, sleep, tail or polling (wait does not work on it). Do other work, or end your reply now.\nWhen it ends, kinoko sends you a message with its exit code and last lines: do what comes after it then.\nIts output: ${job.log}. To stop it: ${ktools.stop_hint(job.pid)}"
+            return core.ToolResult { text, ok: true }
+        }
+        if root_core_tool(name.clone()) { return ktools.run_tool(name, args, ctx) }
+        match ExtHost.run_tool(name.clone(), args, ctx) {
+            .Some(result) => result,
+            .None => core.ToolResult { text: "ERROR: unknown tool ${name}", ok: false },
+        }
+    }
+
+    fn read_only(name: str) -> bool {
+        if root_core_tool(name.clone()) { return name == "read" || name == "search" || name == "todo" }
+        ExtHost.tool_read_only(name)
+    }
+}
+
 pub fn root_sync_agent_tools(agent_handle: std.sync.Shared<std.sync.Mutex<agent.AgentState>>) needs { ExtHost } {
     let tools: Vec<core.ToolSpec> = Vec.with_capacity(8u64)
     for t in ktools.default_specs() { tools.push(t.clone()) }

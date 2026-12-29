@@ -2134,3 +2134,9 @@ Deferred, for whenever a second wire format is actually needed:
 - Companion updates: added yellow background shell jobs badge (`agent.jobs`) to Native Blood Kinoko Studio (`feat/native-blood-ui`, commit `4796353`), tuned NemoChonk IQ2_XXS sampling (`temperature: 0.8, top_p: 0.95, min_p: 0.03`) in Amanita config, and added `~/.kinoko/skills/opencode-cli/SKILL.md`.
 - Verification: `blood check`, `blood lint` (0 warnings), `blood test --engine native --release` **481/481 passed**; rebuilt and installed `~/.local/bin/kinoko`.
 - Not done: branch `feat/nemochonk-stability` (based on `fix/serve-ws-keepalive`) committed and ready to merge once verified; running `ncx` (`:8084`), `kinoko serve`, and open Studio window were not restarted so the user's live environment wasn't interrupted.
+
+## feat/nemochonk-stability (update: RPC/TUI background jobs + live wake-up) — DONE
+- Fixed root cause of missing background jobs badge (`jobs` count) and missing idle auto-wake in RPC & TUI modes:
+  - Added `ToolHost.WithJobs` (`src/main_support.blood`) and wired it into both `ArgsMode.Tui` and `ArgsMode.Rpc` (`src/main.blood`), routing `bash(background: true)` through `agent.jobs_start(jobs_h, ...)` instead of untracked `ktools.bash_background_try`.
+  - Added a single continuous event pump in `src/rpc.blood` (`serve_stdio`) so `AgentEvent.Jobs { running }` and autonomous job-completion wake-up turns stream live to `kinoko serve`, Kinoko Studio, and the Android APK even while stdin is idle.
+- Verification: `blood check`, `blood lint` (0 warnings), `blood test --engine native --release` **481/481 passed**, rebuilt & installed `~/.local/bin/kinoko`, plus live E2E RPC test confirming `jobs: 1 -> 0` events and automatic idle wake-up on job completion.
