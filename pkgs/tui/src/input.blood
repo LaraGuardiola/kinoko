@@ -210,6 +210,12 @@ fn App.click_block(mut a: App, x: u64, y: u64) needs { render.FenceHooks } {
     let plain: str = render.strip_ansi(row.clone())
     // column x is 1-based on screen; renderer row has leading margin
     let want: i64 = x.to_i64() - 1i64
+    // ⚙ N shell(s) click on the rule opens /jobs
+    if a.jobs_running > 0u64 && jobs_badge_hit(plain.clone(), want, a.jobs_running) {
+        a.open_jobs_page()
+        a.render()
+        return
+    }
     let hit_copy: bool = copy_mark_at(plain, want) || copy_mark_at(plain, want - 1i64) || copy_mark_at(plain, want + 1i64)
     if hit_copy {
         let below: Vec<str> = []
@@ -245,6 +251,16 @@ fn App.click_block(mut a: App, x: u64, y: u64) needs { render.FenceHooks } {
         },
         .None => (),
     }
+}
+
+fn jobs_badge_hit(plain: str, col: i64, count: u64) -> bool {
+    if col < 0i64 || count == 0u64 { return false }
+    let badge: str = "⚙ ${count} ${if count == 1u64 { "shell" } else { "shells" }}"
+    let found: Option<u64> = try { .Some(plain.find(badge.clone())?) } catch { NotFound { .. } => .None }
+    let .Some(at) = found else { return false }
+    let start: i64 = render.visible_length(plain[0u64..at].clone()).to_i64()
+    let end: i64 = start + render.visible_length(badge).to_i64()
+    col >= start - 1i64 && col <= end
 }
 
 fn copy_mark_at(plain: str, col: i64) -> bool {
@@ -1011,6 +1027,7 @@ fn App.dispatch_pick(mut a: App, page: MenuPage, item: MenuItem) {
             // key is job-<id> in list rows; parse after dash
             let id2: u64 = if item.name.starts_with("#") { std.num.parse_u64(item.name[1u64..item.name.len].clone()) ?? id } else { id }
             a.job_window_id = id2
+            a.commands.push(TuiCommand.RefreshJobs)
             a.menu.open(job_window_page(a.clone_view_for_jobs(), id2))
         },
         .AddProviderServed => {
@@ -1343,8 +1360,16 @@ fn App.open_all_session_tools_page(mut a: App) {
 }
 
 fn App.open_jobs_page(mut a: App) {
+    a.commands.push(TuiCommand.RefreshJobs)
     let page: MenuPage = job_list_page(a.job_rows.clone())
     a.menu.open(page)
+}
+
+fn job_cmd_preview(cmd: str, max_len: u64) -> str {
+    let flat: str = std.text.trim(cmd.replace("\r", " ").replace("\n", " "))
+    if flat.len() <= max_len { return flat }
+    let cut: u64 = flat.floor_char_boundary(if max_len > 1u64 { max_len - 1u64 } else { max_len })
+    "${flat[0u64..cut].clone()}…"
 }
 
 fn job_list_page(rows: Vec<JobRow>) -> MenuPage {
@@ -1352,13 +1377,22 @@ fn job_list_page(rows: Vec<JobRow>) -> MenuPage {
     page.empty = "No background jobs yet: the model starts one with bash background: true"
     page.hint = "Enter opens its window · Del twice stops it"
     page.stay = true
+    let ordered: Vec<JobRow> = []
     let i: u64 = rows.len()
     while i > 0u64 {
         i -= 1u64
-        let j: JobRow = rows[i].clone()
+        if rows[i].state == "running" { ordered.push(rows[i].clone()) }
+    }
+    let k: u64 = rows.len()
+    while k > 0u64 {
+        k -= 1u64
+        if rows[k].state != "running" { ordered.push(rows[k].clone()) }
+    }
+    for j in ordered {
         let mut_key: str = "job-"
         std.text.push_u64(mut mut_key, j.id)
-        page.items.push(MenuItem { name: "#${j.id}", description: "${j.state} · ${j.command}", key: .Some(mut_key), removable: j.state == "running", current: j.state == "running", off: false, header: false })
+        let cmd: str = job_cmd_preview(j.command, 88u64)
+        page.items.push(MenuItem { name: "#${j.id}", description: "${j.state} · ${cmd}", key: .Some(mut_key), removable: j.state == "running", current: j.state == "running", off: false, header: false })
     }
     page
 }
@@ -1375,7 +1409,11 @@ fn job_window_page(rows: Vec<JobRow>, id: u64) -> MenuPage {
             for i in start..tail.len() { mut_body.push(tail[i].clone()) }
             if mut_body.len() == 0u64 { mut_body.push("${render.ANSI_DIM}(nothing written yet)${render.ANSI_RESET}".clone()) }
             let head: str = " #${j.id} · ${j.state} "
-            let mut_out: Vec<str> = ["${render.ANSI_DIM}╭─${render.ANSI_RESET}${render.ANSI_CREAM}${head}${render.ANSI_RESET}${render.ANSI_DIM}─╮${render.ANSI_RESET}".clone()]
+            let cmd_line: str = job_cmd_preview(j.command, 84u64)
+            let mut_out: Vec<str> = [
+                "${render.ANSI_DIM}╭─${render.ANSI_RESET}${render.ANSI_CREAM}${head}${render.ANSI_RESET}${render.ANSI_DIM}─╮${render.ANSI_RESET}".clone(),
+                "${render.ANSI_DIM}│ $ ${cmd_line}${render.ANSI_RESET}".clone(),
+            ]
             for row in mut_body { mut_out.push("│ ${row} │") }
             mut_out.push("${render.ANSI_DIM}╰─${j.log}─╯${render.ANSI_RESET}".clone())
             mut_out

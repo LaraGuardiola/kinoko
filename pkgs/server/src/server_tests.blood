@@ -540,6 +540,41 @@ test "opencode_rows_to_messages maps user, assistant reasoning and tool parts ch
     assert !detect_opencode_running("{\"role\":\"user\"}", 0u64, 1_000u64, 1_000_000u64)
 }
 
+test "app-launched opencode sessions ignore older and cross-directory sqlite sessions" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        assert infer_app_session_launch_ts("kinoko-app-opencode-1798639061762:1.1") == 1798639061762u64
+        assert infer_app_session_launch_ts("kinoko-opencode-1798639061762:0.0") == 0u64
+        assert infer_app_session_launch_ts("work:0.0") == 0u64
+
+        let tmp: str = "/tmp/kinoko-test-oc-${now_ms()}"
+        let db_dir: str = std.path.join(std.path.join(std.path.join(tmp.clone(), ".local"), "share"), "opencode")
+        let db_path: str = std.path.join(db_dir.clone(), "opencode.db")
+        let _ = try { std.sys.Fs.make_dir_all(db_dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let schema: str = "CREATE TABLE session(id TEXT, directory TEXT, title TEXT, model TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER); CREATE TABLE message(id TEXT, session_id TEXT, time_created INTEGER, data TEXT); CREATE TABLE part(id TEXT, session_id TEXT, message_id TEXT, time_created INTEGER, data TEXT); INSERT INTO session VALUES('old_proj','/tmp/proj','Old session','hy4-flash',1000,2000,NULL); INSERT INTO session VALUES('other_dir','/tmp/other','Other dir','hy4-flash',9000,9500,NULL);"
+        let _ = run_quick(["sqlite3", db_path.clone(), schema])
+
+        // Fresh app session launched at t=5000 in /tmp/proj must NOT pick up old_proj (t=1000) or other_dir.
+        assert opencode_latest_session(tmp.clone(), "/tmp/proj", 3000u64) is .None
+        // A directory with no sessions must NOT fall back to /tmp/other.
+        assert opencode_latest_session(tmp.clone(), "/tmp/empty", 0u64) is .None
+        // An existing terminal session (min_created=0) in /tmp/proj still sees old_proj.
+        if opencode_latest_session(tmp.clone(), "/tmp/proj", 0u64) is .Some(s) {
+            assert s.id == "old_proj"
+        } else {
+            assert false
+        }
+        // Once the fresh app session creates a new row at t=6000, it binds to it.
+        let _ = run_quick(["sqlite3", db_path.clone(), "INSERT INTO session VALUES('new_proj','/tmp/proj','Fresh','hy4-flash',6000,6100,NULL);"])
+        if opencode_latest_session(tmp.clone(), "/tmp/proj", 3000u64) is .Some(s2) {
+            assert s2.id == "new_proj"
+        } else {
+            assert false
+        }
+
+        let _ = run_quick(["rm", "-rf", tmp])
+    }
+}
+
 test "attached harness validation, shim parsing and listing ignore unsafe names" {
     provide { std.sys.SystemFs, std.sys.Clock.Live } {
         assert is_valid_harness_name("opencode")
@@ -604,6 +639,30 @@ test "projects merges duplicate session directories sharing the same cwd" {
         let _ = try { std.sys.Fs.remove(s2)?; true } catch { std.sys.IoError { .. } => false }
         let _ = try { std.sys.Fs.remove(std.path.join(base.clone(), "sessions"))?; true } catch { std.sys.IoError { .. } => false }
         let _ = try { std.sys.Fs.remove(base)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "app-launched tmux panes have origin app, stay external, and reconcile without duplicates" {
+    provide { std.sys.Clock.Live } {
+        let raw: str = "%0\tkinoko-app-opencode-1798639061762:1.1\t100\topencode\t/tmp/proj\tOpenCode\t0\t0\n%1\tkinoko-opencode-12345:0.0\t200\topencode\t/tmp/proj\tOpenCode\t1\t0\n%2\twork:0.0\t300\tbash\t/tmp/proj\tbash\t1\t0"
+        let panes: Vec<AgentRec> = parse_tmux_panes(raw, 1000u64)
+        assert panes.len() == 3u64
+        assert panes[0].id == "tmux:%0"
+        assert panes[0].origin == "app"
+        assert is_external_agent(panes[0].clone())
+        assert tmux_session_name(panes[0].tty.clone()) == "kinoko-app-opencode-1798639061762"
+        assert panes[1].origin == "discovered"
+        assert is_external_agent(panes[1].clone())
+        assert panes[2].origin == "discovered"
+
+        let state = hub_new(["kinoko"], "0.8.3")
+        assert hub_sync_discovered(state, panes.clone())
+        assert !hub_sync_discovered(state, panes.clone())
+        let ext: Vec<AgentRec> = hub_discovered_agents(state)
+        assert ext.len() == 3u64
+        hub_remove_agent(state, "tmux:%0")
+        assert hub_discovered_agents(state).len() == 2u64
+        std.sync.Shared.release_mutex(move state)
     }
 }
 

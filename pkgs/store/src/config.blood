@@ -57,7 +57,7 @@ priv fn valid_string_key(key: str, value: str) -> bool {
     } else if key == "provider" {
         value == "openai-compat"
     } else if key == "thinkingReplay" {
-        value == "turn" || value == "none"
+        value == "turn" || value == "last" || value == "none"
     } else {
         true
     }

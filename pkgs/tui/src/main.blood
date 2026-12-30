@@ -59,6 +59,22 @@ priv fn refresh_caps(mut app: App) needs { TuiHost } {
     if fresh != "" { app.capabilities_refresh(fresh) }
 }
 
+priv fn refresh_jobs(mut app: App) needs { TuiHost } {
+    let rows: Vec<JobRow> = TuiHost.jobs()
+    let running: u64 = 0u64
+    for r in rows.clone() {
+        if r.state == "running" { running += 1u64 }
+    }
+    app.set_jobs(rows, running)
+}
+
+priv fn jobs_menu_open(app: App) -> bool {
+    match app.menu.page {
+        .Some(page) => page.action is .JobList || page.action is .JobWindow,
+        .None => false,
+    }
+}
+
 priv fn dispatch_command(mut app: App, cmd: TuiCommand, now_ms: u64, mut term: kterm.Term, fd: std.os.Fd) needs { TuiHost, std.sys.Stdio, std.sys.Tty, render.FenceHooks } fails { std.sys.IoError } {
     match cmd {
         .Prompt { text, images } => TuiHost.prompt(text, images),
@@ -163,7 +179,11 @@ priv fn dispatch_command(mut app: App, cmd: TuiCommand, now_ms: u64, mut term: k
             let res: kterm.ImageResult = TuiHost.paste_image()
             app.on_clipboard_image(res)
         },
-        .StopJob { id } => TuiHost.stop_job(id),
+        .RefreshJobs => refresh_jobs(mut app),
+        .StopJob { id } => {
+            TuiHost.stop_job(id)
+            refresh_jobs(mut app)
+        },
         .TelegramToken { token } => {
             let note: str = TuiHost.telegram_token(token)
             app.telegram_paired = true
@@ -197,6 +217,7 @@ priv fn run_loop(fd: std.os.Fd, mut term: kterm.Term, mut poller: std.sys.Poller
     let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.sys.READ_SPARE)
     let mut_next_tick: u64 = std.perf.now_ns() + TUI_TICK_NS
     let mut_next_stats: u64 = std.perf.now_ns() + 1_000_000_000u64
+    let mut_next_jobs: u64 = std.perf.now_ns() + 500_000_000u64
     while !app.quit {
         let min_wait_ns: u64 = std.perf.now_ns()
         let deadline: u64 = if mut_next_tick < mut_next_stats { mut_next_tick } else { mut_next_stats }
@@ -235,6 +256,10 @@ priv fn run_loop(fd: std.os.Fd, mut term: kterm.Term, mut poller: std.sys.Poller
                 let cmd: TuiCommand = cmds[i].clone()
                 dispatch_command(mut app, cmd, now_ms, mut term, fd)?
                 if app.quit { break }
+            }
+            if now_ns >= mut_next_jobs {
+                mut_next_jobs = now_ns + 500_000_000u64
+                if jobs_menu_open(app) { refresh_jobs(mut app) }
             }
             if now_ns >= mut_next_stats {
                 mut_next_stats = now_ns + 1_000_000_000u64
@@ -293,12 +318,13 @@ pub fn run_tui(move opts: TuiOptions) -> u8 needs { TuiHost, TuiHub, std.sys.Tty
     let model: str = opts.model.clone()
     let app: App = App.new(move opts)
     app.startup_panel_text = startup_text
-    let rc: u8 = try {
-        run_interactive(mut app, RunContext { resumed, link_hub, session_id, socket_hint, cwd, model })?
-        0u8
+    let (rc, bye): (u8, str) = try {
+        let b: str = run_interactive(mut app, RunContext { resumed, link_hub, session_id, socket_hint, cwd, model })?
+        (0u8, b)
     } catch {
-        std.sys.IoError { .. } => 1u8,
+        std.sys.IoError { .. } => (1u8, ""),
     }
+    if bye != "" { write_best(bye) }
     rc
 }
 
@@ -311,7 +337,7 @@ pub struct RunContext {
     pub model: str
 }
 
-priv fn run_interactive(mut app: App, ctx: RunContext)
+priv fn run_interactive(mut app: App, ctx: RunContext) -> str
     needs { TuiHost, TuiHub, std.sys.Tty, std.sys.Stdio, std.sys.Poll, render.FenceHooks }
     fails { std.sys.IoError }
 {
@@ -346,10 +372,9 @@ priv fn run_interactive(mut app: App, ctx: RunContext)
     defer close_poller(mut poller)
     std.sys.Poll.register(mut poller, 0i32, std.sys.Token { raw: TUI_POLL_TOKEN }, std.sys.Interest.of(.Readable))?
     run_loop(stdin, mut term, mut poller, mut app)?
-    // farewell after the screen is restored by defer; write now before stopping raw? stop is deferred.
     let bye: str = TuiHost.farewell()
-    if bye != "" { write_best(bye) }
     let _ = std.sys.Stdio.write_out(kterm.STOP_SEQUENCE)?
+    bye
 }
 
 pub fn main() -> u8 needs { TuiHost, TuiHub, std.sys.Tty, std.sys.Stdio, std.sys.Poll, std.sys.Env, render.FenceHooks } {

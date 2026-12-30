@@ -1039,7 +1039,9 @@ priv fn run_loop(
                     continue
                 }
                 let msg: core.Message = run_tool_call(a, tc, token)
-                let repeats: u64 = calls_guard.record(tc, msg.content)
+                let repeats_exact: u64 = calls_guard.record(tc, msg.content)
+                let repeats_out: u64 = calls_guard.same_output(tc, msg.content)
+                let repeats: u64 = if repeats_out > repeats_exact { repeats_out } else { repeats_exact }
                 let failures: u64 = calls_guard.failures(tc, msg.content)
                 if repeats >= WARN_CALLS {
                     let changes: bool = !ToolHost.read_only(tc.name)

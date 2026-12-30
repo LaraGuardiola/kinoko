@@ -12,6 +12,8 @@ pub struct RpcState {
     last: Option<core.RunResult> = .None,
     pending: Option<RpcPrompt> = .None,
     events_done: bool = true,
+    has_pump: bool = false,
+    pump_stop: bool = false,
     model: Option<str> = .None,
     session: Option<str> = .None,
     cwd: Option<str> = .None,
@@ -469,35 +471,50 @@ pub fn rpc_prompt_task(
         std.sync.Shared.with_mutex<RpcState, ()>(state, |mut st: RpcState| { st.active = false })
         return
     }
-    std.sync.Shared.with_mutex<RpcState, ()>(state, |mut st: RpcState| { st.events_done = false })
-    let call_res: Result<core.RunResult, agent.AgentError> = scope {
-        let pump = fork {
-            let owned_agent = std.sync.Shared.share(agent_handle)
-            let owned_state = std.sync.Shared.share(state)
-            loop {
-                let events: Vec<core.AgentEvent> = agent.take_events(owned_agent)
-                for ev in events { write_event(ev) }
-                let done: bool = std.sync.Shared.with_mutex<RpcState, bool>(owned_state, |mut st: RpcState| -> bool {
-                    st.events_done
-                })
-                if done {
-                    let rest: Vec<core.AgentEvent> = agent.take_events(owned_agent)
-                    for ev in rest { write_event(ev) }
-                    break
-                }
-                let _ = rpc_pause(1u64)
-            }
-            std.sync.Shared.release_mutex(move owned_agent)
-            std.sync.Shared.release_mutex(move owned_state)
-        }
+    let shared_pump: bool = std.sync.Shared.with_mutex<RpcState, bool>(state, |mut st: RpcState| -> bool {
+        st.events_done = false
+        st.has_pump
+    })
+    let call_res: Result<core.RunResult, agent.AgentError> = if shared_pump {
         let res: Result<core.RunResult, agent.AgentError> = try {
             Result<core.RunResult, agent.AgentError>.Ok(agent.prompt(agent_handle, job.text.clone(), job.images.clone())?)
         } catch {
             e => Result<core.RunResult, agent.AgentError>.Err(e),
         }
         std.sync.Shared.with_mutex<RpcState, ()>(state, |mut st: RpcState| { st.events_done = true })
-        let _: () = std.tasks.Task.join_ok(move pump)
+        // Give the single serve_stdio event pump one tick to flush trailing events before replying ok.
+        let _ = rpc_pause(6u64)
         res
+    } else {
+        scope {
+            let pump = fork {
+                let owned_agent = std.sync.Shared.share(agent_handle)
+                let owned_state = std.sync.Shared.share(state)
+                loop {
+                    let events: Vec<core.AgentEvent> = agent.take_events(owned_agent)
+                    for ev in events { write_event(ev) }
+                    let done: bool = std.sync.Shared.with_mutex<RpcState, bool>(owned_state, |mut st: RpcState| -> bool {
+                        st.events_done
+                    })
+                    if done {
+                        let rest: Vec<core.AgentEvent> = agent.take_events(owned_agent)
+                        for ev in rest { write_event(ev) }
+                        break
+                    }
+                    let _ = rpc_pause(1u64)
+                }
+                std.sync.Shared.release_mutex(move owned_agent)
+                std.sync.Shared.release_mutex(move owned_state)
+            }
+            let res: Result<core.RunResult, agent.AgentError> = try {
+                Result<core.RunResult, agent.AgentError>.Ok(agent.prompt(agent_handle, job.text.clone(), job.images.clone())?)
+            } catch {
+                e => Result<core.RunResult, agent.AgentError>.Err(e),
+            }
+            std.sync.Shared.with_mutex<RpcState, ()>(state, |mut st: RpcState| { st.events_done = true })
+            let _: () = std.tasks.Task.join_ok(move pump)
+            res
+        }
     }
     match call_res {
         .Ok(result) => {
@@ -579,7 +596,30 @@ pub fn serve_stdio(
 } {
     let agent_h = std.sync.Shared.share(rpc.agent)
     let state_h = std.sync.Shared.share(rpc.state)
+    std.sync.Shared.with_mutex<RpcState, ()>(state_h, |mut st: RpcState| {
+        st.has_pump = true
+        st.pump_stop = false
+    })
     scope {
+        let event_pump = fork {
+            let owned_agent = std.sync.Shared.share(agent_h)
+            let owned_state = std.sync.Shared.share(state_h)
+            loop {
+                let events: Vec<core.AgentEvent> = agent.take_events(owned_agent)
+                for ev in events { write_event(ev) }
+                let stop_now: bool = std.sync.Shared.with_mutex<RpcState, bool>(owned_state, |mut st: RpcState| -> bool {
+                    st.pump_stop
+                })
+                if stop_now {
+                    let rest: Vec<core.AgentEvent> = agent.take_events(owned_agent)
+                    for ev in rest { write_event(ev) }
+                    break
+                }
+                let _ = rpc_pause(5u64)
+            }
+            std.sync.Shared.release_mutex(move owned_agent)
+            std.sync.Shared.release_mutex(move owned_state)
+        }
         let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options {
             max_line_bytes: 33_554_432u64,
             buffer_bytes: 65_536u64,
@@ -605,6 +645,8 @@ pub fn serve_stdio(
         for t in move tasks {
             std.tasks.Task.join_ok<()>(move t)
         }
+        std.sync.Shared.with_mutex<RpcState, ()>(state_h, |mut st: RpcState| { st.pump_stop = true })
+        std.tasks.Task.join_ok<()>(move event_pump)
     }
     std.sync.Shared.release_mutex(move agent_h)
     std.sync.Shared.release_mutex(move state_h)

@@ -49,6 +49,13 @@ pub fn should_replay(messages: Vec<core.Message>, index: u64, mode: core.Thinkin
     if is_newest_length { return true }
     match mode {
         core.ThinkingReplay.None => return false,
+        core.ThinkingReplay.Last => {
+            let is_newest: bool = match newest {
+                .Some(at) => at == index,
+                .None => false,
+            }
+            if !is_newest { return false }
+        },
         core.ThinkingReplay.Turn => (),
     }
     let user_at: Option<u64> = last_user_turn(messages)

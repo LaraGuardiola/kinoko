@@ -198,3 +198,135 @@ test "tui host profiles: built-ins reach TUI options with current marked" {
         assert cur == "morchella"
     }
 }
+
+test "tui host linked /jobs returns structured CommandResult and supports stop" {
+    provide {
+        ExtHost.Live,
+        ExtUiHost.None,
+        agent.Provider.Sse,
+        agent.ToolHost = ToolHost.WithExtensions,
+        agent.Events.None,
+        agent.UsageHook.None,
+        std.sys.Dns.Live,
+        http.DnsLookup,
+        std.sys.TlsRoots.Empty,
+        http.tls.Live,
+        http.Client = http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)),
+        ktools.TrackerStore.Memory,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Capture,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Poll.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let state: std.sync.Shared<std.sync.Mutex<HostState>> = host_test_state("m", false)
+        let j1_id: u64 = std.sync.Shared.with_mutex<HostState, u64>(state, |mut st: HostState| -> u64 {
+            let j1: agent.Job = agent.jobs_start(st.jobs, "sleep 30", "/tmp")
+            let _j2: agent.Job = agent.jobs_start(st.jobs, "sleep 30", "/tmp")
+            j1.id
+        })
+        let list_res: std.json.Value = std.sync.Shared.with_mutex<HostState, std.json.Value>(state, |mut st: HostState| -> std.json.Value {
+            match host_link_command(mut st, "jobs", "") {
+                .Ok(v) => v,
+                .Err(_) => .Null,
+            }
+        })
+        assert core.jsonx.object_get_str(list_res.clone(), "title") == .Some("Shells")
+        let items: Vec<std.json.Value> = core.jsonx.array_elems(core.jsonx.object_get(list_res, "items") ?? .Null) ?? []
+        assert items.len() == 2u64
+        let stop_res: std.json.Value = std.sync.Shared.with_mutex<HostState, std.json.Value>(state, |mut st: HostState| -> std.json.Value {
+            match host_link_command(mut st, "jobs", "stop #${j1_id}") {
+                .Ok(v) => v,
+                .Err(_) => .Null,
+            }
+        })
+        assert (core.jsonx.object_get_str(stop_res, "title") ?? "").starts_with("#${j1_id} · killed after")
+        let rows: Vec<tui.JobRow> = std.sync.Shared.with_mutex<HostState, Vec<tui.JobRow>>(state, |mut st: HostState| -> Vec<tui.JobRow> {
+            host_jobs_rows(st)
+        })
+        assert rows.len() == 2u64
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            host_stop_job(mut st, j1_id + 1u64)
+        })
+        let rows2: Vec<tui.JobRow> = std.sync.Shared.with_mutex<HostState, Vec<tui.JobRow>>(state, |mut st: HostState| -> Vec<tui.JobRow> {
+            host_jobs_rows(st)
+        })
+        let still_running: u64 = 0u64
+        for r in rows2 { if r.state == "running" { still_running += 1u64 } }
+        assert still_running == 0u64
+        let jobs_h = std.sync.Shared.with_mutex<HostState, std.sync.Shared<std.sync.Mutex<agent.JobsState>>>(
+            state,
+            |mut st: HostState| -> std.sync.Shared<std.sync.Mutex<agent.JobsState>> { std.sync.Shared.share(st.jobs) },
+        )
+        agent.jobs_kill_all(jobs_h)
+        std.sync.Shared.release_mutex(move jobs_h)
+        host_state_release(move state)
+    }
+}
+
+test "tui host farewell keeps session written via AgentState and prints resume hint" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Net.Live } {
+        let base: str = "/tmp/kinoko-farewell-test-${std.sync.next_unique_id()}"
+        let home: str = "${base}/home"
+        let cwd: str = "${base}/proj"
+        let _ = std.sys.Fs.make_dir_all(cwd.clone())?
+        let loc: store.session.SessionScope = store.session.SessionScope { home: home.clone(), cwd: cwd.clone(), model: "m" }
+        let sess: store.session.Session = store.session.Session.create_now(loc)?
+        let sid: str = store.session.Session.id(sess.clone())
+        let spath: str = store.session.Session.path(sess.clone())
+        let prov: core.ProviderOptions = core.ProviderOptions { base_url: "http://127.0.0.1:8080/v1", api_key: "" }
+        let a: std.sync.Shared<std.sync.Mutex<agent.AgentState>> = agent.new_agent(agent.AgentOptions {
+            model: "m",
+            provider: prov,
+            cwd: cwd.clone(),
+            session: .Some(sess.clone()),
+        })
+        let j: std.sync.Shared<std.sync.Mutex<agent.JobsState>> = agent.jobs_new("${base}/jobs")
+        // HostState holds a stale initial clone (empty log), matching real main.blood startup.
+        let cfg: HostConfig = HostConfig {
+            agent: move a,
+            jobs: move j,
+            session: .Some(sess.clone()),
+            cwd: cwd.clone(),
+            home: home.clone(),
+            model: "m",
+            endpoint: "http://127.0.0.1:8080/v1",
+            context_window: 4096u64,
+        }
+        let state: std.sync.Shared<std.sync.Mutex<HostState>> = host_state_new(move cfg)
+        // Simulate a prompt appending a message through AgentState.session (leaving HostState.session stale).
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            std.sync.Shared.with_mutex<agent.AgentState, ()>(st.agent, |mut ast: agent.AgentState| {
+                let live_opt: Option<store.session.Session> = std.mem.take(mut ast.session)
+                if live_opt is .Some(live) {
+                    let msg: core.Message = core.Message { id: "u1", role: core.Role.User, content: "hello" }
+                    let _ = try { store.session.Session.append(mut live, msg.clone(), .Some(1i64))?; true } catch {
+                        std.sys.IoError { .. } => false,
+                        store.session.SessionError.BadId { .. }
+                            | store.session.SessionError.BadMessage { .. }
+                            | store.session.SessionError.NotASession { .. }
+                            | store.session.SessionError.SessionNotFound { .. }
+                            | store.session.SessionError.MissingMessage { .. }
+                            | store.session.SessionError.AlreadyExists { .. }
+                            | store.session.SessionError.DbUnavailable { .. } => false,
+                    }
+                    ast.messages.push(msg)
+                    ast.session = .Some(live)
+                }
+            })
+        })
+        let bye: str = std.sync.Shared.with_mutex<HostState, str>(state, |mut st: HostState| -> str {
+            host_farewell_impl(mut st)
+        })
+        host_state_release(move state)
+        assert bye.contains("kinoko --session ${sid}")
+        assert std.sys.Fs.exists(spath.clone())?
+        assert store.session.latest_session(home.clone(), cwd.clone()) == .Some(spath)
+        let _ = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}

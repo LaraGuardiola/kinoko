@@ -478,7 +478,7 @@ priv fn handle_hub_send(req: http.Request, state: std.sync.Shared<std.sync.Mutex
     if rec.state == "exited" {
         return http.Response.json(409u16, err_obj("agent ${to} has exited"))
     }
-    if rec.origin == "discovered" {
+    if is_external_agent(rec.clone()) {
         if !rec.interactive || rec.kind != "tmux" {
             return http.Response.json(400u16, err_obj("agent ${to} (${rec.harness}) is observe-only: launch with `kinoko attach ${rec.harness}` or tmux"))
         }

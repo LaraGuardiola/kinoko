@@ -270,8 +270,10 @@ test "empty sessions delete themselves and non-empty ones do not" (seed: u64) {
         assert store.session.Session.delete_if_empty(mut s)?
         assert !std.sys.Fs.exists(s.path)?
         let s2: store.session.Session = store.session.Session.create(mk_scope("/home", "/proj", "m"), "nonempty", 2)?
+        let stale: store.session.Session = s2.clone()
         let _ = store.session.Session.append(mut s2, msg("u", core.Role.User, "hi"), .None)?
         assert !store.session.Session.delete_if_empty(mut s2)?
+        assert !store.session.Session.delete_if_empty(mut stale)?
         assert std.sys.Fs.exists(s2.path)?
         let disk: store.session.Session = store.session.Session.create(mk_scope("/home", "/proj", "m"), "nested", 3)?
         let _ = store.session.Session.delete_if_empty_sync(mut disk)?

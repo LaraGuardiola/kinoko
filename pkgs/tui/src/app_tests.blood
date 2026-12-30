@@ -60,6 +60,7 @@ fn cmd_kind(cmd: TuiCommand) -> str {
         .RunExtensionCommand { .. } => "run_extension",
         .SaveHistory { .. } => "save_history",
         .PasteImage => "paste_image",
+        .RefreshJobs => "refresh_jobs",
         .StopJob { .. } => "stop_job",
         .TelegramToken { .. } => "telegram_token",
         .TelegramToggle { .. } => "telegram_toggle",
@@ -792,6 +793,32 @@ test "backends stats, extension status, place, model switch and route actions" {
         b.handle_key(kterm.Key { name: .Mouse, mouse: .Some(kterm.KeyMouse { x: 4u64, y: hit_row, button: 0u64, press: true, wheel: .None, r#move: false }) })
         let folded: str = drain(mut b)
         assert plain(folded).contains("more lines (click to expand)")
+        // click on ⚙ 1 shell badge in the live rule opens /jobs and requests a host refresh
+        b.on_event(core.AgentEvent.Jobs { running: 1u64 })
+        let _ = b.take_commands()
+        let _ = drain(mut b)
+        let badge_row: u64 = 0u64
+        let badge_col: u64 = 0u64
+        for y in 1u64..20u64 {
+            match b.renderer.row_at(y) {
+                .Some(row) => {
+                    let p: str = plain(row)
+                    if p.contains("⚙ 1 shell") {
+                        badge_row = y
+                        let at: u64 = p.find("⚙ 1 shell") ?? 0u64
+                        badge_col = render.visible_length(p[0u64..at].clone()) + 2u64
+                    }
+                },
+                .None => (),
+            }
+        }
+        assert badge_row > 0u64 && badge_col > 0u64
+        b.handle_key(kterm.Key { name: .Mouse, mouse: .Some(kterm.KeyMouse { x: badge_col, y: badge_row, button: 0u64, press: true, wheel: .None, r#move: false }) })
+        assert b.menu.page is .Some(pg) && pg.action is .JobList
+        assert kinds(b.take_commands()).contains("refresh_jobs")
+        b.set_jobs([JobRow { id: 4u64, command: "opencode run\nfix stall", state: "running", started_ms: 1u64, output: ["step 1"], log: "/tmp/j4.log" }], 1u64)
+        let jobs_frame: str = plain(drain(mut b))
+        assert jobs_frame.contains("#4") && jobs_frame.contains("opencode run fix stall")
     }
 }
 

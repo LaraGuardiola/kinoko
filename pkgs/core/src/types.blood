@@ -78,6 +78,7 @@ pub enum CompactPhase {
 @derive(Copy, std.Eq, std.Show)
 pub enum ThinkingReplay {
     Turn,
+    Last,
     None,
 }
 

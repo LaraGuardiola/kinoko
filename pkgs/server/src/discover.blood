@@ -93,6 +93,43 @@ priv fn infer_kinoko_session_harness(target: str) -> Option<str> {
     if is_valid_harness_name(name.clone()) && name != "kinoko" { .Some(name) } else { .None }
 }
 
+/// Extracts the launch timestamp (ms) from an app-launched tmux target `kinoko-app-<harness>-<ts>:...`.
+/// Returns 0 for terminal-attached or external sessions so they can still view existing sessions.
+pub fn infer_app_session_launch_ts(target: str) -> u64 {
+    let colon_parts: Vec<str> = std.text.split(target, ":")
+    if colon_parts.len() == 0u64 { return 0u64 }
+    let sess: str = colon_parts[0].clone()
+    if !sess.starts_with("kinoko-app-") || sess.len() <= 12u64 { return 0u64 }
+    let rest: str = sess[11..sess.len()].clone()
+    let last_dash: u64 = 0u64
+    let found_dash: bool = false
+    for i in 0..rest.len() {
+        if rest.byte(i) == 45u8 {
+            last_dash = i
+            found_dash = true
+        }
+    }
+    if !found_dash || last_dash == 0u64 || last_dash + 1u64 >= rest.len() { return 0u64 }
+    let suffix: str = rest[(last_dash + 1u64)..rest.len()].clone()
+    if !is_ascii_digits(suffix.clone()) { return 0u64 }
+    parse_u64_quiet(suffix)
+}
+
+pub fn tmux_session_name(target: str) -> str {
+    let colon_parts: Vec<str> = std.text.split(target, ":")
+    if colon_parts.len() == 0u64 { return "" }
+    std.text.trim(colon_parts[0].clone())
+}
+
+pub fn is_app_tmux_target(target: str) -> bool {
+    infer_app_session_launch_ts(target) > 0u64
+}
+
+priv fn opencode_min_created(tty: str) -> u64 {
+    let launch_ts: u64 = infer_app_session_launch_ts(tty)
+    if launch_ts > 2000u64 { launch_ts - 2000u64 } else { launch_ts }
+}
+
 priv fn is_orphaned_terminal_kinoko_session(target: str, attached: str) -> bool {
     if attached != "0" { return false }
     let colon_parts: Vec<str> = std.text.split(target, ":")
@@ -196,7 +233,7 @@ pub fn start_attached_harness(
         .Some(rec) => .Ok(rec),
         .None => .Ok(AgentRec {
             id,
-            origin: "discovered",
+            origin: "app",
             kind: "tmux",
             harness: harness.clone(),
             interactive: true,
@@ -273,9 +310,10 @@ pub fn parse_tmux_panes(raw: str, now: u64) -> Vec<AgentRec> {
         } else {
             cap_title("${target} · ${cmd}")
         }
+        let origin: str = if is_app_tmux_target(target.clone()) { "app" } else { "discovered" }
         out.push(AgentRec {
             id: "tmux:${pane_id}",
-            origin: "discovered",
+            origin,
             kind: "tmux",
             harness,
             interactive: true,
@@ -434,6 +472,29 @@ pub fn tmux_send_interrupt(pane: str) -> Result<(), str> needs { std.sys.Process
     }
 }
 
+/// Terminates an app-launched tmux session (or pane) cleanly from the hub.
+pub fn stop_tmux_agent(rec: AgentRec) -> Result<(), str> needs { std.sys.Process } {
+    let sess: str = tmux_session_name(rec.tty.clone())
+    if is_app_tmux_target(rec.tty.clone()) && sess.len() > 0u64 {
+        if run_quick(["tmux", "kill-session", "-t", sess.clone()]) is .Some(_) {
+            return .Ok(())
+        }
+        if run_quick(["tmux", "has-session", "-t", sess.clone()]) is .None {
+            return .Ok(())
+        }
+    }
+    if rec.pane.len() > 0u64 {
+        if run_quick(["tmux", "kill-pane", "-t", rec.pane.clone()]) is .Some(_) {
+            return .Ok(())
+        }
+        if run_quick(["tmux", "list-panes", "-a", "-F", "#{pane_id}"]) is .Some(panes) {
+            if !panes.contains(rec.pane.clone()) { return .Ok(()) }
+        }
+        return .Err("failed to stop tmux pane ${rec.pane}")
+    }
+    .Err("missing tmux session or pane")
+}
+
 priv fn make_terminal_msg(role: str, content: str, now: u64) -> std.json.Value {
     let o: std.json.ObjectBuilder = jobj()
     o.push("role", jstr(role))
@@ -530,10 +591,11 @@ pub fn external_history_messages(rec: AgentRec, home: str) -> std.json.Value
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let now: u64 = now_ms()
     if rec.harness == "opencode" {
+        let min_created: u64 = opencode_min_created(rec.tty.clone())
         let sid: str = if rec.session.len() > 0u64 {
             rec.session.clone()
         } else {
-            match opencode_latest_session(home.clone(), rec.cwd.clone()) {
+            match opencode_latest_session(home.clone(), rec.cwd.clone(), min_created) {
                 .Some(s) => s.id,
                 .None => "",
             }
@@ -663,7 +725,8 @@ priv fn discover_once(state: std.sync.Shared<std.sync.Mutex<HubState>>)
     let oc_marks: Vec<(str, str)> = []
     for i in 0..found.len() {
         if found[i].harness == "opencode" && found[i].cwd.len() > 0u64 {
-            if opencode_latest_session(home, found[i].cwd) is .Some(oc) {
+            let min_created: u64 = opencode_min_created(found[i].tty.clone())
+            if opencode_latest_session(home, found[i].cwd, min_created) is .Some(oc) {
                 found[i].session = oc.id.clone()
                 if oc.title.len() > 0u64 { found[i].title = cap_title(oc.title) }
                 found[i].model = oc.model.clone()
@@ -671,14 +734,19 @@ priv fn discover_once(state: std.sync.Shared<std.sync.Mutex<HubState>>)
                 if oc.updated > 0u64 { found[i].activity = oc.updated }
                 let run_tag: str = if oc.running { "1" } else { "0" }
                 oc_marks.push((found[i].id.clone(), "oc:${oc.id}:${oc.updated}:${run_tag}"))
+            } else if min_created > 0u64 {
+                // Fresh app-launched OpenCode pane: wait for its own session instead of showing raw tmux chrome.
+                found[i].title = ""
+                found[i].model = ""
             }
         }
     }
 
-    let _ = hub_sync_discovered(state, found)
+    let synced_changed: bool = hub_sync_discovered(state, found)
 
     // 4. Push live updates for attached devices (structured DB sync for OpenCode, capture-pane for plain tmux shells).
     let disc: Vec<AgentRec> = hub_discovered_agents(state)
+    let oc_updated: bool = false
     for rec in disc {
         if rec.harness == "opencode" {
             let mark: str = ""
@@ -687,6 +755,7 @@ priv fn discover_once(state: std.sync.Shared<std.sync.Mutex<HubState>>)
             }
             if mark.len() > 0u64 && hub_set_capture(state, rec.id.clone(), mark) {
                 push_external_history(state, rec, home)
+                oc_updated = true
             }
         } else if rec.kind == "tmux" && rec.pane.len() > 0u64 {
             let screen: str = capture_tmux_pane(rec.pane.clone())
@@ -697,6 +766,9 @@ priv fn discover_once(state: std.sync.Shared<std.sync.Mutex<HubState>>)
                 hub_apply_event(state, rec.id.clone(), ev.finish())
             }
         }
+    }
+    if oc_updated && !synced_changed {
+        hub_broadcast_agents(state)
     }
 }
 

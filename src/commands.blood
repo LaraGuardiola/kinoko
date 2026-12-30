@@ -287,7 +287,14 @@ priv fn sort_jobs(move jobs: Vec<agent.Job>) -> Vec<agent.Job> {
     out
 }
 
-priv fn jobs_command(jobs: std.sync.Shared<std.sync.Mutex<agent.JobsState>>, typed: str, timeout_ms: u64) -> CommandResult
+priv fn clean_job_cmd(cmd: str, max_len: u64) -> str {
+    let flat: str = std.text.trim(cmd.replace("\r", " ").replace("\n", " "))
+    if flat.len() <= max_len { return flat }
+    let cut: u64 = flat.floor_char_boundary(if max_len > 1u64 { max_len - 1u64 } else { max_len })
+    "${flat[0u64..cut].clone()}…"
+}
+
+pub fn jobs_command(jobs: std.sync.Shared<std.sync.Mutex<agent.JobsState>>, typed: str, timeout_ms: u64) -> CommandResult
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let _ = timeout_ms
     let trimmed: str = typed.trim()
@@ -315,10 +322,11 @@ priv fn jobs_command(jobs: std.sync.Shared<std.sync.Mutex<agent.JobsState>>, typ
         }
         let lines: Vec<str> = agent.jobs_tail(jobs, j.id, 300u64)
         let text: str = if lines.len() > 0u64 { std.text.join(lines, "\n") } else { "(nothing printed yet)" }
+        let preview: str = clean_job_cmd(j.command, 220u64)
         return CommandResult {
             title: .Some("#${j.id} · ${how}"),
             text: .Some(text),
-            hint: .Some("$ ${j.command}"),
+            hint: .Some("$ ${preview}"),
         }
     }
     if arg.len() > 0u64 { return text_result("no shell ${arg}") }
@@ -328,9 +336,10 @@ priv fn jobs_command(jobs: std.sync.Shared<std.sync.Mutex<agent.JobsState>>, typ
         let ended: i64 = match j.ended { .Some(e) => e, .None => now }
         let took: str = agent.elapsed(ended - j.started)
         let state_text: str = if j.state is agent.JobState.Running { "running ${took}" } else { "${job_state_name(j.state)} after ${took}" }
+        let preview: str = clean_job_cmd(j.command, 120u64)
         items.push(CommandItem {
             name: "#${j.id}",
-            description: "${j.command} · ${state_text}",
+            description: "${preview} · ${state_text}",
             current: .Some(j.state is agent.JobState.Running),
         })
     }
@@ -714,7 +723,11 @@ pub fn run_command(
         },
         "jobs" => {
             match host.jobs {
-                .Some(jobs) => return jobs_command(jobs, arg, timeout_ms),
+                .Some(jobs) => {
+                    let res: CommandResult = jobs_command(jobs, arg, timeout_ms)
+                    agent.jobs_sync_count(host.agent, jobs)
+                    return res
+                },
                 .None => (),
             }
         },

@@ -65,3 +65,37 @@ test "Guard notes match Kinoko wording" {
     assert repeat_note(3u64, true).contains("the file holds exactly this content")
     assert repeat_note(3u64, false).contains("got this exact result every time")
 }
+
+test "RepeatGuard trips on bold-word spam degeneration and ignores normal markdown" {
+    let bad: RepeatGuard = RepeatGuard.new()
+    let chunk: str = "**check** **the** **register** **value** **at** **0xbfc0** **now** **then** **run** **step** "
+    let tripped: bool = false
+    for _i in 0..8u64 {
+        if bad.push(chunk) { tripped = true }
+    }
+    assert tripped
+
+    let ok: RepeatGuard = RepeatGuard.new()
+    let normal: bool = false
+    for i in 0..10u64 {
+        let line: str = "Step ${i}: inspecting **main.rs** for the DMA transfer state and checking the next sector buffer cleanly.\n"
+        if ok.push(line) { normal = true }
+    }
+    assert !normal
+}
+
+test "CallGuard same_output catches polling loops with slightly varying args" {
+    let g: CallGuard = CallGuard.new()
+    let out: str = "Finished release profile [optimized] target(s) in 0.62s"
+    let a1: std.json.Value = core.jsonx.object()
+    let _ = core.jsonx.set_field(mut a1, "command", core.jsonx.str_value("tail -220 job.log"))
+    let a2: std.json.Value = core.jsonx.object()
+    let _ = core.jsonx.set_field(mut a2, "command", core.jsonx.str_value("tail -230 job.log"))
+    let a3: std.json.Value = core.jsonx.object()
+    let _ = core.jsonx.set_field(mut a3, "command", core.jsonx.str_value("tail -240 job.log"))
+    assert g.same_output(core.ToolCall { id: "1", name: "bash", args: a1 }, out) == 1u64
+    assert g.same_output(core.ToolCall { id: "2", name: "bash", args: a2 }, out) == 2u64
+    assert g.same_output(core.ToolCall { id: "3", name: "bash", args: a3.clone() }, out) == 3u64
+    assert g.same_output(core.ToolCall { id: "4", name: "bash", args: a3.clone() }, "different output with enough chars") == 1u64
+    assert g.same_output(core.ToolCall { id: "5", name: "bash", args: a3 }, "ok") == 0u64
+}

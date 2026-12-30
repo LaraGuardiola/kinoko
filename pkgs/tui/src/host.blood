@@ -67,6 +67,7 @@ pub service TuiHost default TuiHost.Noop {
     fn copy(text: str);
     fn update_place() -> str;
     fn side_changes() -> Option<TreeState>;
+    fn jobs() -> Vec<JobRow>;
     fn stop_job(id: u64);
     fn extension_key(key: str);
     fn extension_interrupt();
@@ -122,6 +123,7 @@ pub layer TuiHost.Noop: TuiHost {
     fn copy(text: str) { let _ = text }
     fn update_place() -> str { "" }
     fn side_changes() -> Option<TreeState> { .None }
+    fn jobs() -> Vec<JobRow> { [] }
     fn stop_job(id: u64) { let _ = id }
     fn extension_key(key: str) { let _ = key }
     fn extension_interrupt() {}

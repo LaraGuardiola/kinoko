@@ -381,6 +381,13 @@ priv fn link_conn_task(link_id: u64, move state: std.sync.Shared<std.sync.Mutex<
                                 )
                                 agent_id = field_str(info, "id") ?? ""
                                 linked = agent_id.len() > 0u64
+                                let hello_jobs: u64 = field_u64(hello, "jobs") ?? 0u64
+                                if linked && hello_jobs > 0u64 {
+                                    let jev: std.json.ObjectBuilder = jobj()
+                                    jev.push("type", jstr("jobs"))
+                                    jev.push("running", ju64(hello_jobs))
+                                    hub_apply_event(state, agent_id.clone(), jev.finish())
+                                }
                                 let q: str = "{\"type\":\"get_messages\",\"id\":\"__title\"}\n"
                                 tx.push_str(q)
                             } else {

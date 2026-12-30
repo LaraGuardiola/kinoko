@@ -210,6 +210,57 @@ pub layer ToolHost.WithExtensions: agent.ToolHost needs {
     }
 }
 
+/// Interactive/RPC tool host: routes `bash(background: true)` through `agent.JobsState` so jobs
+/// emit live `jobs` count events immediately, show up in `/jobs`, and wake the agent on exit.
+pub layer ToolHost.WithJobs(
+    move jobs: std.sync.Shared<std.sync.Mutex<agent.JobsState>>,
+    move agent_h: std.sync.Shared<std.sync.Mutex<agent.AgentState>>,
+): agent.ToolHost needs {
+    agent.Events,
+    agent.Extensions,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    ktools.TrackerStore,
+    ExtHost,
+} {
+    defer root_jobs_agent_release(move jobs, move agent_h)
+    fn run(name: str, args: std.json.Value, ctx: core.ToolContext) -> core.ToolResult {
+        if name == "bash" && core.jsonx.object_get_bool(args, "background") == .Some(true) {
+            if !ctx.background {
+                return core.ToolResult { text: "ERROR: bash: background jobs only run in kinoko's interactive and rpc modes", ok: false }
+            }
+            let cmd_opt: Option<str> = match core.jsonx.object_get_str(args, "command") {
+                .Some(v) => Option.Some(v),
+                .None => core.jsonx.object_get_str(args, "cmd"),
+            }
+            let command: str = match cmd_opt {
+                .Some(v) => v,
+                .None => return core.ToolResult { text: "ERROR: bash: missing command (string)", ok: false },
+            }
+            let job: agent.Job = agent.jobs_start(jobs, command.clone(), ctx.cwd.clone())
+            if job.pid == 0u32 {
+                return core.ToolResult { text: "ERROR: bash: could not start background job", ok: false }
+            }
+            agent.jobs_sync_count(agent_h, jobs)
+            let text: str = "started background job #${job.id} (pid ${job.pid}): ${command}\nDo not wait for it: no wait, sleep, tail or polling (wait does not work on it). Do other work, or end your reply now.\nWhen it ends, kinoko sends you a message with its exit code and last lines: do what comes after it then.\nIts output: ${job.log}. To stop it: ${ktools.stop_hint(job.pid)}"
+            return core.ToolResult { text, ok: true }
+        }
+        if root_core_tool(name.clone()) { return ktools.run_tool(name, args, ctx) }
+        match ExtHost.run_tool(name.clone(), args, ctx) {
+            .Some(result) => result,
+            .None => core.ToolResult { text: "ERROR: unknown tool ${name}", ok: false },
+        }
+    }
+
+    fn read_only(name: str) -> bool {
+        if root_core_tool(name.clone()) { return name == "read" || name == "search" || name == "todo" }
+        ExtHost.tool_read_only(name)
+    }
+}
+
 pub fn root_sync_agent_tools(agent_handle: std.sync.Shared<std.sync.Mutex<agent.AgentState>>) needs { ExtHost } {
     let tools: Vec<core.ToolSpec> = Vec.with_capacity(8u64)
     for t in ktools.default_specs() { tools.push(t.clone()) }
@@ -261,6 +312,14 @@ priv fn root_agent_release(move a: std.sync.Shared<std.sync.Mutex<agent.AgentSta
 
 priv fn root_jobs_release(move j: std.sync.Shared<std.sync.Mutex<agent.JobsState>>) {
     std.sync.Shared.release_mutex(move j)
+}
+
+priv fn root_jobs_agent_release(
+    move j: std.sync.Shared<std.sync.Mutex<agent.JobsState>>,
+    move a: std.sync.Shared<std.sync.Mutex<agent.AgentState>>,
+) {
+    std.sync.Shared.release_mutex(move j)
+    std.sync.Shared.release_mutex(move a)
 }
 
 priv fn root_signal_release(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
@@ -358,7 +417,53 @@ pub fn root_watch_signals_int(
     root_stop_release(move stop)
 }
 
-/// Polls background jobs for RPC mode (TUI polls inside TuiHost.poll_events).
+priv fn root_wake_release(move q: std.sync.Shared<std.sync.Mutex<Vec<str>>>) {
+    std.sync.Shared.release_mutex(move q)
+}
+
+priv fn root_jobs_wake_worker(
+    move agent_h: std.sync.Shared<std.sync.Mutex<agent.AgentState>>,
+    move wake_q: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    move stop: std.sync.Shared<std.sync.Mutex<u64>>,
+) needs {
+    agent.Provider,
+    agent.ToolHost,
+    agent.Extensions,
+    agent.Events,
+    agent.UsageHook,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    while true {
+        if root_stop_get(stop) != 0u64 { break }
+        let batch: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(wake_q, |mut q: Vec<str>| -> Vec<str> {
+            std.mem.take(mut q)
+        })
+        if batch.len() > 0u64 {
+            let body: str = std.text.join(batch, "\n\n")
+            let ok: bool = try {
+                let _ = agent.prompt(agent_h, body.clone(), [])?
+                true
+            } catch {
+                agent.AgentError.AlreadyRunning => false,
+                agent.AgentError.Session { .. } => false,
+                agent.AgentError.MissingClient => false,
+            }
+            if !ok { agent.steer(agent_h, body, []) }
+            continue
+        }
+        let _ = try { std.tasks.sleep(std.time.millis(50i64))?; true } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+    }
+    root_agent_release(move agent_h)
+    root_wake_release(move wake_q)
+    root_stop_release(move stop)
+}
+
+/// Polls background jobs for RPC mode without ever blocking on wake-up turns.
 pub fn root_jobs_loop(
     move agent_h: std.sync.Shared<std.sync.Mutex<agent.AgentState>>,
     move jobs_h: std.sync.Shared<std.sync.Mutex<agent.JobsState>>,
@@ -375,14 +480,30 @@ pub fn root_jobs_loop(
     std.sys.Random,
     std.tasks.Tasks,
 } {
-    let done: bool = false
-    while !done {
-        if root_stop_get(stop) != 0u64 { break }
-        agent.jobs_apply(agent_h, jobs_h)
-        let _ = try { std.tasks.sleep(std.time.millis(250i64))?; true } catch {
-            std.tasks.Cancelled { .. } => false,
+    let wake_q: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    scope {
+        let wake_task = fork {
+            let ah = std.sync.Shared.share(agent_h)
+            let wq = std.sync.Shared.share(wake_q)
+            let sp = std.sync.Shared.share(stop)
+            root_jobs_wake_worker(ah, wq, sp)
         }
+        let done: bool = false
+        while !done {
+            if root_stop_get(stop) != 0u64 { break }
+            let wakes: Vec<str> = agent.jobs_poll_and_deliver(agent_h, jobs_h)
+            if wakes.len() > 0u64 {
+                std.sync.Shared.with_mutex<Vec<str>, ()>(wake_q, |mut q: Vec<str>| {
+                    for w in wakes { q.push(w.clone()) }
+                })
+            }
+            let _ = try { std.tasks.sleep(std.time.millis(250i64))?; true } catch {
+                std.tasks.Cancelled { .. } => false,
+            }
+        }
+        let _: () = std.tasks.Task.join_ok(move wake_task)
     }
+    root_wake_release(move wake_q)
     root_agent_release(move agent_h)
     root_jobs_release(move jobs_h)
     root_stop_release(move stop)

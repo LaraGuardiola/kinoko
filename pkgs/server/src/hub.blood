@@ -408,6 +408,12 @@ priv fn hub_broadcast_agents_unlocked(mut st: HubState) needs { std.sys.Clock } 
     hub_pubsub_unlocked(mut st, "hub:agents", hub_agents_json(st))
 }
 
+pub fn hub_broadcast_agents(state: std.sync.Shared<std.sync.Mutex<HubState>>) needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex<HubState, ()>(state, |mut st: HubState| {
+        hub_broadcast_agents_unlocked(mut st)
+    })
+}
+
 priv fn hub_pubsub_unlocked(mut st: HubState, topic: str, event: std.json.Value) needs { std.sys.Clock } {
     let o: std.json.ObjectBuilder = jobj()
     o.push("type", jstr("event"))
@@ -470,11 +476,15 @@ pub fn hub_host_name(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> str {
     std.sync.Shared.with_mutex<HubState, str>(state, |mut st: HubState| -> str { st.cfg.host_name.clone() })
 }
 
+pub fn is_external_agent(a: AgentRec) -> bool {
+    a.origin == "discovered" || a.kind != "kinoko"
+}
+
 pub fn hub_discovered_agents(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> Vec<AgentRec> {
     std.sync.Shared.with_mutex<HubState, Vec<AgentRec>>(state, |mut st: HubState| -> Vec<AgentRec> {
         let out: Vec<AgentRec> = []
         for i in 0..st.agents.len() {
-            if st.agents[i].origin == "discovered" {
+            if is_external_agent(st.agents[i].clone()) {
                 out.push(st.agents[i].clone())
             }
         }
@@ -519,12 +529,15 @@ pub fn hub_publish_bus(state: std.sync.Shared<std.sync.Mutex<HubState>>, from: s
 
 priv fn discovered_same(a: AgentRec, b: AgentRec) -> bool {
     a.id == b.id
+        && a.origin == b.origin
         && a.kind == b.kind
         && a.harness == b.harness
         && a.interactive == b.interactive
         && a.cwd == b.cwd
         && a.project == b.project
+        && a.model == b.model
         && a.state == b.state
+        && a.session == b.session
         && a.title == b.title
         && a.pane == b.pane
         && a.tty == b.tty
@@ -539,7 +552,7 @@ pub fn hub_sync_discovered(state: std.sync.Shared<std.sync.Mutex<HubState>>, fou
         let kept: Vec<AgentRec> = []
         for i in 0..st.agents.len() {
             let a: AgentRec = st.agents[i].clone()
-            if a.origin == "discovered" {
+            if is_external_agent(a.clone()) {
                 existing.push(a)
             } else {
                 kept.push(a)
@@ -958,6 +971,14 @@ pub fn hub_apply_event(state: std.sync.Shared<std.sync.Mutex<HubState>>, agent: 
                 st.agents[i].ended = ""
                 let prompt: str = field_str(clean, "prompt") ?? ""
                 if st.agents[i].title.len() == 0u64 { st.agents[i].title = cap_title(prompt) }
+                changed = true
+            } else if st.agents[i].state != "running"
+                && (kind == "request_start" || kind == "prefill" || kind == "first_token"
+                    || kind == "thinking_delta" || kind == "message_delta" || kind == "tool_pending"
+                    || kind == "tool_start" || kind == "tool_output" || kind == "tool_end"
+                    || kind == "compacting" || kind == "compacted" || kind == "retry" || kind == "delivered") {
+                st.agents[i].state = "running"
+                st.agents[i].ended = ""
                 changed = true
             }
             let raw: str = encode(clean.clone())
