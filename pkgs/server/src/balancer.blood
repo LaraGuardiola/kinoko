@@ -31,6 +31,11 @@ pub struct GpuStats {
     pub temp_c: u64 = 0u64,
 }
 
+pub struct RamStats {
+    pub used_mb: u64 = 0u64,
+    pub total_mb: u64 = 0u64,
+}
+
 pub struct SwitchJob {
     pub conn_id: u64,
     pub req_id: str,
@@ -233,6 +238,42 @@ pub fn probe_gpu() -> GpuStats needs { std.sys.Process } {
     }
 }
 
+priv fn meminfo_line_kb(line: str) -> u64 {
+    let parts: Vec<str> = std.text.split(line, ":")
+    if parts.len() < 2u64 { return 0u64 }
+    let rhs: str = std.text.trim(parts[1].clone())
+    let tokens: Vec<str> = std.text.split(rhs, " ")
+    if tokens.len() == 0u64 { return 0u64 }
+    bal_u64(tokens[0].clone())
+}
+
+pub fn parse_meminfo_mb(raw: str) -> RamStats {
+    let total_kb: u64 = 0u64
+    let avail_kb: u64 = 0u64
+    let free_kb: u64 = 0u64
+    let has_avail: bool = false
+    for line in std.text.split(raw, "\n") {
+        if std.text.starts_with(line, "MemTotal:") {
+            total_kb = meminfo_line_kb(line)
+        } else if std.text.starts_with(line, "MemAvailable:") {
+            avail_kb = meminfo_line_kb(line)
+            has_avail = true
+        } else if std.text.starts_with(line, "MemFree:") {
+            free_kb = meminfo_line_kb(line)
+        }
+    }
+    if total_kb == 0u64 { return RamStats {} }
+    let free_eff: u64 = if has_avail { avail_kb } else { free_kb }
+    let used_kb: u64 = if total_kb > free_eff { total_kb - free_eff } else { 0u64 }
+    RamStats { used_mb: used_kb / 1024u64, total_mb: total_kb / 1024u64 }
+}
+
+pub fn probe_ram() -> RamStats needs { std.sys.Fs } {
+    let raw: str = std.sys.Fs.read_text("/proc/meminfo") ?? ""
+    if raw.len() == 0u64 { return RamStats {} }
+    parse_meminfo_mb(raw)
+}
+
 priv fn count_processing_slots(slots_v: Option<std.json.Value>) -> (u64, u64) {
     let .Some(v) = slots_v else { return (0u64, 0u64) }
     let items: Vec<std.json.Value> = core.jsonx.array_elems(v) ?? []
@@ -304,6 +345,7 @@ pub fn balancer_status_json(state: std.sync.Shared<std.sync.Mutex<HubState>>) ->
     let home: str = hub_home(state)
     let defs: Vec<BackendDef> = load_backends(home)
     let gpu: GpuStats = probe_gpu()
+    let ram: RamStats = probe_ram()
     let (up85, m85, c85, s85, b85): (bool, str, u64, u64, u64) = probe_port_state(8085u64, "llm")
     let (up84, m84, c84, s84, b84): (bool, str, u64, u64, u64) = probe_port_state(8084u64, "llm")
     let (up89, m89, c89, s89, b89): (bool, str, u64, u64, u64) = probe_port_state(8189u64, "media")
@@ -353,9 +395,14 @@ pub fn balancer_status_json(state: std.sync.Shared<std.sync.Mutex<HubState>>) ->
     go.push("utilPct", ju64(gpu.util_pct))
     go.push("tempC", ju64(gpu.temp_c))
 
+    let ro: std.json.ObjectBuilder = jobj()
+    ro.push("usedMb", ju64(ram.used_mb))
+    ro.push("totalMb", ju64(ram.total_mb))
+
     let o: std.json.ObjectBuilder = jobj()
     o.push("type", jstr("backends"))
     o.push("gpu", go.finish())
+    o.push("ram", ro.finish())
     if active_id.len() > 0u64 { o.push("active", jstr(active_id)) } else { o.push("active", .Null) }
     o.push("busy", ju64(total_busy))
     if sw_busy {

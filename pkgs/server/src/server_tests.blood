@@ -677,6 +677,9 @@ test "gpu balancer matches backend profiles by port/slots/context and serializes
         assert match_backend_def(defs.clone(), 8084u64, "nemochonk-chips-abliterated-iq2_xxs", 131072u64, 1u64) == .Some("nemochonk")
         assert match_backend_def(defs.clone(), 8189u64, "qwen-image", 0u64, 1u64) == .Some("kinoko-gen")
 
+        let ram = parse_meminfo_mb("MemTotal:       32768000 kB\nMemFree:         2048000 kB\nMemAvailable:   12288000 kB\n")
+        assert ram.total_mb == 32000u64 && ram.used_mb == 20000u64
+
         let state = hub_new(["kinoko"], "0.8.3")
         assert hub_balancer_try_lock(state, "nemochonk", "draining")
         assert !hub_balancer_try_lock(state, "qwen4", "draining")

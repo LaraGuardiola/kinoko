@@ -139,8 +139,11 @@ pub fn run_engine_cli(args: Vec<str>, home: str, exe: str) -> u8
         let gname: str = jstr_field(gpu_v, "name")
         let vused: u64 = core.jsonx.object_get_u64(gpu_v, "vramUsedMb") ?? 0u64
         let vtot: u64 = core.jsonx.object_get_u64(gpu_v, "vramTotalMb") ?? 0u64
+        let ram_v: std.json.Value = core.jsonx.object_get(v, "ram") ?? std.json.Value.Null
+        let rused: u64 = core.jsonx.object_get_u64(ram_v, "usedMb") ?? 0u64
+        let rtot: u64 = core.jsonx.object_get_u64(ram_v, "totalMb") ?? 0u64
         let busy: u64 = core.jsonx.object_get_u64(v, "busy") ?? 0u64
-        root_out("GPU: ${gname} (${vused}/${vtot} MiB VRAM)  active: ${if active.len() > 0u64 { active } else { "none" }}  busy: ${busy}\n")
+        root_out("VRAM: ${vused}/${vtot} MiB (${gname})  RAM: ${rused}/${rtot} MiB  active: ${if active.len() > 0u64 { active } else { "none" }}  busy: ${busy}\n")
         let items: Vec<std.json.Value> = match core.jsonx.object_get(v, "backends") {
             .Some(arr) => core.jsonx.array_elems(arr) ?? [],
             .None => [],
