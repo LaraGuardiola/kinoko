@@ -268,3 +268,65 @@ test "tui host linked /jobs returns structured CommandResult and supports stop" 
         host_state_release(move state)
     }
 }
+
+test "tui host farewell keeps session written via AgentState and prints resume hint" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Net.Live } {
+        let base: str = "/tmp/kinoko-farewell-test-${std.sync.next_unique_id()}"
+        let home: str = "${base}/home"
+        let cwd: str = "${base}/proj"
+        let _ = std.sys.Fs.make_dir_all(cwd.clone())?
+        let loc: store.session.SessionScope = store.session.SessionScope { home: home.clone(), cwd: cwd.clone(), model: "m" }
+        let sess: store.session.Session = store.session.Session.create_now(loc)?
+        let sid: str = store.session.Session.id(sess.clone())
+        let spath: str = store.session.Session.path(sess.clone())
+        let prov: core.ProviderOptions = core.ProviderOptions { base_url: "http://127.0.0.1:8080/v1", api_key: "" }
+        let a: std.sync.Shared<std.sync.Mutex<agent.AgentState>> = agent.new_agent(agent.AgentOptions {
+            model: "m",
+            provider: prov,
+            cwd: cwd.clone(),
+            session: .Some(sess.clone()),
+        })
+        let j: std.sync.Shared<std.sync.Mutex<agent.JobsState>> = agent.jobs_new("${base}/jobs")
+        // HostState holds a stale initial clone (empty log), matching real main.blood startup.
+        let cfg: HostConfig = HostConfig {
+            agent: move a,
+            jobs: move j,
+            session: .Some(sess.clone()),
+            cwd: cwd.clone(),
+            home: home.clone(),
+            model: "m",
+            endpoint: "http://127.0.0.1:8080/v1",
+            context_window: 4096u64,
+        }
+        let state: std.sync.Shared<std.sync.Mutex<HostState>> = host_state_new(move cfg)
+        // Simulate a prompt appending a message through AgentState.session (leaving HostState.session stale).
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
+            std.sync.Shared.with_mutex<agent.AgentState, ()>(st.agent, |mut ast: agent.AgentState| {
+                let live_opt: Option<store.session.Session> = std.mem.take(mut ast.session)
+                if live_opt is .Some(live) {
+                    let msg: core.Message = core.Message { id: "u1", role: core.Role.User, content: "hello" }
+                    let _ = try { store.session.Session.append(mut live, msg.clone(), .Some(1i64))?; true } catch {
+                        std.sys.IoError { .. } => false,
+                        store.session.SessionError.BadId { .. }
+                            | store.session.SessionError.BadMessage { .. }
+                            | store.session.SessionError.NotASession { .. }
+                            | store.session.SessionError.SessionNotFound { .. }
+                            | store.session.SessionError.MissingMessage { .. }
+                            | store.session.SessionError.AlreadyExists { .. }
+                            | store.session.SessionError.DbUnavailable { .. } => false,
+                    }
+                    ast.messages.push(msg)
+                    ast.session = .Some(live)
+                }
+            })
+        })
+        let bye: str = std.sync.Shared.with_mutex<HostState, str>(state, |mut st: HostState| -> str {
+            host_farewell_impl(mut st)
+        })
+        host_state_release(move state)
+        assert bye.contains("kinoko --session ${sid}")
+        assert std.sys.Fs.exists(spath.clone())?
+        assert store.session.latest_session(home.clone(), cwd.clone()) == .Some(spath)
+        let _ = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}

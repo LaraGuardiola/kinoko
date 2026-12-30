@@ -665,7 +665,25 @@ pub fn Session.delete_if_empty(mut s: Session) -> bool needs { std.sys.Fs, std.s
             }
         },
         .Jsonl => {
-            if std.sys.Fs.exists(s.path)? { std.sys.Fs.remove(s.path)? }
+            if std.sys.Fs.exists(s.path)? {
+                // Defense-in-depth: never delete a JSONL file if messages were appended on disk via another handle.
+                let on_disk_non_empty: bool = try {
+                    let disk: Session = Session.load(s.path.clone())?
+                    !Session.is_empty(disk)
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.Malformed { .. } => true,
+                    SessionError.BadId { .. }
+                        | SessionError.BadMessage { .. }
+                        | SessionError.NotASession { .. }
+                        | SessionError.SessionNotFound { .. }
+                        | SessionError.MissingMessage { .. }
+                        | SessionError.AlreadyExists { .. }
+                        | SessionError.DbUnavailable { .. } => false,
+                }
+                if on_disk_non_empty { return false }
+                std.sys.Fs.remove(s.path)?
+            }
             let folder: str = std.path.parent(s.path) ?? "."
             let entries: Option<Vec<std.sys.DirEntry>> = try {
                 .Some(std.sys.Fs.list(folder)?)

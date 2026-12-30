@@ -148,6 +148,11 @@ pub layer CommandActions.Rpc(move state: std.sync.Shared<std.sync.Mutex<RpcActio
             if agent.agent_state(st.agent) is agent.AgentRunState.Running {
                 return Result.Err("a run is going: stop it first, then /new")
             }
+            let last_live: Option<store.session.Session> = agent.agent_session(st.agent)
+            let last_empty: bool = match last_live.clone() {
+                .Some(live) => store.session.Session.is_empty(live) && agent.agent_messages(st.agent).len() == 0u64,
+                .None => false,
+            }
             let last: Option<store.session.Session> = std.mem.take(mut st.session)
             let model: str = agent.agent_model(st.agent)
             let made: Result<store.session.Session, str> = root_session_create(st.home.clone(), st.cwd.clone(), model.clone(), st.route.clone())
@@ -178,11 +183,15 @@ pub layer CommandActions.Rpc(move state: std.sync.Shared<std.sync.Mutex<RpcActio
             std.sync.Shared.with_mutex<agent.AgentState, ()>(st.agent, |mut ast: agent.AgentState| {
                 ast.skills = fresh_skills.clone()
             })
-            match last {
+            match last_live {
                 .Some(old) => {
-                    if store.session.Session.is_empty(old) { let _ = root_session_delete_empty(old.clone()) }
+                    if last_empty { let _ = root_session_delete_empty(old.clone()) }
                     store.session.Session.close(old)
                 },
+                .None => (),
+            }
+            match last {
+                .Some(old) => store.session.Session.close(old),
                 .None => (),
             }
             st.session = .Some(new_sess)
@@ -311,8 +320,9 @@ pub layer CommandActions.Rpc(move state: std.sync.Shared<std.sync.Mutex<RpcActio
                 st.session = .Some(sess)
                 return Result.Err("fork: already at the oldest message of this branch")
             }
+            let mut_sess: store.session.Session = sess
             let moved: bool = try {
-                store.session.Session.set_head(mut sess.clone(), target.id.clone())?;
+                store.session.Session.set_head(mut mut_sess, target.id.clone())?;
                 true
             } catch {
                 std.sys.IoError { .. } => false,
@@ -325,12 +335,12 @@ pub layer CommandActions.Rpc(move state: std.sync.Shared<std.sync.Mutex<RpcActio
                 store.session.SessionError.DbUnavailable { .. } => false,
             }
             if !moved {
-                std.sync.Shared.with_mutex<agent.AgentState, ()>(st.agent, |mut ast: agent.AgentState| { ast.session = .Some(sess.clone()) })
-                st.session = .Some(sess)
+                std.sync.Shared.with_mutex<agent.AgentState, ()>(st.agent, |mut ast: agent.AgentState| { ast.session = .Some(mut_sess.clone()) })
+                st.session = .Some(mut_sess)
                 return Result.Err("fork: could not move the session head")
             }
             let restarted: bool = try {
-                agent.restart(st.agent, .Some(sess.clone()))?;
+                agent.restart(st.agent, .Some(mut_sess.clone()))?;
                 true
             } catch {
                 agent.AgentError.AlreadyRunning => false,
@@ -338,15 +348,15 @@ pub layer CommandActions.Rpc(move state: std.sync.Shared<std.sync.Mutex<RpcActio
                 agent.AgentError.MissingClient => false,
             }
             if !restarted {
-                std.sync.Shared.with_mutex<agent.AgentState, ()>(st.agent, |mut ast: agent.AgentState| { ast.session = .Some(sess.clone()) })
-                st.session = .Some(sess)
+                std.sync.Shared.with_mutex<agent.AgentState, ()>(st.agent, |mut ast: agent.AgentState| { ast.session = .Some(mut_sess.clone()) })
+                st.session = .Some(mut_sess)
                 return Result.Err("fork: could not reload the session")
             }
             ktools.tracker_reset()
             let _ = ktools.restore_tracker(agent.agent_messages(st.agent), st.cwd.clone())
             let after: u64 = branch.len() - 1u64
             let note: str = "fork: head moved from ${core.role_name(head.role)} to ${core.role_name(target.role)} (${branch.len()} -> ${after} messages)"
-            st.session = .Some(sess)
+            st.session = .Some(mut_sess)
             Result.Ok(note)
         })
     }

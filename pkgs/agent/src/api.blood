@@ -285,6 +285,12 @@ pub fn agent_messages(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> Vec<cor
     })
 }
 
+pub fn agent_session(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> Option<store.session.Session> {
+    std.sync.Shared.with_mutex<AgentState, Option<store.session.Session>>(a, |mut st: AgentState| -> Option<store.session.Session> {
+        st.session.clone()
+    })
+}
+
 pub fn take_events(a: std.sync.Shared<std.sync.Mutex<AgentState>>) -> Vec<core.AgentEvent> {
     std.sync.Shared.with_mutex<AgentState, Vec<core.AgentEvent>>(a, |mut st: AgentState| -> Vec<core.AgentEvent> {
         std.mem.take(mut st.events)
