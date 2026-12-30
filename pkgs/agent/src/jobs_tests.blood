@@ -16,6 +16,10 @@ test "lastLines resolves carriage returns and strips colours and trailing blanks
     assert (a.get_cloned(2u64) ?? "") == "ok"
     let b: Vec<str> = last_lines("1\n2\n3\n4", 2u64)
     assert b.len() == 2u64 && (b.get_cloned(0u64) ?? "") == "3" && (b.get_cloned(1u64) ?? "") == "4"
+    let u: Vec<str> = last_lines("← Edit café 🚀\n\u{1b}[32mok → done\u{1b}[0m\n", 5u64)
+    assert u.len() == 2u64
+    assert (u.get_cloned(0u64) ?? "") == "← Edit café 🚀"
+    assert (u.get_cloned(1u64) ?? "") == "ok → done"
 }
 
 test "elapsed and endNote wording" {
@@ -103,6 +107,7 @@ test "kill stops the process group; killAll stops the rest" {
         let list: Vec<Job> = jobs_list(jobs)
         let sa: Job = list.get_cloned(0u64) ?? a.clone()
         assert sa.state is JobState.Killed
+        assert sa.ended is .Some(_)
         jobs_kill_all(jobs)
         assert jobs_wait_ended(jobs, b.id, 5000u64)
         let list2: Vec<Job> = jobs_list(jobs)

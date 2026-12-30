@@ -49,12 +49,12 @@ pub fn jobs_close(move jobs: std.sync.Shared<std.sync.Mutex<JobsState>>) {
 
 /// The last `n` lines of output, carriage returns resolved, ANSI colours and trailing blanks out.
 pub fn last_lines(text: str, n: u64) -> Vec<str> {
-    // Remove terminal escape sequences ESC [ ... final-letter.
-    let plain: str = ""
+    // Remove terminal escape sequences ESC [ ... final-letter using raw bytes so multibyte UTF-8 never panics.
+    let buf: Vec<u8> = Vec.with_capacity(text.len())
     let i: u64 = 0u64
     while i < text.len() {
         let b: u8 = text.byte(i)
-        if b == 27u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == '[' {
+        if b == 27u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 91u8 {
             i += 2u64
             while i < text.len() {
                 let c: u8 = text.byte(i)
@@ -63,9 +63,10 @@ pub fn last_lines(text: str, n: u64) -> Vec<str> {
             }
             continue
         }
-        plain.push(text[i..i + 1u64])
+        buf.push(b)
         i += 1u64
     }
+    let plain: str = std.text.from_utf8_lossy(buf.view_of())
     let rows: Vec<str> = plain.split("\n")
     let cleaned: Vec<str> = Vec.with_capacity(rows.len())
     for row in rows {
@@ -289,9 +290,16 @@ pub fn jobs_tail(
     let .Some(path) = log else { return Vec.new<str>() }
     let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
     if !exists { return Vec.new<str>() }
-    let text: str = try { std.sys.Fs.read_text(path.clone())? } catch {
+    let raw: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch {
         std.sys.IoError { .. } => return Vec.new<str>(),
-        std.Malformed { .. } => return Vec.new<str>(),
+    }
+    let tail_cap: u64 = 262_144u64
+    let text: str = if raw.len() > tail_cap {
+        let start: u64 = raw.len() - tail_cap
+        let slice: Vec<u8> = raw.slice(start, raw.len())
+        std.text.from_utf8_lossy(slice.view_of())
+    } else {
+        std.text.from_utf8_lossy(raw.view_of())
     }
     last_lines(text, n)
 }
@@ -377,7 +385,8 @@ pub fn jobs_wait_ended(
     false
 }
 
-pub fn jobs_kill(jobs: std.sync.Shared<std.sync.Mutex<JobsState>>, id: u64) -> bool needs { std.sys.Process } {
+pub fn jobs_kill(jobs: std.sync.Shared<std.sync.Mutex<JobsState>>, id: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let killed_at: i64 = now_ms()
     let pid_opt: Option<u32> = std.sync.Shared.with_mutex<JobsState, Option<u32>>(jobs, |mut st: JobsState| -> Option<u32> {
         let target: Option<u64> = loop (i: u64 = 0u64) {
             if i >= st.entries.len() { break .None }
@@ -391,6 +400,7 @@ pub fn jobs_kill(jobs: std.sync.Shared<std.sync.Mutex<JobsState>>, id: u64) -> b
         let pid: u32 = entry.job.pid
         let mut_job: Job = entry.job.clone()
         mut_job.state = JobState.Killed
+        mut_job.ended = .Some(killed_at)
         let replaced: Vec<JobEntry> = Vec.with_capacity(st.entries.len())
         for k in 0..st.entries.len() {
             if k == idx {
@@ -413,7 +423,7 @@ pub fn jobs_kill(jobs: std.sync.Shared<std.sync.Mutex<JobsState>>, id: u64) -> b
     true
 }
 
-pub fn jobs_kill_all(jobs: std.sync.Shared<std.sync.Mutex<JobsState>>) needs { std.sys.Process } {
+pub fn jobs_kill_all(jobs: std.sync.Shared<std.sync.Mutex<JobsState>>) needs { std.sys.Process, std.sys.Clock } {
     let ids: Vec<u64> = std.sync.Shared.with_mutex<JobsState, Vec<u64>>(jobs, |mut st: JobsState| -> Vec<u64> {
         let out: Vec<u64> = Vec.new<u64>()
         for e in st.entries {

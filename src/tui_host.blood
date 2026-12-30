@@ -109,6 +109,7 @@ pub struct HostState {
     pub backend_prev_at: Option<u64> = .None
     pub backend_last_rate: Option<f64> = .None
     pub jobs_running_last: u64 = 0u64
+    pub jobs_poll_last_ms: u64 = 0u64
     pub catalog_result: Option<tui.CatalogListing> = .None
     pub ext_queue_seq: u64 = 0u64
 }
@@ -160,6 +161,7 @@ pub fn host_state_new(move cfg: HostConfig) -> std.sync.Shared<std.sync.Mutex<Ho
         backend_prev_at: .None,
         backend_last_rate: .None,
         jobs_running_last: 0u64,
+        jobs_poll_last_ms: 0u64,
         catalog_result: .None,
         ext_queue_seq: 0u64,
     }
@@ -949,6 +951,7 @@ fn link_try_connect(mut st: HostState) -> bool needs { std.sys.Unix, std.sys.Net
     o.push("model", core.jsonx.str_value(agent.agent_model(st.agent)))
     o.push("session", core.jsonx.str_value(sid))
     o.push("running", core.jsonx.bool_value(running))
+    o.push("jobs", core.jsonx.u64_value(agent.jobs_running(st.jobs)))
     let hello: str = core.jsonx.stringify(o.finish())
     let raw: i32 = std.os.into_raw(move fd)
     st.link_fd = .Some(raw)
@@ -1643,12 +1646,11 @@ priv fn host_link_command(mut st: HostState, name: str, arg: str) -> Result<std.
     }
     if name == "jobs" {
         let jobs_h = std.sync.Shared.share(st.jobs)
-        let list: Vec<agent.Job> = agent.jobs_list(jobs_h)
+        let res: CommandResult = jobs_command(jobs_h, arg, 10_000u64)
+        agent.jobs_sync_count(st.agent, jobs_h)
+        st.jobs_running_last = agent.jobs_running(jobs_h)
         std.sync.Shared.release_mutex(move jobs_h)
-        let lines: Vec<str> = []
-        for j in list { lines.push("#${j.id} ${j.command}") }
-        let text: str = if lines.len() > 0u64 { std.text.join(lines, "\n") } else { "no shells yet: the model starts one with bash background: true" }
-        return .Ok(host_link_result_text(text))
+        return .Ok(command_result_to_json(res))
     }
     if name == "help" {
         return .Ok(host_link_result_text("Use the phone app or the TUI menu: /help lists keys and commands"))
@@ -1874,6 +1876,45 @@ priv fn host_link_poll(mut st: HostState) needs {
     let _ = link_flush(mut st)
 }
 
+priv fn host_jobs_rows(st: HostState) -> Vec<tui.JobRow> needs { std.sys.Fs } {
+    let jobs_h = std.sync.Shared.share(st.jobs)
+    let list: Vec<agent.Job> = agent.jobs_list(jobs_h)
+    let out: Vec<tui.JobRow> = Vec.with_capacity(list.len())
+    for j in list {
+        let state_str: str = match j.state {
+            agent.JobState.Running => "running",
+            agent.JobState.Done => "done",
+            agent.JobState.Failed => "failed",
+            agent.JobState.Killed => "killed",
+        }
+        let started_ms: u64 = if j.started < 0i64 { 0u64 } else { j.started.to_u64() }
+        let ended_ms: Option<u64> = match j.ended {
+            .Some(v) => .Some(if v < 0i64 { 0u64 } else { v.to_u64() }),
+            .None => .None,
+        }
+        let output: Vec<str> = agent.jobs_tail(jobs_h, j.id, 30u64)
+        out.push(tui.JobRow {
+            id: j.id,
+            command: j.command.clone(),
+            state: state_str,
+            started_ms,
+            ended_ms,
+            output,
+            log: j.log.clone(),
+        })
+    }
+    std.sync.Shared.release_mutex(move jobs_h)
+    out
+}
+
+priv fn host_stop_job(mut st: HostState, id: u64) needs { agent.Events, agent.Extensions, std.sys.Process, std.sys.Clock } {
+    let jobs_h = std.sync.Shared.share(st.jobs)
+    let _ = agent.jobs_kill(jobs_h, id)
+    agent.jobs_sync_count(st.agent, jobs_h)
+    st.jobs_running_last = agent.jobs_running(jobs_h)
+    std.sync.Shared.release_mutex(move jobs_h)
+}
+
 // ---- layers ----
 
 pub layer TuiHost.Kinoko(move state: std.sync.Shared<std.sync.Mutex<HostState>>): tui.TuiHost needs {
@@ -1900,25 +1941,26 @@ pub layer TuiHost.Kinoko(move state: std.sync.Shared<std.sync.Mutex<HostState>>)
 
     fn poll_events() -> Vec<core.AgentEvent> {
         std.sync.Shared.with_mutex<HostState, Vec<core.AgentEvent>>(state, |mut st: HostState| -> Vec<core.AgentEvent> {
-            let jobs_h = std.sync.Shared.share(st.jobs)
-            let ended: Vec<agent.Job> = agent.jobs_poll(jobs_h)
-            let running: u64 = agent.jobs_running(jobs_h)
-            if running != st.jobs_running_last {
-                st.jobs_running_last = running
-                agent.announce(st.agent, core.AgentEvent.Jobs { running })
-            }
-            for job in ended {
-                let tail: Vec<str> = agent.jobs_tail(jobs_h, job.id, 15u64)
-                let body: str = agent.end_note(job.clone(), tail)
-                if agent.agent_state(st.agent) is agent.AgentRunState.Running {
-                    agent.steer(st.agent, body, [])
-                } else if job.state is agent.JobState.Killed {
-                    agent.note(st.agent, std.text.replace(body, "[kinoko] ", ""))
-                } else {
-                    host_push_work(mut st, HostWork.Prompt { text: body, images: [] })
+            let now: u64 = host_now_ms()
+            if st.jobs_poll_last_ms == 0u64 || now >= st.jobs_poll_last_ms + 250u64 {
+                st.jobs_poll_last_ms = now
+                let jobs_h = std.sync.Shared.share(st.jobs)
+                let ended: Vec<agent.Job> = agent.jobs_poll(jobs_h)
+                agent.jobs_sync_count(st.agent, jobs_h)
+                st.jobs_running_last = agent.jobs_running(jobs_h)
+                for job in ended {
+                    let tail: Vec<str> = agent.jobs_tail(jobs_h, job.id, 15u64)
+                    let body: str = agent.end_note(job.clone(), tail)
+                    if agent.agent_state(st.agent) is agent.AgentRunState.Running {
+                        agent.steer(st.agent, body, [])
+                    } else if job.state is agent.JobState.Killed {
+                        agent.note(st.agent, std.text.replace(body, "[kinoko] ", ""))
+                    } else {
+                        host_push_work(mut st, HostWork.Prompt { text: body, images: [] })
+                    }
                 }
+                std.sync.Shared.release_mutex(move jobs_h)
             }
-            std.sync.Shared.release_mutex(move jobs_h)
             host_poll_ext_queue(mut st)
             host_link_poll(mut st)
             let events: Vec<core.AgentEvent> = agent.take_events(st.agent)
@@ -2135,9 +2177,15 @@ pub layer TuiHost.Kinoko(move state: std.sync.Shared<std.sync.Mutex<HostState>>)
         })
     }
 
+    fn jobs() -> Vec<tui.JobRow> {
+        std.sync.Shared.with_mutex<HostState, Vec<tui.JobRow>>(state, |mut st: HostState| -> Vec<tui.JobRow> {
+            host_jobs_rows(st)
+        })
+    }
+
     fn stop_job(id: u64) {
         std.sync.Shared.with_mutex<HostState, ()>(state, |mut st: HostState| {
-            let _ = agent.jobs_kill(st.jobs, id)
+            host_stop_job(mut st, id)
         })
     }
 

@@ -104,6 +104,7 @@ pub enum TuiCommand {
     RunExtensionCommand { name: str, args: str }
     SaveHistory { text: str }
     PasteImage
+    RefreshJobs
     StopJob { id: u64 }
     TelegramToken { token: str }
     TelegramToggle { key: str, on: bool }
@@ -1010,6 +1011,7 @@ pub fn App.on_event(mut a: App, e: core.AgentEvent) needs { render.FenceHooks } 
         },
         .Jobs { running } => {
             a.jobs_running = running
+            a.commands.push(TuiCommand.RefreshJobs)
             a.render()
         },
         .Model { model } => {
@@ -1137,7 +1139,20 @@ pub fn App.set_messages(mut a: App, messages: Vec<core.Message>) {
 pub fn App.set_extension_commands(mut a: App, list: Vec<ExtCommand>) { a.ext_commands = list.clone() }
 pub fn App.set_profiles(mut a: App, list: Vec<ProfileRow>) { a.profiles = list.clone() }
 pub fn App.set_sessions(mut a: App, list: Vec<SessionRow>) { a.sessions = list.clone() }
-pub fn App.set_jobs(mut a: App, list: Vec<JobRow>, running: u64) { a.job_rows = list.clone(); a.jobs_running = running; a.render() }
+pub fn App.set_jobs(mut a: App, list: Vec<JobRow>, running: u64) {
+    a.job_rows = list.clone()
+    a.jobs_running = running
+    match a.menu.page.clone() {
+        .Some(page) if page.action is .JobList => {
+            a.menu.swap(page.title.clone(), job_list_page(a.job_rows.clone()))
+        },
+        .Some(page) if page.action is .JobWindow => {
+            a.menu.swap(page.title.clone(), job_window_page(a.job_rows.clone(), a.job_window_id))
+        },
+        _ => (),
+    }
+    a.render()
+}
 pub fn App.set_saved_models(mut a: App, list: Vec<core.SavedModel>) { a.saved = list.clone() }
 pub fn App.set_served(mut a: App, list: Vec<ServedGroup>) { a.served = list.clone() }
 pub fn App.set_model_in_use(mut a: App, model: str, endpoint: str, context_window: Option<u64>) {
