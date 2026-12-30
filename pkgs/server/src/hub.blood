@@ -476,11 +476,15 @@ pub fn hub_host_name(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> str {
     std.sync.Shared.with_mutex<HubState, str>(state, |mut st: HubState| -> str { st.cfg.host_name.clone() })
 }
 
+pub fn is_external_agent(a: AgentRec) -> bool {
+    a.origin == "discovered" || a.kind != "kinoko"
+}
+
 pub fn hub_discovered_agents(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> Vec<AgentRec> {
     std.sync.Shared.with_mutex<HubState, Vec<AgentRec>>(state, |mut st: HubState| -> Vec<AgentRec> {
         let out: Vec<AgentRec> = []
         for i in 0..st.agents.len() {
-            if st.agents[i].origin == "discovered" {
+            if is_external_agent(st.agents[i].clone()) {
                 out.push(st.agents[i].clone())
             }
         }
@@ -525,6 +529,7 @@ pub fn hub_publish_bus(state: std.sync.Shared<std.sync.Mutex<HubState>>, from: s
 
 priv fn discovered_same(a: AgentRec, b: AgentRec) -> bool {
     a.id == b.id
+        && a.origin == b.origin
         && a.kind == b.kind
         && a.harness == b.harness
         && a.interactive == b.interactive
@@ -547,7 +552,7 @@ pub fn hub_sync_discovered(state: std.sync.Shared<std.sync.Mutex<HubState>>, fou
         let kept: Vec<AgentRec> = []
         for i in 0..st.agents.len() {
             let a: AgentRec = st.agents[i].clone()
-            if a.origin == "discovered" {
+            if is_external_agent(a.clone()) {
                 existing.push(a)
             } else {
                 kept.push(a)

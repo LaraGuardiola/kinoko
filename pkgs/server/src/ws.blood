@@ -533,7 +533,7 @@ priv fn handle_device_msg(
             .None => reply_error(state, conn_id, id, "no agent ${agent}"),
             .Some(rec) => {
                 if !attached.contains(agent.clone()) { attached.push(agent.clone()) }
-                if rec.origin == "discovered" {
+                if is_external_agent(rec.clone()) {
                     let o: std.json.ObjectBuilder = jobj()
                     o.push("type", jstr("history"))
                     if id.len() > 0u64 { o.push("id", jstr(id)) }
@@ -557,7 +557,7 @@ priv fn handle_device_msg(
         reply_ok(state, conn_id, id)
     } else if kind == "prompt" || kind == "steer" || kind == "follow_up" || kind == "abort" {
         match hub_agent_rec(state, agent) {
-            .Some(rec) if rec.origin == "discovered" => {
+            .Some(rec) if is_external_agent(rec.clone()) => {
                 if !rec.interactive || rec.kind != "tmux" {
                     reply_error(state, conn_id, id, "observe-only terminal: launch via `kinoko attach ${rec.harness}` or tmux for remote input")
                     return
@@ -661,7 +661,7 @@ priv fn handle_device_msg(
         }
     } else if kind == "commands" {
         match hub_agent_rec(state, agent) {
-            .Some(rec) if rec.origin == "discovered" => {
+            .Some(rec) if is_external_agent(rec.clone()) => {
                 let cmds: std.json.Value = jarr()
                 let r: std.json.ObjectBuilder = jobj()
                 r.push("name", jstr("refresh"))
@@ -691,7 +691,7 @@ priv fn handle_device_msg(
         let name: str = field_str(msg, "name") ?? ""
         let arg: str = field_str(msg, "arg") ?? ""
         match hub_agent_rec(state, agent) {
-            .Some(rec) if rec.origin == "discovered" => {
+            .Some(rec) if is_external_agent(rec.clone()) => {
                 if name == "refresh" {
                     if rec.kind == "tmux" && rec.harness != "opencode" && rec.harness != "claude" {
                         let _ = emit_tmux_refresh(state, rec)
@@ -746,13 +746,24 @@ priv fn handle_device_msg(
         o.push("lines", render_simple_lines(text, width))
         send_conn(state, conn_id, o.finish())
     } else if kind == "stop" {
-        match hub_agent_origin(state, agent) {
+        match hub_agent_rec(state, agent.clone()) {
             .None => reply_error(state, conn_id, id, "no agent ${agent}"),
-            .Some(origin) => if origin == "terminal" || origin == "discovered" {
+            .Some(rec) => if rec.origin == "terminal" || rec.origin == "discovered" {
                 reply_error(state, conn_id, id, "this agent runs in a terminal: it stops there")
+            } else if rec.kind == "tmux" {
+                match stop_tmux_agent(rec) {
+                    .Ok(_) => {
+                        hub_remove_agent(state, agent.clone())
+                        for i in 0..attached.len() {
+                            if attached[i] == agent { let _ = attached.try_remove(i); break }
+                        }
+                        reply_ok(state, conn_id, id)
+                    },
+                    .Err(why) => reply_error(state, conn_id, id, why),
+                }
             } else {
-                hub_queue_agent_cmd(state, agent, 1u8, "{}")
-                hub_remove_agent(state, agent)
+                hub_queue_agent_cmd(state, agent.clone(), 1u8, "{}")
+                hub_remove_agent(state, agent.clone())
                 for i in 0..attached.len() {
                     if attached[i] == agent { let _ = attached.try_remove(i); break }
                 }

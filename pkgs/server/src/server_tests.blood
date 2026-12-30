@@ -642,6 +642,30 @@ test "projects merges duplicate session directories sharing the same cwd" {
     }
 }
 
+test "app-launched tmux panes have origin app, stay external, and reconcile without duplicates" {
+    provide { std.sys.Clock.Live } {
+        let raw: str = "%0\tkinoko-app-opencode-1798639061762:1.1\t100\topencode\t/tmp/proj\tOpenCode\t0\t0\n%1\tkinoko-opencode-12345:0.0\t200\topencode\t/tmp/proj\tOpenCode\t1\t0\n%2\twork:0.0\t300\tbash\t/tmp/proj\tbash\t1\t0"
+        let panes: Vec<AgentRec> = parse_tmux_panes(raw, 1000u64)
+        assert panes.len() == 3u64
+        assert panes[0].id == "tmux:%0"
+        assert panes[0].origin == "app"
+        assert is_external_agent(panes[0].clone())
+        assert tmux_session_name(panes[0].tty.clone()) == "kinoko-app-opencode-1798639061762"
+        assert panes[1].origin == "discovered"
+        assert is_external_agent(panes[1].clone())
+        assert panes[2].origin == "discovered"
+
+        let state = hub_new(["kinoko"], "0.8.3")
+        assert hub_sync_discovered(state, panes.clone())
+        assert !hub_sync_discovered(state, panes.clone())
+        let ext: Vec<AgentRec> = hub_discovered_agents(state)
+        assert ext.len() == 3u64
+        hub_remove_agent(state, "tmux:%0")
+        assert hub_discovered_agents(state).len() == 2u64
+        std.sync.Shared.release_mutex(move state)
+    }
+}
+
 priv fn body_len_pair(code: str) -> u64 {
     let body: str = "{\"code\":${std.json.encode<str>(code)},\"name\":\"Test Phone\"}"
     body.len()

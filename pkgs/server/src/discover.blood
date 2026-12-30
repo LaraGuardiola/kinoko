@@ -115,6 +115,16 @@ pub fn infer_app_session_launch_ts(target: str) -> u64 {
     parse_u64_quiet(suffix)
 }
 
+pub fn tmux_session_name(target: str) -> str {
+    let colon_parts: Vec<str> = std.text.split(target, ":")
+    if colon_parts.len() == 0u64 { return "" }
+    std.text.trim(colon_parts[0].clone())
+}
+
+pub fn is_app_tmux_target(target: str) -> bool {
+    infer_app_session_launch_ts(target) > 0u64
+}
+
 priv fn opencode_min_created(tty: str) -> u64 {
     let launch_ts: u64 = infer_app_session_launch_ts(tty)
     if launch_ts > 2000u64 { launch_ts - 2000u64 } else { launch_ts }
@@ -223,7 +233,7 @@ pub fn start_attached_harness(
         .Some(rec) => .Ok(rec),
         .None => .Ok(AgentRec {
             id,
-            origin: "discovered",
+            origin: "app",
             kind: "tmux",
             harness: harness.clone(),
             interactive: true,
@@ -300,9 +310,10 @@ pub fn parse_tmux_panes(raw: str, now: u64) -> Vec<AgentRec> {
         } else {
             cap_title("${target} · ${cmd}")
         }
+        let origin: str = if is_app_tmux_target(target.clone()) { "app" } else { "discovered" }
         out.push(AgentRec {
             id: "tmux:${pane_id}",
-            origin: "discovered",
+            origin,
             kind: "tmux",
             harness,
             interactive: true,
@@ -459,6 +470,29 @@ pub fn tmux_send_interrupt(pane: str) -> Result<(), str> needs { std.sys.Process
         .Some(_) => .Ok(()),
         .None => .Err("tmux interrupt failed"),
     }
+}
+
+/// Terminates an app-launched tmux session (or pane) cleanly from the hub.
+pub fn stop_tmux_agent(rec: AgentRec) -> Result<(), str> needs { std.sys.Process } {
+    let sess: str = tmux_session_name(rec.tty.clone())
+    if is_app_tmux_target(rec.tty.clone()) && sess.len() > 0u64 {
+        if run_quick(["tmux", "kill-session", "-t", sess.clone()]) is .Some(_) {
+            return .Ok(())
+        }
+        if run_quick(["tmux", "has-session", "-t", sess.clone()]) is .None {
+            return .Ok(())
+        }
+    }
+    if rec.pane.len() > 0u64 {
+        if run_quick(["tmux", "kill-pane", "-t", rec.pane.clone()]) is .Some(_) {
+            return .Ok(())
+        }
+        if run_quick(["tmux", "list-panes", "-a", "-F", "#{pane_id}"]) is .Some(panes) {
+            if !panes.contains(rec.pane.clone()) { return .Ok(()) }
+        }
+        return .Err("failed to stop tmux pane ${rec.pane}")
+    }
+    .Err("missing tmux session or pane")
 }
 
 priv fn make_terminal_msg(role: str, content: str, now: u64) -> std.json.Value {
