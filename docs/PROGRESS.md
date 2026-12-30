@@ -2151,3 +2151,9 @@ Deferred, for whenever a second wire format is actually needed:
   - Capped kept tail length to `MAX_TAIL_MESSAGES` (32) alongside `TAIL_TOKENS` (20,000) in `split_index` so compaction always shrinks context cleanly instead of advancing by 2 messages per turn.
 - Companion Native Blood Kinoko Studio (`feat/native-blood-ui`): made both header `N shells` and sidebar `N sh` pills clickable with an Amanita **Background Shells** inspector panel (live `/jobs` list, clickable shell log viewer showing last 300 lines, Refresh, and Stop action).
 - Verification: `blood check`, `blood lint` (0 warnings), `blood test --engine native --release` **483/483 passed**; rebuilt & installed `~/.local/bin/kinoko`.
+
+
+## feat/nemochonk-stability (update: hub running-state promotion on active events) — DONE
+- Fixed `hub_apply_event` (`pkgs/server/src/hub.blood`) to promote `agent.state` to `"running"` (and broadcast `agents`) whenever any active run event arrives (`request_start`, `prefill`, `first_token`, `thinking_delta`, `message_delta`, `tool_pending`, `tool_start`, `tool_output`, `tool_end`, `compacting`, `compacted`, `retry`, `delivered`) rather than only `run_start`. Prevents green/idle LED and empty `live` replay when a run resumes or skips `run_start`.
+- Companion updates in Native Blood Kinoko Studio (`feat/native-blood-ui` @ `58f074f`) and Kinoko Android APK (`fix/running-state-status` @ `5fecad2`) to sync running LEDs and show rich live tool/prefill/compacting/retry status alongside `tkn/s`.
+- Verification: `blood check`, `blood lint` (0 warnings), `blood test --engine native --release` **483/483 passed**; rebuilt & installed `~/.local/bin/kinoko` (live `kinoko-serve.service` not restarted yet to preserve active sessions).

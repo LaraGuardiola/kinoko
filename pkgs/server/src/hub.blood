@@ -959,6 +959,14 @@ pub fn hub_apply_event(state: std.sync.Shared<std.sync.Mutex<HubState>>, agent: 
                 let prompt: str = field_str(clean, "prompt") ?? ""
                 if st.agents[i].title.len() == 0u64 { st.agents[i].title = cap_title(prompt) }
                 changed = true
+            } else if st.agents[i].state != "running"
+                && (kind == "request_start" || kind == "prefill" || kind == "first_token"
+                    || kind == "thinking_delta" || kind == "message_delta" || kind == "tool_pending"
+                    || kind == "tool_start" || kind == "tool_output" || kind == "tool_end"
+                    || kind == "compacting" || kind == "compacted" || kind == "retry" || kind == "delivered") {
+                st.agents[i].state = "running"
+                st.agents[i].ended = ""
+                changed = true
             }
             let raw: str = encode(clean.clone())
             st.agents[i].live.push(raw)
