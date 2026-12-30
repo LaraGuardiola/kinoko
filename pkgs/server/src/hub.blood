@@ -408,6 +408,12 @@ priv fn hub_broadcast_agents_unlocked(mut st: HubState) needs { std.sys.Clock } 
     hub_pubsub_unlocked(mut st, "hub:agents", hub_agents_json(st))
 }
 
+pub fn hub_broadcast_agents(state: std.sync.Shared<std.sync.Mutex<HubState>>) needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex<HubState, ()>(state, |mut st: HubState| {
+        hub_broadcast_agents_unlocked(mut st)
+    })
+}
+
 priv fn hub_pubsub_unlocked(mut st: HubState, topic: str, event: std.json.Value) needs { std.sys.Clock } {
     let o: std.json.ObjectBuilder = jobj()
     o.push("type", jstr("event"))
@@ -524,7 +530,9 @@ priv fn discovered_same(a: AgentRec, b: AgentRec) -> bool {
         && a.interactive == b.interactive
         && a.cwd == b.cwd
         && a.project == b.project
+        && a.model == b.model
         && a.state == b.state
+        && a.session == b.session
         && a.title == b.title
         && a.pane == b.pane
         && a.tty == b.tty

@@ -82,23 +82,20 @@ pub fn detect_opencode_running(last_msg_raw: str, active_parts: u64, updated: u6
     false
 }
 
-/// Finds the newest OpenCode session matching `cwd` (exact directory first, then global latest).
-pub fn opencode_latest_session(home: str, cwd: str) -> Option<OpenCodeSession>
+/// Finds the newest OpenCode session matching `cwd` (never crossing into other directories).
+/// When `min_created > 0`, only sessions created at or after `min_created` match (used for
+/// freshly app-launched OpenCode panes so they never inherit an unrelated older session).
+pub fn opencode_latest_session(home: str, cwd: str, min_created: u64) -> Option<OpenCodeSession>
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     if home.len() == 0u64 || cwd.len() == 0u64 { return .None }
     let db: str = opencode_db_path(home)
     let qcwd: str = sql_quote(cwd)
     let cols: str = "s.id, s.directory, s.title, coalesce(s.model, '') AS model, s.time_updated, coalesce((SELECT m.data FROM message m WHERE m.session_id = s.id ORDER BY m.time_created DESC, m.id DESC LIMIT 1), '') AS last_msg, (SELECT count(*) FROM part p WHERE p.session_id = s.id AND json_extract(p.data, '$.type') = 'tool' AND json_extract(p.data, '$.state.status') IN ('running', 'pending')) AS active_parts"
-    let sql: str = "SELECT ${cols} FROM session s WHERE s.directory = '${qcwd}' AND s.time_archived IS NULL ORDER BY s.time_updated DESC LIMIT 1;"
-    let rows: Vec<std.json.Value> = run_sqlite_json(db.clone(), sql) ?? []
-    let row_opt: Option<std.json.Value> = if rows.len() > 0u64 {
-        .Some(rows[0].clone())
-    } else {
-        let fallback_sql: str = "SELECT ${cols} FROM session s WHERE s.time_archived IS NULL ORDER BY s.time_updated DESC LIMIT 1;"
-        let fb: Vec<std.json.Value> = run_sqlite_json(db, fallback_sql) ?? []
-        if fb.len() > 0u64 { .Some(fb[0].clone()) } else { .None }
-    }
-    let .Some(row) = row_opt else { return .None }
+    let since_clause: str = if min_created > 0u64 { " AND s.time_created >= ${min_created}" } else { "" }
+    let sql: str = "SELECT ${cols} FROM session s WHERE s.directory = '${qcwd}' AND s.time_archived IS NULL${since_clause} ORDER BY s.time_updated DESC LIMIT 1;"
+    let rows: Vec<std.json.Value> = run_sqlite_json(db, sql) ?? []
+    if rows.len() == 0u64 { return .None }
+    let row: std.json.Value = rows[0].clone()
     let id: str = field_str(row.clone(), "id") ?? ""
     if id.len() == 0u64 { return .None }
     let raw_model: str = field_str(row.clone(), "model") ?? ""
