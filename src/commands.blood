@@ -157,6 +157,7 @@ pub fn command_list(host: CommandHost) -> Vec<CommandInfo> {
         out.push(CommandInfo { name: "thinking", description: "How much the model thinks", kind: "list" })
     }
     out.push(CommandInfo { name: "models", description: "Pick the model for the next requests", kind: "list" })
+    out.push(CommandInfo { name: "backend", description: "Switch local GPU engine (Qwen4 1x/x2/x4, NemoChonk, Kinoko Gen)", kind: "list" })
     if host.extensions is .Some(_) {
         out.push(CommandInfo { name: "extensions", description: "Switch extensions on or off, install, update, remove", kind: "list" })
     }
@@ -601,6 +602,102 @@ priv fn profile_command(
     CommandResult { title: .Some("Profiles"), text: note, items: .Some(items) }
 }
 
+priv fn backend_curl(argv: Vec<str>, timeout_ns: u64) -> Option<str> needs { std.sys.Process } {
+    if argv.len() == 0u64 { return .None }
+    let c: std.sys.Command = std.sys.command(argv[0].clone())
+    std.sys.timeout(mut c, timeout_ns)
+    for i in 1..argv.len() { std.sys.arg(mut c, argv[i].clone()) }
+    let res: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok(std.sys.Process.run_status(c)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(out) => match out.status {
+            std.sys.Exit.Code { code } if code == 0 => .Some(out.stdout),
+            _ => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn backend_command(host: CommandHost, home: str, arg: str) -> CommandResult
+    needs { agent.Provider, agent.Events, agent.Extensions, CommandActions, std.sys.Fs, std.sys.Process } {
+    let port: u16 = hub_port_from_state(home)
+    let typed: str = arg.trim()
+    let note: Option<str> = .None
+    if typed.len() > 0u64 {
+        if typed == "stop" {
+            let res: Option<str> = backend_curl(
+                ["curl", "-sf", "--max-time", "35", "-X", "POST", "-H", "Content-Type: application/json", "-d", "{}", "http://127.0.0.1:${port}/api/hub/backends/stop"],
+                40_000_000_000u64,
+            )
+            note = .Some(if res is .Some(_) { "GPU backend stopped" } else { "could not stop GPU backend (busy or hub offline)" })
+        } else {
+            let payload: std.json.ObjectBuilder = core.jsonx.builder()
+            payload.push("backend", core.jsonx.str_value(typed.clone()))
+            payload.push("waitMs", core.jsonx.u64_value(60_000u64))
+            payload.push("updateDefault", core.jsonx.bool_value(true))
+            let body: str = core.jsonx.stringify(payload.finish())
+            let res: Option<str> = backend_curl(
+                ["curl", "-sf", "--max-time", "160", "-X", "POST", "-H", "Content-Type: application/json", "-d", body, "http://127.0.0.1:${port}/api/hub/backends/switch"],
+                170_000_000_000u64,
+            )
+            match res {
+                .Some(raw) => {
+                    let switched_model: str = ""
+                    if core.jsonx.parse_opt(raw) is .Some(rv) {
+                        if core.jsonx.object_get(rv, "backends") is .Some(bv) {
+                            let arr: Vec<std.json.Value> = match core.jsonx.object_get(bv, "backends") {
+                                .Some(a) => core.jsonx.array_elems(a) ?? [],
+                                .None => [],
+                            }
+                            for it in arr {
+                                if jstr_field(it, "id") == typed && jstr_field(it, "kind") == "llm" {
+                                    switched_model = jstr_field(it, "model")
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if switched_model.len() > 0u64 && host.has_models {
+                        let _ = CommandActions.models_set(switched_model)
+                    }
+                    let msg: str = "backend: ${typed} active"
+                    if host.has_told { CommandActions.told(msg.clone()) }
+                    note = .Some(msg)
+                },
+                .None => {
+                    note = .Some("could not switch to '${typed}' (GPU busy or hub offline)")
+                },
+            }
+        }
+    }
+    let raw_opt: Option<str> = backend_curl(["curl", "-sf", "--max-time", "3", "http://127.0.0.1:${port}/api/hub/backends"], 4_000_000_000u64)
+    let items: Vec<CommandItem> = []
+    let hint: Option<str> = .None
+    if raw_opt is .Some(raw) {
+        if core.jsonx.parse_opt(raw) is .Some(v) {
+            let gpu_v: std.json.Value = core.jsonx.object_get(v, "gpu") ?? std.json.Value.Null
+            let vused: u64 = core.jsonx.object_get_u64(gpu_v, "vramUsedMb") ?? 0u64
+            let vtot: u64 = core.jsonx.object_get_u64(gpu_v, "vramTotalMb") ?? 0u64
+            let busy: u64 = core.jsonx.object_get_u64(v, "busy") ?? 0u64
+            hint = .Some("VRAM ${vused}/${vtot} MiB · busy ${busy} · /backend stop to free GPU")
+            let arr: Vec<std.json.Value> = match core.jsonx.object_get(v, "backends") {
+                .Some(a) => core.jsonx.array_elems(a) ?? [],
+                .None => [],
+            }
+            for it in arr {
+                let id: str = jstr_field(it, "id")
+                let label: str = jstr_field(it, "label")
+                let active: bool = jbool_field(it, "active", false)
+                items.push(CommandItem { name: id, description: label, current: .Some(active) })
+            }
+        }
+    }
+    CommandResult { title: .Some("GPU Backends"), text: note, items: .Some(items), hint }
+}
+
 priv fn models_command(host: CommandHost, arg: str, timeout_ms: u64) -> CommandResult
     needs { agent.Provider, agent.Events, agent.Extensions, CommandActions } {
     let name: str = arg.trim()
@@ -737,6 +834,7 @@ pub fn run_command(
             }
         },
         "models" => return models_command(host, arg, timeout_ms),
+        "backend" | "engine" => return backend_command(host, home, arg),
         "clear" => {
             if host.has_clear { CommandActions.clear() }
             return CommandResult { text: .Some("cleared: the context stays"), clear: true }

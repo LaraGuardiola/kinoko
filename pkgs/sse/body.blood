@@ -252,11 +252,12 @@ pub fn build_body(req: core.ProviderRequest, opts: core.ProviderOptions) -> std.
     if opts.max_output_tokens is .Some(n) && n > 0u64 {
         o.push("max_tokens", std.json.Value.from_u64(n))
     }
+    let is_off: bool = effort is .Some(e) && e == "off"
     let budget: Option<i64> = match req.budget {
         .Some(b) => Option.Some(b),
         .None => opts.thinking_budget,
     }
-    if budget is .Some(b) && (local || opts.thinking_budget is .Some(_)) {
+    if budget is .Some(b) && (local || opts.thinking_budget is .Some(_)) && !(is_off && b == 0i64) {
         let wire_budget: i64 = if b == 0i64 { -1i64 } else { b }
         o.push("reasoning_budget_tokens", std.json.Value.from_i64(wire_budget))
     }

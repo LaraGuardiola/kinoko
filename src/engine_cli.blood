@@ -1,0 +1,333 @@
+/// CLI commands for the single-GPU load balancer & local engine manager:
+/// - `kinoko engine status [--json]`
+/// - `kinoko engine switch <id> [--force] [--wait-ms N]`
+/// - `kinoko engine stop [--force]`
+/// - `kinoko engine media --prompt "..." [--aspect 1:1] [--video] [--out path] [--no-restore]`
+/// - `kinoko engine ask --backend <id> --prompt "..." [--thinking level] [--no-restore]`
+namespace kinoko;
+
+priv fn eng_http_get(url: str, timeout_ms: u64) -> Option<(u16, str)> needs { http.Client } {
+    let req: http.ClientRequest = http.ClientRequest.get(url).with_timeout(http.ClientTimeout {
+        connect_ms: 3_000u64,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    })
+    let resp: http.ClientResponse = try { http.Client.execute(req)? } catch {
+        http.ClientError.Request { .. } => return .None,
+        http.ClientError.Response { .. } => return .None,
+    }
+    let body: str = try { resp.text()? } catch {
+        http.ClientError.Request { .. } => return .None,
+        http.ClientError.Response { .. } => return .None,
+    }
+    .Some((resp.status, body))
+}
+
+priv fn eng_http_post(url: str, payload: str, timeout_ms: u64) -> Option<(u16, str)> needs { http.Client } {
+    let req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_json_body(payload)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 3_000u64,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        })
+    let resp: http.ClientResponse = try { http.Client.execute(req)? } catch {
+        http.ClientError.Request { .. } => return .None,
+        http.ClientError.Response { .. } => return .None,
+    }
+    let body: str = try { resp.text()? } catch {
+        http.ClientError.Request { .. } => return .None,
+        http.ClientError.Response { .. } => return .None,
+    }
+    .Some((resp.status, body))
+}
+
+priv fn eng_parse_u64(raw: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(std.text.trim(raw))? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+priv fn eng_switch_via_hub(port: u16, backend: str, force: bool, wait_ms: u64, update_default: bool) -> Result<str, str>
+    needs { http.Client } {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("backend", core.jsonx.str_value(backend.clone()))
+    o.push("force", core.jsonx.bool_value(force))
+    o.push("waitMs", core.jsonx.u64_value(wait_ms))
+    o.push("updateDefault", core.jsonx.bool_value(update_default))
+    let url: str = "http://127.0.0.1:${port}/api/hub/backends/switch"
+    match eng_http_post(url, core.jsonx.stringify(o.finish()), wait_ms + 160_000u64) {
+        .Some((code, body)) if code >= 200u16 && code < 300u16 => .Ok(body),
+        .Some((_, body)) => {
+            let err: str = match core.jsonx.parse_opt(body.clone()) {
+                .Some(v) => jstr_field(v, "error"),
+                .None => body,
+            }
+            .Err(if err.len() > 0u64 { err } else { "switch failed" })
+        },
+        .None => .Err("kinoko serve hub is not reachable on :${port}"),
+    }
+}
+
+priv fn eng_stop_via_hub(port: u16, force: bool) -> Result<str, str> needs { http.Client } {
+    let o: std.json.ObjectBuilder = core.jsonx.builder()
+    o.push("force", core.jsonx.bool_value(force))
+    let url: str = "http://127.0.0.1:${port}/api/hub/backends/stop"
+    match eng_http_post(url, core.jsonx.stringify(o.finish()), 35_000u64) {
+        .Some((code, body)) if code >= 200u16 && code < 300u16 => .Ok(body),
+        .Some((_, body)) => {
+            let err: str = match core.jsonx.parse_opt(body.clone()) {
+                .Some(v) => jstr_field(v, "error"),
+                .None => body,
+            }
+            .Err(if err.len() > 0u64 { err } else { "stop failed" })
+        },
+        .None => .Err("kinoko serve hub is not reachable on :${port}"),
+    }
+}
+
+priv fn eng_active_id(port: u16) -> str needs { http.Client } {
+    match eng_http_get("http://127.0.0.1:${port}/api/hub/backends", 5_000u64) {
+        .Some((code, body)) if code >= 200u16 && code < 300u16 => {
+            match core.jsonx.parse_opt(body) {
+                .Some(v) => jstr_field(v, "active"),
+                .None => "",
+            }
+        },
+        _ => "",
+    }
+}
+
+priv fn eng_find_backend_fields(port: u16, target: str) -> (str, str) needs { http.Client } {
+    match eng_http_get("http://127.0.0.1:${port}/api/hub/backends", 5_000u64) {
+        .Some((code, body)) if code >= 200u16 && code < 300u16 => {
+            if core.jsonx.parse_opt(body) is .Some(v) {
+                let items: Vec<std.json.Value> = match core.jsonx.object_get(v, "backends") {
+                    .Some(arr) => core.jsonx.array_elems(arr) ?? [],
+                    .None => [],
+                }
+                for it in items {
+                    if jstr_field(it, "id") == target {
+                        return (jstr_field(it, "baseUrl"), jstr_field(it, "model"))
+                    }
+                }
+            }
+            ("", "")
+        },
+        _ => ("", ""),
+    }
+}
+
+pub fn run_engine_cli(args: Vec<str>, home: str, exe: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client } {
+    let sub: str = if args.len() > 0u64 { args[0u64].clone() } else { "status" }
+    let port: u16 = hub_port_from_state(home.clone())
+
+    if sub == "status" {
+        let as_json: bool = false
+        for a in args { if a == "--json" { as_json = true } }
+        let res = eng_http_get("http://127.0.0.1:${port}/api/hub/backends", 5_000u64)
+        let .Some((code, body)) = res else {
+            root_err("kinoko engine: hub not running on :${port}\n")
+            return 1u8
+        }
+        if code != 200u16 { root_err("kinoko engine: HTTP ${code}\n"); return 1u8 }
+        if as_json { root_out("${body}\n"); return 0u8 }
+        let .Some(v) = core.jsonx.parse_opt(body) else { root_err("invalid JSON\n"); return 1u8 }
+        let active: str = jstr_field(v, "active")
+        let gpu_v: std.json.Value = core.jsonx.object_get(v, "gpu") ?? std.json.Value.Null
+        let gname: str = jstr_field(gpu_v, "name")
+        let vused: u64 = core.jsonx.object_get_u64(gpu_v, "vramUsedMb") ?? 0u64
+        let vtot: u64 = core.jsonx.object_get_u64(gpu_v, "vramTotalMb") ?? 0u64
+        let busy: u64 = core.jsonx.object_get_u64(v, "busy") ?? 0u64
+        root_out("GPU: ${gname} (${vused}/${vtot} MiB VRAM)  active: ${if active.len() > 0u64 { active } else { "none" }}  busy: ${busy}\n")
+        let items: Vec<std.json.Value> = match core.jsonx.object_get(v, "backends") {
+            .Some(arr) => core.jsonx.array_elems(arr) ?? [],
+            .None => [],
+        }
+        for it in items {
+            let mark: str = if jbool_field(it, "active", false) { "*" } else { " " }
+            let id: str = pad_right(jstr_field(it, "id"), 14u64)
+            let kind: str = pad_right(jstr_field(it, "kind"), 6u64)
+            let label: str = jstr_field(it, "label")
+            root_out(" ${mark} ${id} ${kind} ${label}\n")
+        }
+        return 0u8
+    }
+
+    if sub == "switch" {
+        if args.len() < 2u64 {
+            root_err("usage: kinoko engine switch <id> [--force] [--wait-ms N] [--no-default]\n")
+            return 2u8
+        }
+        let target: str = args[1u64].clone()
+        let force: bool = false
+        let wait_ms: u64 = 60_000u64
+        let update_default: bool = true
+        let i: u64 = 2u64
+        while i < args.len() {
+            let a: str = args[i].clone()
+            if a == "--force" { force = true }
+            else if a == "--no-default" { update_default = false }
+            else if a == "--wait-ms" && i + 1u64 < args.len() { wait_ms = eng_parse_u64(args[i + 1u64].clone(), 60_000u64); i += 1u64 }
+            i += 1u64
+        }
+        match eng_switch_via_hub(port, target.clone(), force, wait_ms, update_default) {
+            .Ok(_) => { root_out("switched GPU backend -> ${target}\n"); 0u8 },
+            .Err(why) => { root_err("kinoko engine switch: ${why}\n"); 1u8 },
+        }
+    } else if sub == "stop" {
+        let force: bool = false
+        for a in args { if a == "--force" { force = true } }
+        match eng_stop_via_hub(port, force) {
+            .Ok(_) => { root_out("GPU backend stopped\n"); 0u8 },
+            .Err(why) => { root_err("kinoko engine stop: ${why}\n"); 1u8 },
+        }
+    } else if sub == "media" {
+        let prompt: str = ""
+        let aspect: str = "1:1"
+        let is_video: bool = false
+        let out_path: str = ""
+        let restore: bool = true
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a: str = args[i].clone()
+            if a == "--prompt" && i + 1u64 < args.len() { prompt = args[i + 1u64].clone(); i += 1u64 }
+            else if a == "--aspect" && i + 1u64 < args.len() { aspect = args[i + 1u64].clone(); i += 1u64 }
+            else if a == "--out" && i + 1u64 < args.len() { out_path = args[i + 1u64].clone(); i += 1u64 }
+            else if a == "--video" { is_video = true }
+            else if a == "--no-restore" { restore = false }
+            i += 1u64
+        }
+        if prompt.len() == 0u64 {
+            root_err("usage: kinoko engine media --prompt \"...\" [--aspect 1:1] [--video] [--out /path.png] [--no-restore]\n")
+            return 2u8
+        }
+        let prev: str = eng_active_id(port)
+        match eng_switch_via_hub(port, "kinoko-gen", false, 60_000u64, false) {
+            .Ok(_) => (),
+            .Err(why) => { root_err("kinoko engine media: could not switch to kinoko-gen: ${why}\n"); return 1u8 },
+        }
+        let endpoint: str = if is_video { "http://127.0.0.1:8189/api/generate-video" } else { "http://127.0.0.1:8189/api/generate" }
+        let po: std.json.ObjectBuilder = core.jsonx.builder()
+        po.push("prompt", core.jsonx.str_value(prompt))
+        po.push("aspect", core.jsonx.str_value(aspect))
+        if is_video {
+            po.push("mode", core.jsonx.str_value("texto"))
+            po.push("quality", core.jsonx.str_value("borrador"))
+            po.push("seconds", core.jsonx.u64_value(3u64))
+            po.push("audio", core.jsonx.bool_value(true))
+        }
+        let job_id: str = match eng_http_post(endpoint, core.jsonx.stringify(po.finish()), 30_000u64) {
+            .Some((c, body)) if c >= 200u16 && c < 300u16 => match core.jsonx.parse_opt(body) {
+                .Some(v) => jstr_field(v, "id"),
+                .None => "",
+            },
+            _ => "",
+        }
+        let saved_path: str = ""
+        let gen_err: str = if job_id.len() == 0u64 { "failed to submit job to Kinoko Gen (:8189)" } else { "" }
+        if job_id.len() > 0u64 {
+            for _ in 0u64..400u64 {
+                std.time.sleep(std.time.millis(1500i64))
+                match eng_http_get("http://127.0.0.1:8189/api/job/${job_id}", 5_000u64) {
+                    .Some((c, body)) if c == 200u16 => {
+                        if core.jsonx.parse_opt(body) is .Some(jv) {
+                            let st: str = jstr_field(jv, "state")
+                            if st == "done" {
+                                let imgs: Vec<std.json.Value> = match core.jsonx.object_get(jv, "images") {
+                                    .Some(arr) => core.jsonx.array_elems(arr) ?? [],
+                                    .None => [],
+                                }
+                                if imgs.len() > 0u64 {
+                                    let fname: str = jstr_field(imgs[0u64], "filename")
+                                    let subf: str = jstr_field(imgs[0u64], "subfolder")
+                                    let dest_dir: str = std.path.join(std.path.join(home.clone(), ".kinoko"), "media")
+                                    let _ = try { std.sys.Fs.make_dir_all(dest_dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+                                    let dest: str = if out_path.len() > 0u64 { out_path.clone() } else { std.path.join(dest_dir, fname.clone()) }
+                                    let media_url: str = "http://127.0.0.1:8189/media?filename=${fname}&subfolder=${subf}"
+                                    let dl: std.sys.Command = std.sys.command("curl")
+                                    std.sys.arg(mut dl, "-fsSL")
+                                    std.sys.arg(mut dl, "-o")
+                                    std.sys.arg(mut dl, dest.clone())
+                                    std.sys.arg(mut dl, media_url)
+                                    let _ = try { std.sys.Process.run_status(dl)?; true } catch { std.sys.IoError { .. } => false }
+                                    saved_path = dest
+                                }
+                                break
+                            } else if st == "error" || st == "cancelled" {
+                                gen_err = jstr_field(jv, "error")
+                                if gen_err.len() == 0u64 { gen_err = "media job ${st}" }
+                                break
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+        if restore && prev.len() > 0u64 && prev != "kinoko-gen" {
+            let _ = eng_switch_via_hub(port, prev, false, 60_000u64, false)
+        } else if restore {
+            let _ = eng_stop_via_hub(port, false)
+        }
+        if gen_err.len() > 0u64 {
+            root_err("kinoko engine media: ${gen_err}\n")
+            return 1u8
+        }
+        root_out("${saved_path}\n")
+        0u8
+    } else if sub == "ask" {
+        let backend: str = ""
+        let prompt: str = ""
+        let thinking: str = ""
+        let restore: bool = true
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a: str = args[i].clone()
+            if a == "--backend" && i + 1u64 < args.len() { backend = args[i + 1u64].clone(); i += 1u64 }
+            else if a == "--prompt" && i + 1u64 < args.len() { prompt = args[i + 1u64].clone(); i += 1u64 }
+            else if a == "--thinking" && i + 1u64 < args.len() { thinking = args[i + 1u64].clone(); i += 1u64 }
+            else if a == "--no-restore" { restore = false }
+            i += 1u64
+        }
+        if backend.len() == 0u64 || prompt.len() == 0u64 {
+            root_err("usage: kinoko engine ask --backend <id> --prompt \"...\" [--thinking level] [--no-restore]\n")
+            return 2u8
+        }
+        let prev: str = eng_active_id(port)
+        match eng_switch_via_hub(port, backend.clone(), false, 60_000u64, false) {
+            .Ok(_) => (),
+            .Err(why) => { root_err("kinoko engine ask: ${why}\n"); return 1u8 },
+        }
+        let (base_url, model): (str, str) = eng_find_backend_fields(port, backend.clone())
+        let cmd: std.sys.Command = std.sys.command(exe)
+        std.sys.arg(mut cmd, "--mode")
+        std.sys.arg(mut cmd, "print")
+        std.sys.arg(mut cmd, "--no-serve")
+        std.sys.arg(mut cmd, "--ephemeral")
+        if base_url.len() > 0u64 { std.sys.arg(mut cmd, "--base-url"); std.sys.arg(mut cmd, base_url) }
+        if model.len() > 0u64 { std.sys.arg(mut cmd, "--model"); std.sys.arg(mut cmd, model) }
+        if thinking.len() > 0u64 { std.sys.arg(mut cmd, "--thinking"); std.sys.arg(mut cmd, thinking) }
+        std.sys.arg(mut cmd, prompt)
+        let out_res: Result<std.sys.Output, std.sys.IoError> = try {
+            Result.Ok(std.sys.Process.run_status(cmd)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if restore && prev.len() > 0u64 && prev != backend {
+            let _ = eng_switch_via_hub(port, prev, false, 60_000u64, false)
+        }
+        match out_res {
+            .Ok(out) => {
+                if out.stdout.len() > 0u64 { root_out(out.stdout) }
+                if out.stderr.len() > 0u64 { root_err(out.stderr) }
+                match out.status { std.sys.Exit.Code { code } if code == 0 => 0u8, _ => 1u8 }
+            },
+            .Err(_) => { root_err("kinoko engine ask: failed to run kinoko\n"); 1u8 },
+        }
+    } else {
+        root_err("usage: kinoko engine {status|switch|stop|media|ask} ...\n")
+        2u8
+    }
+}

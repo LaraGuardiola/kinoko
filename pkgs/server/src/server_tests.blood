@@ -666,6 +666,46 @@ test "app-launched tmux panes have origin app, stay external, and reconcile with
     }
 }
 
+test "gpu balancer matches backend profiles by port/slots/context and serializes switches" {
+    provide { std.sys.Clock.Live } {
+        let defs: Vec<BackendDef> = default_backends("/home/u")
+        assert defs.len() == 6u64
+        assert match_backend_def(defs.clone(), 8085u64, "qwen4-35b-a3b-uncensored-iq3xxs", 262144u64, 1u64) == .Some("qwen4")
+        assert match_backend_def(defs.clone(), 8085u64, "qwen4-35b-a3b-uncensored-iq3xxs", 131072u64, 2u64) == .Some("qwen4-x2")
+        assert match_backend_def(defs.clone(), 8085u64, "qwen4-35b-a3b-uncensored-iq3xxs", 131072u64, 4u64) == .Some("qwen4-x4")
+        assert match_backend_def(defs.clone(), 8085u64, "qwen4-35b-a3b-uncensored-iq3xxs", 32768u64, 4u64) == .Some("qwen4-swarm4")
+        assert match_backend_def(defs.clone(), 8084u64, "nemochonk-chips-abliterated-iq2_xxs", 131072u64, 1u64) == .Some("nemochonk")
+        assert match_backend_def(defs.clone(), 8189u64, "qwen-image", 0u64, 1u64) == .Some("kinoko-gen")
+
+        let state = hub_new(["kinoko"], "0.8.3")
+        assert hub_balancer_try_lock(state, "nemochonk", "draining")
+        assert !hub_balancer_try_lock(state, "qwen4", "draining")
+        hub_balancer_set_phase(state, "starting")
+        let (busy, target, phase, _since) = hub_balancer_snapshot(state)
+        assert busy && target == "nemochonk" && phase == "starting"
+        hub_balancer_unlock(state)
+        let (busy2, _t2, _p2, _s2) = hub_balancer_snapshot(state)
+        assert !busy2
+
+        hub_enqueue_switch_job(state, SwitchJob {
+            conn_id: 7u64,
+            req_id: "r1",
+            stop_only: false,
+            backend_id: "qwen4-x4",
+            agent: "1",
+            force: false,
+            wait_ms: 1000u64,
+            update_default: true,
+        })
+        match hub_take_switch_job(state) {
+            .Some(j) => assert j.backend_id == "qwen4-x4" && j.conn_id == 7u64,
+            .None => assert false,
+        }
+        assert hub_take_switch_job(state) is .None
+        std.sync.Shared.release_mutex(move state)
+    }
+}
+
 priv fn body_len_pair(code: str) -> u64 {
     let body: str = "{\"code\":${std.json.encode<str>(code)},\"name\":\"Test Phone\"}"
     body.len()

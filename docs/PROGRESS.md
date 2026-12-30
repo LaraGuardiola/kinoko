@@ -2192,3 +2192,16 @@ Deferred, for whenever a second wire format is actually needed:
   - Updated `kinoko-android` (`Protocol.kt`: `discovered = origin == "discovered" || kind != "kinoko"`, keeping `terminal = origin == "terminal" || origin == "discovered"`) so app-launched tmux sessions show "Stop this session/agent" (and no terminal icon) while still trusting hub idle state and showing refresh.
 - **Chat composer input border radius** (`kinoko-android` `ui/ChatScreen.kt`): aligned `Composer` `TextField` shape and border from `24.dp` to `16.dp` to match `ToolCard`, `CommandPanel`, FAB, and Kinoko Studio's `.composer-box`.
 - Verification: added tests in `pkgs/server/src/server_tests.blood` and `kinoko-android` `ProtocolTest.kt`; `blood check`, `blood lint` (0 warnings), `blood test --engine native --release` **487/487 passed**; rebuilt/installed `~/.local/bin/kinoko` and restarted `kinoko-serve.service`; `./gradlew testDebugUnitTest assembleDebug assembleRelease` passed; installed release APK on OnePlus 12R via ADB and sent `kinoko.apk` to Lenovo Legion Tab 88 3 via Flux.
+
+## feat/gpu-balancer-model-switch: single-GPU load balancer, Squad x2/x4, and dynamic thinking — DONE
+- **Single-GPU Load Balancer (`pkgs/server/src/balancer.blood`, `hub.blood`, `routes.blood`, `ws.blood`, `main.blood`)**:
+  - Serializes exclusive local GPU backends (`qwen4` 1x Turbo 262K, `qwen4-x2` Squad x2 128K, `qwen4-x4` Squad x4 128K, `qwen4-swarm4` 32K, `nemochonk` Amanita 95B 131K, `kinoko-gen` Qwen-Image/LTX-Video) via `~/.kinoko/backends.json` on the single RTX 4070 Laptop 8 GB GPU.
+  - Live probing via `nvidia-smi`, `/v1/models`, `/slots`, and `:8189`; atomic switch lock + active-run drain guard (`hub_running_agent_count` + `/slots` busy + `:8189`), stops conflicting engines, waits for VRAM ≤ 2500 MiB, launches target detached, updates `~/.kinoko/config.json`, and broadcasts `{"type":"backends",...}` frames over WebSocket.
+  - Exposed via `GET /v1/backends`, `POST /v1/backends/switch`, `POST /v1/backends/stop`, loopback `/api/hub/backends*`, and WebSocket frames `backends` / `backend_switch` / `backend_stop`.
+- **CLI, TUI & Agent handoff (`src/engine_cli.blood`, `src/commands.blood`, `~/.kinoko/skills/gpu-balancer/SKILL.md`)**:
+  - Added `kinoko engine status|switch|stop|media|ask` so an agent (e.g. Qwen4) can safely drain/stop its own LLM, run `kinoko-gen` (image/video) or ask `nemochonk`, and restore its previous engine automatically.
+  - Added `/backend` (alias `/engine`) slash command in TUI & RPC.
+- **Dynamic Thinking fix (`pkgs/sse/body.blood`, `src/args.blood`, `src/main.blood`)**:
+  - Added `--thinking <off|low|medium|high|extreme>` CLI flag and honored `~/.kinoko/thinking.json` in all modes including `ArgsMode.Print` (previously Print mode skipped `thinking.json`, leaving Studio workflows on unlimited server defaults).
+  - Omitted `"reasoning_budget_tokens": -1` when `effort == "off"` so Golden Teacher and Amanita disable thinking cleanly per request.
+- Verification: added `gpu balancer matches backend profiles by port/slots/context and serializes switches` in `pkgs/server/src/server_tests.blood` and updated `src/testing/commands_tests.blood`; `blood check`, `blood lint` (0 warnings), `blood test --engine native --release` **488/488 passed**; rebuilt & installed `~/.local/bin/kinoko`.

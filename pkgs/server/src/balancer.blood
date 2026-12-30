@@ -1,0 +1,592 @@
+/// Single-GPU Load Balancer & Backend Lifecycle Manager for `kinoko serve`.
+/// Ensures at most one heavy local GPU engine (Qwen4 1x/x2/x4/swarm4, NemoChonk, Kinoko Gen)
+/// holds VRAM at a time: drains active inference/media jobs, stops conflicting engines, waits
+/// for VRAM release via `nvidia-smi`, starts the requested engine, and syncs `~/.kinoko/config.json`.
+namespace server
+
+const BAL_PROBE_NS: u64 = 1_500_000_000u64
+const BAL_STOP_NS: u64 = 25_000_000_000u64
+const BAL_START_NS: u64 = 150_000_000_000u64
+const BAL_VRAM_FREE_FLOOR_MB: u64 = 2500u64
+
+pub struct BackendDef {
+    pub id: str,
+    pub label: str,
+    pub kind: str, // "llm" | "media"
+    pub model: str,
+    pub base_url: str,
+    pub port: u64,
+    pub slots: u64,
+    pub context_window: u64,
+    pub start_cmd: str,
+    pub stop_cmd: str,
+    pub gpu_exclusive: bool,
+}
+
+pub struct GpuStats {
+    pub name: str = "",
+    pub vram_used_mb: u64 = 0u64,
+    pub vram_total_mb: u64 = 0u64,
+    pub util_pct: u64 = 0u64,
+    pub temp_c: u64 = 0u64,
+}
+
+pub struct SwitchJob {
+    pub conn_id: u64,
+    pub req_id: str,
+    pub stop_only: bool,
+    pub backend_id: str,
+    pub agent: str,
+    pub force: bool,
+    pub wait_ms: u64,
+    pub update_default: bool,
+}
+
+priv fn bal_run(argv: Vec<str>, timeout_ns: u64) -> Option<str> needs { std.sys.Process } {
+    if argv.len() == 0u64 { return .None }
+    let c: std.sys.Command = std.sys.command(argv[0].clone())
+    std.sys.timeout(mut c, timeout_ns)
+    for i in 1..argv.len() { std.sys.arg(mut c, argv[i].clone()) }
+    let res: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok(std.sys.Process.run_status(c)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(out) => match out.status {
+            std.sys.Exit.Code { code } if code == 0 => .Some(out.stdout),
+            _ => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn bal_u64(raw: str) -> u64 {
+    let t: str = std.text.trim(raw)
+    let dot_parts: Vec<str> = std.text.split(t, ".")
+    let head: str = if dot_parts.len() > 0u64 { std.text.trim(dot_parts[0].clone()) } else { t }
+    try { std.num.parse_u64(head)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+}
+
+priv fn bal_curl_json(url: str) -> Option<std.json.Value> needs { std.sys.Process } {
+    match bal_run(["curl", "-sf", "--max-time", "1", url.clone()], BAL_PROBE_NS) {
+        .Some(body) => parse(body),
+        .None => .None,
+    }
+}
+
+pub fn default_backends(home: str) -> Vec<BackendDef> {
+    let gt: str = "${home}/Projects/golden-teacher/scripts/gt-launch.sh"
+    let ncx: str = "${home}/Projects/amanita/tools/run-nemochonk-chips-abliterated-iq2-xxs-amanita.sh"
+    let gen: str = "${home}/Projects/ComfyUI/.claude/worktrees/webui-ltx-video/webui/run.sh"
+    [
+        BackendDef {
+            id: "qwen4",
+            label: "Qwen4 35B · 1x Turbo (262K)",
+            kind: "llm",
+            model: "qwen4-35b-a3b-uncensored-iq3xxs",
+            base_url: "http://127.0.0.1:8085/v1",
+            port: 8085u64,
+            slots: 1u64,
+            context_window: 262144u64,
+            start_cmd: "sh '${gt}' start-bg iq3",
+            stop_cmd: "sh '${gt}' stop",
+            gpu_exclusive: true,
+        },
+        BackendDef {
+            id: "qwen4-x2",
+            label: "Qwen4 35B · Squad x2 (128K)",
+            kind: "llm",
+            model: "qwen4-35b-a3b-uncensored-iq3xxs",
+            base_url: "http://127.0.0.1:8085/v1",
+            port: 8085u64,
+            slots: 2u64,
+            context_window: 131072u64,
+            start_cmd: "sh '${gt}' start-bg squad2",
+            stop_cmd: "sh '${gt}' stop",
+            gpu_exclusive: true,
+        },
+        BackendDef {
+            id: "qwen4-x4",
+            label: "Qwen4 35B · Squad x4 (128K)",
+            kind: "llm",
+            model: "qwen4-35b-a3b-uncensored-iq3xxs",
+            base_url: "http://127.0.0.1:8085/v1",
+            port: 8085u64,
+            slots: 4u64,
+            context_window: 131072u64,
+            start_cmd: "sh '${gt}' start-bg squad4",
+            stop_cmd: "sh '${gt}' stop",
+            gpu_exclusive: true,
+        },
+        BackendDef {
+            id: "qwen4-swarm4",
+            label: "Qwen4 35B · Swarm x4 (32K CoW)",
+            kind: "llm",
+            model: "qwen4-35b-a3b-uncensored-iq3xxs",
+            base_url: "http://127.0.0.1:8085/v1",
+            port: 8085u64,
+            slots: 4u64,
+            context_window: 32768u64,
+            start_cmd: "sh '${gt}' start-bg swarm4",
+            stop_cmd: "sh '${gt}' stop",
+            gpu_exclusive: true,
+        },
+        BackendDef {
+            id: "nemochonk",
+            label: "NemoChonk 95B · Architect (131K)",
+            kind: "llm",
+            model: "nemochonk-chips-abliterated-iq2_xxs",
+            base_url: "http://127.0.0.1:8084/v1",
+            port: 8084u64,
+            slots: 1u64,
+            context_window: 131072u64,
+            start_cmd: "bash '${ncx}' start",
+            stop_cmd: "bash '${ncx}' stop",
+            gpu_exclusive: true,
+        },
+        BackendDef {
+            id: "kinoko-gen",
+            label: "Kinoko Gen · Qwen-Image / LTX-2.5",
+            kind: "media",
+            model: "qwen-image",
+            base_url: "http://127.0.0.1:8189",
+            port: 8189u64,
+            slots: 1u64,
+            context_window: 0u64,
+            start_cmd: "KINOKO_GEN_NO_OPEN=1 bash '${gen}' start",
+            stop_cmd: "bash '${gen}' stop",
+            gpu_exclusive: true,
+        },
+    ]
+}
+
+priv fn backend_def_to_json(b: BackendDef) -> std.json.Value {
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("id", jstr(b.id))
+    o.push("label", jstr(b.label))
+    o.push("kind", jstr(b.kind))
+    o.push("model", jstr(b.model))
+    o.push("baseUrl", jstr(b.base_url))
+    o.push("port", ju64(b.port))
+    o.push("slots", ju64(b.slots))
+    o.push("contextWindow", ju64(b.context_window))
+    o.push("startCmd", jstr(b.start_cmd))
+    o.push("stopCmd", jstr(b.stop_cmd))
+    o.push("gpuExclusive", jbool(b.gpu_exclusive))
+    o.finish()
+}
+
+pub fn load_backends(home: str) -> Vec<BackendDef> needs { std.sys.Fs } {
+    let path: str = std.path.join(std.path.join(home.clone(), ".kinoko"), "backends.json")
+    let raw: str = std.sys.Fs.read_text(path.clone()) ?? ""
+    if raw.len() > 0u64 {
+        if parse(raw) is .Some(v) {
+            let items: Vec<std.json.Value> = core.jsonx.array_elems(v) ?? []
+            let out: Vec<BackendDef> = []
+            for item in items {
+                let id: str = field_str(item, "id") ?? ""
+                if id.len() == 0u64 { continue }
+                out.push(BackendDef {
+                    id,
+                    label: field_str(item, "label") ?? "",
+                    kind: field_str(item, "kind") ?? "llm",
+                    model: field_str(item, "model") ?? "",
+                    base_url: field_str(item, "baseUrl") ?? "",
+                    port: field_u64(item, "port") ?? 0u64,
+                    slots: field_u64(item, "slots") ?? 1u64,
+                    context_window: field_u64(item, "contextWindow") ?? 0u64,
+                    start_cmd: field_str(item, "startCmd") ?? "",
+                    stop_cmd: field_str(item, "stopCmd") ?? "",
+                    gpu_exclusive: field_bool(item, "gpuExclusive") ?? true,
+                })
+            }
+            if out.len() > 0u64 { return out }
+        }
+    }
+    let defs: Vec<BackendDef> = default_backends(home.clone())
+    let arr: std.json.Value = jarr()
+    for d in defs.clone() { jpush(mut arr, backend_def_to_json(d)) }
+    let dir: str = std.path.join(home, ".kinoko")
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.write_atomic(path, "${encode(arr)}\n")?; true } catch { std.sys.IoError { .. } => false }
+    defs
+}
+
+pub fn probe_gpu() -> GpuStats needs { std.sys.Process } {
+    let raw_opt: Option<str> = bal_run([
+        "nvidia-smi",
+        "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+        "--format=csv,noheader,nounits",
+    ], BAL_PROBE_NS)
+    let .Some(raw) = raw_opt else { return GpuStats {} }
+    let lines: Vec<str> = std.text.split(std.text.trim(raw), "\n")
+    if lines.len() == 0u64 { return GpuStats {} }
+    let cols: Vec<str> = std.text.split(lines[0].clone(), ",")
+    if cols.len() < 5u64 { return GpuStats {} }
+    GpuStats {
+        name: std.text.trim(cols[0].clone()),
+        vram_used_mb: bal_u64(cols[1].clone()),
+        vram_total_mb: bal_u64(cols[2].clone()),
+        util_pct: bal_u64(cols[3].clone()),
+        temp_c: bal_u64(cols[4].clone()),
+    }
+}
+
+priv fn count_processing_slots(slots_v: Option<std.json.Value>) -> (u64, u64) {
+    let .Some(v) = slots_v else { return (0u64, 0u64) }
+    let items: Vec<std.json.Value> = core.jsonx.array_elems(v) ?? []
+    let busy: u64 = 0u64
+    for s in items.clone() {
+        if (field_bool(s, "is_processing") ?? false) || (field_str(s, "state") ?? "") == "processing" {
+            busy += 1u64
+        }
+    }
+    (items.len(), busy)
+}
+
+pub fn match_backend_def(
+    defs: Vec<BackendDef>,
+    port: u64,
+    loaded_model: str,
+    loaded_ctx: u64,
+    loaded_slots: u64,
+) -> Option<str> {
+    // Exact match on port + slots + contextWindow first
+    for d in defs.clone() {
+        if d.port == port && d.slots == loaded_slots && (d.context_window == 0u64 || d.context_window == loaded_ctx) {
+            return .Some(d.id.clone())
+        }
+    }
+    // Match port + slots
+    for d in defs.clone() {
+        if d.port == port && d.slots == loaded_slots {
+            return .Some(d.id.clone())
+        }
+    }
+    // Match port + model
+    for d in defs.clone() {
+        if d.port == port && (loaded_model.len() == 0u64 || d.model == loaded_model) {
+            return .Some(d.id.clone())
+        }
+    }
+    for d in defs.clone() {
+        if d.port == port { return .Some(d.id.clone()) }
+    }
+    .None
+}
+
+priv fn probe_port_state(port: u64, kind: str) -> (bool, str, u64, u64, u64) needs { std.sys.Process } {
+    if kind == "media" {
+        match bal_curl_json("http://127.0.0.1:${port}/api/status") {
+            .Some(v) => {
+                let busy: u64 = if core.jsonx.object_get(v, "running") is .Some(r) && !(r is .Null) { 1u64 } else { 0u64 }
+                (true, "qwen-image", 0u64, 1u64, busy)
+            },
+            .None => (false, "", 0u64, 0u64, 0u64),
+        }
+    } else {
+        match bal_curl_json("http://127.0.0.1:${port}/health") {
+            .Some(v) => {
+                let model: str = field_str(v, "model") ?? ""
+                let ctx: u64 = field_u64(v, "max_context") ?? 0u64
+                let (nslots, busy): (u64, u64) = count_processing_slots(bal_curl_json("http://127.0.0.1:${port}/slots"))
+                let slots_eff: u64 = if nslots > 0u64 { nslots } else { 1u64 }
+                (true, model, ctx, slots_eff, busy)
+            },
+            .None => (false, "", 0u64, 0u64, 0u64),
+        }
+    }
+}
+
+pub fn balancer_status_json(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process } {
+    let home: str = hub_home(state)
+    let defs: Vec<BackendDef> = load_backends(home)
+    let gpu: GpuStats = probe_gpu()
+    let (up85, m85, c85, s85, b85): (bool, str, u64, u64, u64) = probe_port_state(8085u64, "llm")
+    let (up84, m84, c84, s84, b84): (bool, str, u64, u64, u64) = probe_port_state(8084u64, "llm")
+    let (up89, m89, c89, s89, b89): (bool, str, u64, u64, u64) = probe_port_state(8189u64, "media")
+
+    let active_id: str = if up85 {
+        match_backend_def(defs.clone(), 8085u64, m85.clone(), c85, s85) ?? "qwen4"
+    } else if up84 {
+        match_backend_def(defs.clone(), 8084u64, m84.clone(), c84, s84) ?? "nemochonk"
+    } else if up89 {
+        match_backend_def(defs.clone(), 8189u64, m89.clone(), c89, s89) ?? "kinoko-gen"
+    } else {
+        ""
+    }
+    let hub_busy: u64 = hub_running_agent_count(state, "")
+    let total_busy: u64 = hub_busy + b85 + b84 + b89
+    let (sw_busy, sw_target, sw_phase, sw_since): (bool, str, str, u64) = hub_balancer_snapshot(state)
+
+    let arr: std.json.Value = jarr()
+    for d in defs {
+        let is_active: bool = d.id == active_id && active_id.len() > 0u64
+        let bo: std.json.ObjectBuilder = jobj()
+        bo.push("id", jstr(d.id))
+        bo.push("label", jstr(d.label))
+        bo.push("kind", jstr(d.kind))
+        bo.push("model", jstr(d.model))
+        bo.push("baseUrl", jstr(d.base_url))
+        bo.push("port", ju64(d.port))
+        bo.push("slots", ju64(d.slots))
+        bo.push("contextWindow", ju64(d.context_window))
+        bo.push("gpuExclusive", jbool(d.gpu_exclusive))
+        bo.push("active", jbool(is_active))
+        if is_active {
+            let lm: str = if d.port == 8085u64 { m85 } else if d.port == 8084u64 { m84 } else { m89 }
+            let lc: u64 = if d.port == 8085u64 { c85 } else if d.port == 8084u64 { c84 } else { c89 }
+            let ls: u64 = if d.port == 8085u64 { s85 } else if d.port == 8084u64 { s84 } else { s89 }
+            bo.push("loadedModel", jstr(lm))
+            bo.push("loadedContext", ju64(lc))
+            bo.push("loadedSlots", ju64(ls))
+        }
+        jpush(mut arr, bo.finish())
+    }
+
+    let go: std.json.ObjectBuilder = jobj()
+    go.push("name", jstr(gpu.name))
+    go.push("vramUsedMb", ju64(gpu.vram_used_mb))
+    go.push("vramTotalMb", ju64(gpu.vram_total_mb))
+    go.push("utilPct", ju64(gpu.util_pct))
+    go.push("tempC", ju64(gpu.temp_c))
+
+    let o: std.json.ObjectBuilder = jobj()
+    o.push("type", jstr("backends"))
+    o.push("gpu", go.finish())
+    if active_id.len() > 0u64 { o.push("active", jstr(active_id)) } else { o.push("active", .Null) }
+    o.push("busy", ju64(total_busy))
+    if sw_busy {
+        let so: std.json.ObjectBuilder = jobj()
+        so.push("to", jstr(sw_target))
+        so.push("phase", jstr(sw_phase))
+        so.push("since", ju64(sw_since))
+        o.push("switching", so.finish())
+    } else {
+        o.push("switching", .Null)
+    }
+    o.push("backends", arr)
+    o.finish()
+}
+
+priv fn broadcast_backends_now(state: std.sync.Shared<std.sync.Mutex<HubState>>)
+    needs { std.sys.Fs, std.sys.Process } {
+    let payload: str = encode(balancer_status_json(state))
+    let _ = hub_emit(state, 0u8, "", "", payload)
+}
+
+priv fn update_kinoko_default_model(home: str, b: BackendDef) needs { std.sys.Fs } {
+    if b.kind != "llm" || b.base_url.len() == 0u64 || b.model.len() == 0u64 { return }
+    let cfg_path: str = std.path.join(std.path.join(home, ".kinoko"), "config.json")
+    let raw: str = std.sys.Fs.read_text(cfg_path.clone()) ?? "{}"
+    let mut_obj: std.json.Value = match parse(raw) {
+        .Some(v) if v.is_object() => v,
+        _ => jobj().finish(),
+    }
+    let _ = core.jsonx.set_field(mut mut_obj, "baseUrl", jstr(b.base_url))
+    let _ = core.jsonx.set_field(mut mut_obj, "model", jstr(b.model))
+    if b.context_window > 0u64 {
+        let _ = core.jsonx.set_field(mut mut_obj, "contextWindow", ju64(b.context_window))
+    }
+    if b.label.len() > 0u64 {
+        let _ = core.jsonx.set_field(mut mut_obj, "label", jstr(b.label))
+    }
+    let _ = try { std.sys.Fs.write_atomic(cfg_path, "${encode(mut_obj)}\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn live_busy_count(state: std.sync.Shared<std.sync.Mutex<HubState>>, exclude_agent: str) -> u64
+    needs { std.sys.Process } {
+    let hub_busy: u64 = hub_running_agent_count(state, exclude_agent)
+    let (_u85, _m85, _c85, _s85, b85) = probe_port_state(8085u64, "llm")
+    let (_u84, _m84, _c84, _s84, b84) = probe_port_state(8084u64, "llm")
+    let (_u89, _m89, _c89, _s89, b89) = probe_port_state(8189u64, "media")
+    hub_busy + b85 + b84 + b89
+}
+
+priv fn stop_all_gpu_backends(defs: Vec<BackendDef>) needs { std.sys.Process } {
+    let stopped_cmds: Vec<str> = []
+    for d in defs {
+        if !d.gpu_exclusive || d.stop_cmd.len() == 0u64 { continue }
+        if stopped_cmds.contains(d.stop_cmd.clone()) { continue }
+        let (up, _m, _c, _s, _b) = probe_port_state(d.port, d.kind)
+        if up {
+            stopped_cmds.push(d.stop_cmd.clone())
+            let _ = bal_run(["sh", "-c", d.stop_cmd.clone()], BAL_STOP_NS)
+        }
+    }
+}
+
+priv fn wait_vram_clear(max_ms: u64) needs { std.sys.Process, std.sys.Clock } {
+    let waited: u64 = 0u64
+    while waited < max_ms {
+        let g: GpuStats = probe_gpu()
+        if g.vram_total_mb == 0u64 || g.vram_used_mb <= BAL_VRAM_FREE_FLOOR_MB { return }
+        std.time.sleep(std.time.millis(400i64))
+        waited += 400u64
+    }
+}
+
+pub fn balancer_switch(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    target_id: str,
+    force: bool,
+    wait_ms: u64,
+    caller_agent: str,
+    update_default: bool,
+) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let home: str = hub_home(state)
+    let defs: Vec<BackendDef> = load_backends(home.clone())
+    let target_opt: Option<BackendDef> = .None
+    for d in defs.clone() {
+        if d.id == target_id || (target_id.len() > 0u64 && d.model == target_id && d.slots == 1u64) {
+            target_opt = .Some(d.clone())
+            break
+        }
+    }
+    let .Some(target) = target_opt else { return .Err("unknown backend '${target_id}'") }
+    if !hub_balancer_try_lock(state, target.id.clone(), "checking") {
+        return .Err("GPU switch already in progress; wait a moment")
+    }
+    // Check if already active with exact slots/ctx
+    let (up, lm, lc, ls, _lb) = probe_port_state(target.port, target.kind)
+    let already: bool = up
+        && ls == target.slots
+        && (target.context_window == 0u64 || lc == target.context_window)
+        && (target.kind == "media" || lm == target.model || lm.len() == 0u64)
+    if already {
+        if update_default { update_kinoko_default_model(home, target) }
+        hub_balancer_unlock(state)
+        let snap: std.json.Value = balancer_status_json(state)
+        let _ = hub_emit(state, 0u8, "", "", encode(snap.clone()))
+        return .Ok(snap)
+    }
+    // Drain active GPU load unless forced
+    if !force {
+        hub_balancer_set_phase(state, "draining")
+        broadcast_backends_now(state)
+        let waited: u64 = 0u64
+        let cap: u64 = if wait_ms > 180_000u64 { 180_000u64 } else { wait_ms }
+        loop {
+            let busy: u64 = live_busy_count(state, caller_agent)
+            if busy == 0u64 { break }
+            if waited >= cap {
+                hub_balancer_unlock(state)
+                broadcast_backends_now(state)
+                return .Err("GPU busy (${busy} active run(s)); wait for completion or pass force=true")
+            }
+            std.time.sleep(std.time.millis(500i64))
+            waited += 500u64
+        }
+    }
+    hub_balancer_set_phase(state, "stopping")
+    broadcast_backends_now(state)
+    stop_all_gpu_backends(defs)
+    wait_vram_clear(10_000u64)
+
+    hub_balancer_set_phase(state, "starting")
+    broadcast_backends_now(state)
+    let started: Option<str> = bal_run(["sh", "-c", target.start_cmd.clone()], BAL_START_NS)
+    let (now_up, _nm, _nc, _ns, _nb) = probe_port_state(target.port, target.kind)
+    if started is .None && !now_up {
+        hub_balancer_unlock(state)
+        broadcast_backends_now(state)
+        return .Err("failed to start backend '${target.id}'")
+    }
+    if update_default { update_kinoko_default_model(home, target) }
+    hub_balancer_unlock(state)
+    let snap: std.json.Value = balancer_status_json(state)
+    let _ = hub_emit(state, 0u8, "", "", encode(snap.clone()))
+    .Ok(snap)
+}
+
+pub fn balancer_stop(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    force: bool,
+    wait_ms: u64,
+) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let home: str = hub_home(state)
+    let defs: Vec<BackendDef> = load_backends(home)
+    if !hub_balancer_try_lock(state, "", "stopping") {
+        return .Err("GPU switch already in progress; wait a moment")
+    }
+    if !force {
+        let waited: u64 = 0u64
+        let cap: u64 = if wait_ms > 60_000u64 { 60_000u64 } else { wait_ms }
+        loop {
+            let busy: u64 = live_busy_count(state, "")
+            if busy == 0u64 { break }
+            if waited >= cap {
+                hub_balancer_unlock(state)
+                broadcast_backends_now(state)
+                return .Err("GPU busy (${busy} active run(s)); wait or pass force=true")
+            }
+            std.time.sleep(std.time.millis(500i64))
+            waited += 500u64
+        }
+    }
+    broadcast_backends_now(state)
+    stop_all_gpu_backends(defs)
+    wait_vram_clear(8_000u64)
+    hub_balancer_unlock(state)
+    let snap: std.json.Value = balancer_status_json(state)
+    let _ = hub_emit(state, 0u8, "", "", encode(snap.clone()))
+    .Ok(snap)
+}
+
+/// Background task servicing non-blocking WebSocket backend switch/stop requests.
+pub fn balancer_supervisor(move state: std.sync.Shared<std.sync.Mutex<HubState>>)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    loop {
+        if hub_is_stopped(state) { break }
+        match hub_take_switch_job(state) {
+            .Some(job) => {
+                let res: Result<std.json.Value, str> = if job.stop_only {
+                    balancer_stop(state, job.force, job.wait_ms)
+                } else {
+                    balancer_switch(state, job.backend_id.clone(), job.force, job.wait_ms, job.agent.clone(), job.update_default)
+                }
+                match res {
+                    .Ok(snap) => {
+                        if !job.stop_only && job.agent.len() > 0u64 {
+                            let defs: Vec<BackendDef> = load_backends(hub_home(state))
+                            for d in defs {
+                                if d.id == job.backend_id && d.kind == "llm" && d.model.len() > 0u64 {
+                                    let cmd: std.json.ObjectBuilder = jobj()
+                                    cmd.push("type", jstr("command"))
+                                    cmd.push("name", jstr("models"))
+                                    cmd.push("arg", jstr(d.model))
+                                    hub_queue_agent_cmd(state, job.agent.clone(), 0u8, encode(cmd.finish()))
+                                    break
+                                }
+                            }
+                        }
+                        let o: std.json.ObjectBuilder = jobj()
+                        o.push("type", jstr("ok"))
+                        if job.req_id.len() > 0u64 { o.push("id", jstr(job.req_id)) }
+                        o.push("backends", snap)
+                        let _ = hub_emit(state, 2u8, "${job.conn_id}", "", encode(o.finish()))
+                    },
+                    .Err(why) => {
+                        let o: std.json.ObjectBuilder = jobj()
+                        o.push("type", jstr("error"))
+                        if job.req_id.len() > 0u64 { o.push("id", jstr(job.req_id)) }
+                        o.push("detail", jstr(why))
+                        let _ = hub_emit(state, 2u8, "${job.conn_id}", "", encode(o.finish()))
+                    },
+                }
+            },
+            .None => {
+                let slept: bool = try {
+                    std.tasks.sleep(std.time.millis(60i64))?
+                    true
+                } catch {
+                    std.tasks.Cancelled { .. } => false,
+                }
+                if !slept { break }
+            },
+        }
+    }
+    std.sync.Shared.release_mutex(move state)
+}

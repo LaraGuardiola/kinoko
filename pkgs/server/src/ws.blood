@@ -745,6 +745,42 @@ priv fn handle_device_msg(
         if id.len() > 0u64 { o.push("id", jstr(id)) }
         o.push("lines", render_simple_lines(text, width))
         send_conn(state, conn_id, o.finish())
+    } else if kind == "backends" {
+        let mut_snap: std.json.Value = balancer_status_json(state)
+        if id.len() > 0u64 { let _ = core.jsonx.set_field(mut mut_snap, "id", jstr(id)) }
+        send_conn(state, conn_id, mut_snap)
+    } else if kind == "backend_switch" {
+        let target: str = std.text.trim(field_str(msg, "backend") ?? "")
+        if target.len() == 0u64 {
+            reply_error(state, conn_id, id, "backend_switch requires backend id")
+            return
+        }
+        let force: bool = field_bool(msg, "force") ?? false
+        let wait_ms: u64 = field_u64(msg, "waitMs") ?? 30_000u64
+        let update_default: bool = field_bool(msg, "updateDefault") ?? true
+        hub_enqueue_switch_job(state, SwitchJob {
+            conn_id,
+            req_id: id,
+            stop_only: false,
+            backend_id: target,
+            agent,
+            force,
+            wait_ms,
+            update_default,
+        })
+    } else if kind == "backend_stop" {
+        let force: bool = field_bool(msg, "force") ?? false
+        let wait_ms: u64 = field_u64(msg, "waitMs") ?? 15_000u64
+        hub_enqueue_switch_job(state, SwitchJob {
+            conn_id,
+            req_id: id,
+            stop_only: true,
+            backend_id: "",
+            agent: "",
+            force,
+            wait_ms,
+            update_default: false,
+        })
     } else if kind == "stop" {
         match hub_agent_rec(state, agent.clone()) {
             .None => reply_error(state, conn_id, id, "no agent ${agent}"),
