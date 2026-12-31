@@ -646,6 +646,19 @@ priv fn handle_device_msg(
         if !queue_rpc(state, conn_id, id, agent, 0u8, "", mut cmd) {
             reply_error(state, conn_id, id, "no agent ${agent}")
         }
+    } else if kind == "queue_edit" || kind == "queue_remove" {
+        let e = agent_ready(state, agent)
+        if e is .Some(detail) { reply_error(state, conn_id, id, detail); return }
+        let idx_opt: Option<u64> = field_u64(msg, "index")
+        let .Some(idx) = idx_opt else { reply_error(state, conn_id, id, "${kind} needs index"); return }
+        let cmd: std.json.Value = obj_with_type(kind)
+        let _ = core.jsonx.set_field(mut cmd, "index", ju64(idx))
+        if kind == "queue_edit" {
+            let _ = core.jsonx.set_field(mut cmd, "text", jstr(field_str(msg, "text") ?? ""))
+        }
+        if !queue_rpc(state, conn_id, id, agent, 0u8, "", mut cmd) {
+            reply_error(state, conn_id, id, "no agent ${agent}")
+        }
     } else if kind == "approve" {
         let request_opt: Option<str> = field_str(msg, "request")
         let allow_opt: Option<bool> = field_bool(msg, "allow")

@@ -199,6 +199,85 @@ priv fn engine_unqueue(
     taken
 }
 
+priv fn engine_remove_queued(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    index: u64,
+) -> bool needs { Events, Extensions } {
+    let changed: bool = std.sync.Shared.with_mutex<AgentState, bool>(a, |mut st: AgentState| -> bool {
+        let sn: u64 = st.steer.len()
+        if index < sn {
+            let next: Vec<Queued> = Vec.with_capacity(sn - 1u64)
+            for i in 0..sn {
+                if i != index {
+                    if st.steer.get_cloned(i) is .Some(q) { next.push(q) }
+                }
+            }
+            st.steer = next
+            return true
+        }
+        let fi: u64 = index - sn
+        let fn_len: u64 = st.follow_up.len()
+        if fi < fn_len {
+            let next: Vec<Queued> = Vec.with_capacity(fn_len - 1u64)
+            for i in 0..fn_len {
+                if i != fi {
+                    if st.follow_up.get_cloned(i) is .Some(q) { next.push(q) }
+                }
+            }
+            st.follow_up = next
+            return true
+        }
+        false
+    })
+    if changed { notify_queue_change(a) }
+    changed
+}
+
+priv fn engine_edit_queued(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    index: u64,
+    new_text: str,
+) -> bool needs { Events, Extensions } {
+    let trimmed: str = new_text.trim()
+    if trimmed.len() == 0u64 { return engine_remove_queued(a, index) }
+    let changed: bool = std.sync.Shared.with_mutex<AgentState, bool>(a, |mut st: AgentState| -> bool {
+        let sn: u64 = st.steer.len()
+        if index < sn {
+            let next: Vec<Queued> = Vec.with_capacity(sn)
+            for i in 0..sn {
+                if st.steer.get_cloned(i) is .Some(q) {
+                    if i == index {
+                        next.push(Queued { text: trimmed.clone(), images: q.images, seq: q.seq, kind: q.kind })
+                    } else {
+                        next.push(q)
+                    }
+                }
+            }
+            st.steer = next
+            return true
+        }
+        let fi: u64 = index - sn
+        let fn_len: u64 = st.follow_up.len()
+        if fi < fn_len {
+            let next: Vec<Queued> = Vec.with_capacity(fn_len)
+            for i in 0..fn_len {
+                if st.follow_up.get_cloned(i) is .Some(q) {
+                    if i == fi {
+                        next.push(Queued { text: trimmed.clone(), images: q.images, seq: q.seq, kind: q.kind })
+                    } else {
+                        next.push(q)
+                    }
+                }
+            }
+            st.follow_up = next
+            return true
+        }
+        false
+    })
+    if changed { notify_queue_change(a) }
+    changed
+}
+
 priv fn engine_restart(
     a: std.sync.Shared<std.sync.Mutex<AgentState>>,
     session: Option<store.session.Session>,

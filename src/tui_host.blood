@@ -1739,6 +1739,33 @@ priv fn host_link_handle_line(mut st: HostState, line: str) needs {
         }
         return
     }
+    if kind == "queue_edit" {
+        let idx_opt: Option<u64> = core.jsonx.object_get_u64(msg.clone(), "index")
+        let .Some(idx) = idx_opt else {
+            let _ = link_write(mut st, host_json_reply_error(id, "queue_edit needs index"))
+            return
+        }
+        let text: str = core.jsonx.object_get_str(msg, "text") ?? ""
+        if agent.edit_queued(st.agent, idx, text) {
+            let _ = link_write(mut st, host_json_reply_ok(id, "queue updated"))
+        } else {
+            let _ = link_write(mut st, host_json_reply_error(id, "queued message not found"))
+        }
+        return
+    }
+    if kind == "queue_remove" {
+        let idx_opt: Option<u64> = core.jsonx.object_get_u64(msg, "index")
+        let .Some(idx) = idx_opt else {
+            let _ = link_write(mut st, host_json_reply_error(id, "queue_remove needs index"))
+            return
+        }
+        if agent.remove_queued(st.agent, idx) {
+            let _ = link_write(mut st, host_json_reply_ok(id, "queue removed"))
+        } else {
+            let _ = link_write(mut st, host_json_reply_error(id, "queued message not found"))
+        }
+        return
+    }
     if kind == "abort" {
         agent.abort(st.agent)
         let _ = link_write(mut st, host_json_reply_ok(id, "aborting"))

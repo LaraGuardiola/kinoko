@@ -146,12 +146,37 @@ priv fn shell_command(script: str) -> std.sys.Command {
     cmd
 }
 
+/// True iff `ps -eo pgid=,stat=` output reports at least one non-zombie, non-dead process in `pgid`.
+pub fn ps_pgid_has_live(stdout: str, pgid: u32) -> bool {
+    let want: str = "${pgid}"
+    for raw in stdout.split("\n") {
+        let s: str = raw.trim()
+        if s.len() == 0u64 { continue }
+        let sp: Option<u64> = loop (i: u64 = 0u64) {
+            if i >= s.len() { break .None }
+            let b: u8 = s.byte(i)
+            if b == 32u8 || b == 9u8 { break .Some(i) }
+            continue(i + 1u64)
+        }
+        let .Some(idx) = sp else { continue }
+        let p_str: str = s[0u64..idx].trim()
+        if p_str != want { continue }
+        let st_str: str = s[idx..s.len()].trim()
+        if st_str.len() == 0u64 { continue }
+        let first: u8 = st_str.byte(0u64)
+        // Z = zombie (defunct), X/x = dead; ignore those so killed/reap-pending jobs don't linger.
+        if first != 90u8 && first != 88u8 && first != 120u8 {
+            return true
+        }
+    }
+    false
+}
+
 priv fn group_alive(pid: u32) -> bool needs { std.sys.Process } {
     if pid == 0u32 || std.os.target() is .Windows { return false }
-    let cmd: std.sys.Command = std.sys.command("sh")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "kill -0 -${pid}")
-    cmd.stdout = std.sys.Stream.Null
+    let cmd: std.sys.Command = std.sys.command("ps")
+    std.sys.arg(mut cmd, "-eo")
+    std.sys.arg(mut cmd, "pgid=,stat=")
     cmd.stderr = std.sys.Stream.Null
     let out_opt: Option<std.sys.Output> = try {
         .Some(std.sys.Process.run_status(cmd)?)
@@ -159,7 +184,11 @@ priv fn group_alive(pid: u32) -> bool needs { std.sys.Process } {
         std.sys.IoError { .. } => .None,
     }
     match out_opt {
-        .Some(out) => out.status is std.sys.Exit.Code { code: 0u8 },
+        .Some(out) => if out.status is std.sys.Exit.Code { code: 0u8 } {
+            ps_pgid_has_live(out.stdout, pid)
+        } else {
+            false
+        },
         .None => false,
     }
 }
@@ -321,6 +350,10 @@ priv fn jobs_refresh(jobs: std.sync.Shared<std.sync.Mutex<JobsState>>) needs { s
                 if !(entry.job.state is JobState.Running) { continue }
                 let code: Option<i32> = status_code(entry.status_path.clone())
                 let alive: bool = group_alive(entry.job.pid)
+                if code is .None && !alive {
+                    // The wrapper shell writes .status-* right before exiting; re-read once after death.
+                    code = status_code(entry.status_path.clone())
+                }
                 let finished: bool = code is .Some(_) || !alive
                 if finished {
                     let state: JobState = if entry.job.state is JobState.Killed {
@@ -416,7 +449,7 @@ pub fn jobs_kill(jobs: std.sync.Shared<std.sync.Mutex<JobsState>>, id: u64) -> b
     if std.os.target() is .Windows || pid == 0u32 { return true }
     let cmd: std.sys.Command = std.sys.command("sh")
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "kill -TERM -- -${pid}")
+    std.sys.arg(mut cmd, "kill -TERM -- -${pid} 2>/dev/null; sleep 0.2; kill -KILL -- -${pid} 2>/dev/null; true")
     cmd.stdout = std.sys.Stream.Null
     cmd.stderr = std.sys.Stream.Null
     let _ = try { std.sys.Process.run_status(cmd)?; 0u64 } catch { std.sys.IoError { .. } => 0u64 }

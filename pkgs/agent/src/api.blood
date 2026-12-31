@@ -391,6 +391,21 @@ pub fn unqueue(
     engine_unqueue(a, which)
 }
 
+pub fn remove_queued(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    index: u64,
+) -> bool needs { Events, Extensions } {
+    engine_remove_queued(a, index)
+}
+
+pub fn edit_queued(
+    a: std.sync.Shared<std.sync.Mutex<AgentState>>,
+    index: u64,
+    text: str,
+) -> bool needs { Events, Extensions } {
+    engine_edit_queued(a, index, text)
+}
+
 pub fn set_auto_approve(a: std.sync.Shared<std.sync.Mutex<AgentState>>, on: bool) {
     std.sync.Shared.with_mutex<AgentState, ()>(a, |mut st: AgentState| { st.auto_approve = on })
 }
