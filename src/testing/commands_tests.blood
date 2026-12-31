@@ -404,7 +404,7 @@ test "commands list only those the host can do" {
         defer command_host_close(move basic)
         let names: Vec<str> = []
         for c in command_list(basic) { names.push(c.name.clone()) }
-        assert names == ["compact", "models", "clear", "help"]
+        assert names == ["compact", "models", "backend", "clear", "help"]
         let full = command_host_new(a)
         defer command_host_close(move full)
         full.has_new_session = true
@@ -415,7 +415,7 @@ test "commands list only those the host can do" {
         let got: Vec<str> = []
         for c in command_list(full) { got.push("${c.name}:${c.kind}") }
         assert got == [
-            "new:run", "compact:run", "thinking:list", "models:list",
+            "new:run", "compact:run", "thinking:list", "models:list", "backend:list",
             "extensions:list", "profile:list", "session:run", "clear:run",
             "fork:run", "help:run",
         ]
@@ -662,7 +662,7 @@ test "through rpc: get_commands and command; no host refuses" {
         for c in core.jsonx.array_elems(core.jsonx.object_get(r0, "commands") ?? .Null) ?? [] {
             cnames.push(core.jsonx.object_get_str(c, "name") ?? "")
         }
-        assert cnames == ["compact", "thinking", "models", "clear", "help"]
+        assert cnames == ["compact", "thinking", "models", "backend", "clear", "help"]
         let command = c_cmd("command", .Some("t"))
         command.push("name", core.jsonx.str_value("thinking"))
         command.push("arg", core.jsonx.str_value("medium"))

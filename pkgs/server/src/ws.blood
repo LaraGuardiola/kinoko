@@ -646,6 +646,19 @@ priv fn handle_device_msg(
         if !queue_rpc(state, conn_id, id, agent, 0u8, "", mut cmd) {
             reply_error(state, conn_id, id, "no agent ${agent}")
         }
+    } else if kind == "queue_edit" || kind == "queue_remove" {
+        let e = agent_ready(state, agent)
+        if e is .Some(detail) { reply_error(state, conn_id, id, detail); return }
+        let idx_opt: Option<u64> = field_u64(msg, "index")
+        let .Some(idx) = idx_opt else { reply_error(state, conn_id, id, "${kind} needs index"); return }
+        let cmd: std.json.Value = obj_with_type(kind)
+        let _ = core.jsonx.set_field(mut cmd, "index", ju64(idx))
+        if kind == "queue_edit" {
+            let _ = core.jsonx.set_field(mut cmd, "text", jstr(field_str(msg, "text") ?? ""))
+        }
+        if !queue_rpc(state, conn_id, id, agent, 0u8, "", mut cmd) {
+            reply_error(state, conn_id, id, "no agent ${agent}")
+        }
     } else if kind == "approve" {
         let request_opt: Option<str> = field_str(msg, "request")
         let allow_opt: Option<bool> = field_bool(msg, "allow")
@@ -745,6 +758,42 @@ priv fn handle_device_msg(
         if id.len() > 0u64 { o.push("id", jstr(id)) }
         o.push("lines", render_simple_lines(text, width))
         send_conn(state, conn_id, o.finish())
+    } else if kind == "backends" {
+        let mut_snap: std.json.Value = balancer_status_json(state)
+        if id.len() > 0u64 { let _ = core.jsonx.set_field(mut mut_snap, "id", jstr(id)) }
+        send_conn(state, conn_id, mut_snap)
+    } else if kind == "backend_switch" {
+        let target: str = std.text.trim(field_str(msg, "backend") ?? "")
+        if target.len() == 0u64 {
+            reply_error(state, conn_id, id, "backend_switch requires backend id")
+            return
+        }
+        let force: bool = field_bool(msg, "force") ?? false
+        let wait_ms: u64 = field_u64(msg, "waitMs") ?? 30_000u64
+        let update_default: bool = field_bool(msg, "updateDefault") ?? true
+        hub_enqueue_switch_job(state, SwitchJob {
+            conn_id,
+            req_id: id,
+            stop_only: false,
+            backend_id: target,
+            agent,
+            force,
+            wait_ms,
+            update_default,
+        })
+    } else if kind == "backend_stop" {
+        let force: bool = field_bool(msg, "force") ?? false
+        let wait_ms: u64 = field_u64(msg, "waitMs") ?? 15_000u64
+        hub_enqueue_switch_job(state, SwitchJob {
+            conn_id,
+            req_id: id,
+            stop_only: true,
+            backend_id: "",
+            agent: "",
+            force,
+            wait_ms,
+            update_default: false,
+        })
     } else if kind == "stop" {
         match hub_agent_rec(state, agent.clone()) {
             .None => reply_error(state, conn_id, id, "no agent ${agent}"),

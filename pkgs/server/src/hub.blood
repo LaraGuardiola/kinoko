@@ -114,6 +114,11 @@ pub struct HubState {
     pub next_link: u64 = 1u64,
     pub claimed_links: Map<u64, LinkJob> = Map.new(),
     pub attached_harnesses: Vec<str> = [],
+    pub balancer_busy: bool = false,
+    pub balancer_target: str = "",
+    pub balancer_phase: str = "",
+    pub balancer_since: u64 = 0u64,
+    pub switch_jobs: Vec<SwitchJob> = [],
     pub stop: bool = false,
 }
 
@@ -209,6 +214,65 @@ pub fn hub_is_stopped(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> bool 
 
 pub fn hub_started_ms(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> u64 {
     std.sync.Shared.with_mutex<HubState, u64>(state, |mut st: HubState| -> u64 { st.started_ms })
+}
+
+pub fn hub_running_agent_count(state: std.sync.Shared<std.sync.Mutex<HubState>>, exclude_id: str) -> u64 {
+    std.sync.Shared.with_mutex<HubState, u64>(state, |mut st: HubState| -> u64 {
+        let count: u64 = 0u64
+        for i in 0..st.agents.len() {
+            if st.agents[i].state == "running" && (exclude_id.len() == 0u64 || st.agents[i].id != exclude_id) {
+                count += 1u64
+            }
+        }
+        count
+    })
+}
+
+pub fn hub_balancer_try_lock(state: std.sync.Shared<std.sync.Mutex<HubState>>, target: str, phase: str) -> bool
+    needs { std.sys.Clock } {
+    let now: u64 = now_ms()
+    std.sync.Shared.with_mutex<HubState, bool>(state, |mut st: HubState| -> bool {
+        if st.balancer_busy { return false }
+        st.balancer_busy = true
+        st.balancer_target = target.clone()
+        st.balancer_phase = phase.clone()
+        st.balancer_since = now
+        true
+    })
+}
+
+pub fn hub_balancer_set_phase(state: std.sync.Shared<std.sync.Mutex<HubState>>, phase: str) {
+    std.sync.Shared.with_mutex<HubState, ()>(state, |mut st: HubState| {
+        st.balancer_phase = phase.clone()
+    })
+}
+
+pub fn hub_balancer_unlock(state: std.sync.Shared<std.sync.Mutex<HubState>>) {
+    std.sync.Shared.with_mutex<HubState, ()>(state, |mut st: HubState| {
+        st.balancer_busy = false
+        st.balancer_target = ""
+        st.balancer_phase = ""
+        st.balancer_since = 0u64
+    })
+}
+
+pub fn hub_balancer_snapshot(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> (bool, str, str, u64) {
+    std.sync.Shared.with_mutex<HubState, (bool, str, str, u64)>(state, |mut st: HubState| -> (bool, str, str, u64) {
+        (st.balancer_busy, st.balancer_target.clone(), st.balancer_phase.clone(), st.balancer_since)
+    })
+}
+
+pub fn hub_enqueue_switch_job(state: std.sync.Shared<std.sync.Mutex<HubState>>, job: SwitchJob) {
+    std.sync.Shared.with_mutex<HubState, ()>(state, |mut st: HubState| {
+        st.switch_jobs.push(job.clone())
+    })
+}
+
+pub fn hub_take_switch_job(state: std.sync.Shared<std.sync.Mutex<HubState>>) -> Option<SwitchJob> {
+    std.sync.Shared.with_mutex<HubState, Option<SwitchJob>>(state, |mut st: HubState| -> Option<SwitchJob> {
+        if st.switch_jobs.len() == 0u64 { return .None }
+        st.switch_jobs.try_remove(0u64)
+    })
 }
 
 // --- outbox -------------------------------------------------------------------------------

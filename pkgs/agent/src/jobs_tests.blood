@@ -187,3 +187,36 @@ test "jobs_sync_count and jobs_poll_and_deliver do not block on idle wake prompt
         assert (counts.get_cloned(1u64) ?? 0u64) == 0u64
     }
 }
+
+test "zombie-only ps stat lines are treated as dead and steer queue supports edit and remove" {
+    provide {
+        Provider.Fake, ToolHost.Fake, FakeCtl.Mem, Events.None, Extensions.None, UsageHook.None,
+        std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        assert !ps_pgid_has_live("", 42u32)
+        assert !ps_pgid_has_live("   42 Zs\n   42 Z+\n   99 Sl\n", 42u32)
+        assert ps_pgid_has_live("   42 Zs\n   42 Sl\n", 42u32)
+        assert ps_pgid_has_live("42 R+\n", 42u32)
+
+        let a = make_agent(TestOpts {})
+        defer close_agent(move a)
+        steer(a, "first steer", [])
+        steer(a, "second steer", [])
+        follow_up(a, "later note", [])
+        let _ = take_events(a)
+
+        assert edit_queued(a, 1u64, "edited second")
+        assert remove_queued(a, 0u64)
+        assert !remove_queued(a, 99u64)
+        let evs: Vec<core.AgentEvent> = take_events(a)
+        assert evs.len() == 2u64
+        match evs.get_cloned(1u64) {
+            .Some(core.AgentEvent.QueueChange { steer: s, follow_up: f }) => {
+                assert s.len() == 1u64 && (s.get_cloned(0u64) ?? "") == "edited second"
+                assert f.len() == 1u64 && (f.get_cloned(0u64) ?? "") == "later note"
+            },
+            _ => assert false,
+        }
+    }
+}

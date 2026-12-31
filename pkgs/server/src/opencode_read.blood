@@ -24,7 +24,14 @@ priv fn opencode_db_path(home: str) -> str {
 priv fn run_sqlite_json(db: str, sql: str) -> Option<Vec<std.json.Value>>
     needs { std.sys.Process, std.sys.Fs } {
     if !(std.sys.Fs.exists(db) ?? false) { return .None }
-    let raw: str = run_quick(["sqlite3", "-readonly", "-json", db.clone(), sql.clone()]) ?? ""
+    let raw: str = run_quick([
+        "sqlite3", "-readonly", "-json",
+        "-cmd", ".output /dev/null",
+        "-cmd", "PRAGMA mmap_size=0;",
+        "-cmd", "PRAGMA cache_size=-1000;",
+        "-cmd", ".output stdout",
+        db.clone(), sql.clone(),
+    ]) ?? ""
     let trimmed: str = std.text.trim(raw)
     if trimmed.len() == 0u64 { return .None }
     let parsed: Option<std.json.Value> = parse(trimmed)
@@ -90,7 +97,7 @@ pub fn opencode_latest_session(home: str, cwd: str, min_created: u64) -> Option<
     if home.len() == 0u64 || cwd.len() == 0u64 { return .None }
     let db: str = opencode_db_path(home)
     let qcwd: str = sql_quote(cwd)
-    let cols: str = "s.id, s.directory, s.title, coalesce(s.model, '') AS model, s.time_updated, coalesce((SELECT m.data FROM message m WHERE m.session_id = s.id ORDER BY m.time_created DESC, m.id DESC LIMIT 1), '') AS last_msg, (SELECT count(*) FROM part p WHERE p.session_id = s.id AND json_extract(p.data, '$.type') = 'tool' AND json_extract(p.data, '$.state.status') IN ('running', 'pending')) AS active_parts"
+    let cols: str = "s.id, s.directory, s.title, coalesce(s.model, '') AS model, s.time_updated, coalesce((SELECT json_object('role', json_extract(m.data, '$.role'), 'finish', json_extract(m.data, '$.finish'), 'modelID', json_extract(m.data, '$.modelID'), 'model', json_extract(m.data, '$.model'), 'time', json_extract(m.data, '$.time')) FROM message m WHERE m.session_id = s.id ORDER BY m.time_created DESC, m.id DESC LIMIT 1), '') AS last_msg, (SELECT count(*) FROM part p WHERE p.session_id = s.id AND json_extract(p.data, '$.type') = 'tool' AND json_extract(p.data, '$.state.status') IN ('running', 'pending')) AS active_parts"
     let since_clause: str = if min_created > 0u64 { " AND s.time_created >= ${min_created}" } else { "" }
     let sql: str = "SELECT ${cols} FROM session s WHERE s.directory = '${qcwd}' AND s.time_archived IS NULL${since_clause} ORDER BY s.time_updated DESC LIMIT 1;"
     let rows: Vec<std.json.Value> = run_sqlite_json(db, sql) ?? []
@@ -248,7 +255,7 @@ pub fn opencode_session_messages(home: str, session_id: str) -> (std.json.Value,
     if home.len() == 0u64 || session_id.len() == 0u64 { return (jarr(), "") }
     let db: str = opencode_db_path(home)
     let qid: str = sql_quote(session_id)
-    let sql: str = "SELECT m.id, m.time_created, m.data AS mdata, (SELECT json_group_array(CASE WHEN json_extract(p.data, '$.type') = 'file' THEN json_object('type', 'file', 'mime', json_extract(p.data, '$.mime')) WHEN json_extract(p.data, '$.type') = 'tool' THEN json_object('type', 'tool', 'tool', json_extract(p.data, '$.tool'), 'callID', json_extract(p.data, '$.callID'), 'status', json_extract(p.data, '$.state.status'), 'input', json(coalesce(json_extract(p.data, '$.state.input'), '{}')), 'output', substr(coalesce(json_extract(p.data, '$.state.output'), ''), 1, 12000)) ELSE json(p.data) END) FROM part p WHERE p.message_id = m.id ORDER BY p.time_created, p.id) AS parts FROM message m WHERE m.session_id = '${qid}' ORDER BY m.time_created DESC LIMIT 28;"
+    let sql: str = "SELECT m.id, m.time_created, json_object('role', json_extract(m.data, '$.role'), 'modelID', json_extract(m.data, '$.modelID')) AS mdata, (SELECT json_group_array(CASE WHEN json_extract(p.data, '$.type') = 'file' THEN json_object('type', 'file', 'mime', json_extract(p.data, '$.mime')) WHEN json_extract(p.data, '$.type') = 'tool' THEN json_object('type', 'tool', 'tool', json_extract(p.data, '$.tool'), 'callID', json_extract(p.data, '$.callID'), 'status', json_extract(p.data, '$.state.status'), 'input', json(coalesce(json_extract(p.data, '$.state.input'), '{}')), 'output', substr(coalesce(json_extract(p.data, '$.state.output'), ''), 1, 12000)) ELSE json(p.data) END) FROM part p WHERE p.message_id = m.id ORDER BY p.time_created, p.id) AS parts FROM message m WHERE m.session_id = '${qid}' ORDER BY m.time_created DESC LIMIT 28;"
     let rows: Vec<std.json.Value> = run_sqlite_json(db, sql) ?? []
     opencode_rows_to_messages(rows)
 }

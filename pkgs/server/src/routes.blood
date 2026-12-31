@@ -17,6 +17,12 @@ const R_FILE: u32 = 13
 const R_HUB_AGENTS: u32 = 14
 const R_HUB_SEND: u32 = 15
 const R_HUB_CAPTURE: u32 = 16
+const R_BACKENDS_GET: u32 = 17
+const R_BACKENDS_SWITCH: u32 = 18
+const R_BACKENDS_STOP: u32 = 19
+const R_HUB_BACKENDS_GET: u32 = 20
+const R_HUB_BACKENDS_SWITCH: u32 = 21
+const R_HUB_BACKENDS_STOP: u32 = 22
 
 struct PendingUpgrade {
     rid: u64,
@@ -58,6 +64,12 @@ pub layer HubRoutes(
         b.add(http.Method.Get, "/api/hub/agents", R_HUB_AGENTS)?
         b.add(http.Method.Post, "/api/hub/send", R_HUB_SEND)?
         b.add(http.Method.Get, "/api/hub/capture", R_HUB_CAPTURE)?
+        b.add(http.Method.Get, "/v1/backends", R_BACKENDS_GET)?
+        b.add(http.Method.Post, "/v1/backends/switch", R_BACKENDS_SWITCH)?
+        b.add(http.Method.Post, "/v1/backends/stop", R_BACKENDS_STOP)?
+        b.add(http.Method.Get, "/api/hub/backends", R_HUB_BACKENDS_GET)?
+        b.add(http.Method.Post, "/api/hub/backends/switch", R_HUB_BACKENDS_SWITCH)?
+        b.add(http.Method.Post, "/api/hub/backends/stop", R_HUB_BACKENDS_STOP)?
         b.add(http.Method.Get, "/lab", R_LAB)?
         b.add(http.Method.Get, "/*rest", R_STATIC)?
     }
@@ -141,6 +153,36 @@ pub layer HubRoutes(
                     return http.Outcome.Reply(unauthorized())
                 }
                 http.Outcome.Reply(handle_hub_capture(req, state))
+            },
+            R_BACKENDS_GET => match auth_device(req, devices_file) {
+                .None => http.Outcome.Reply(unauthorized()),
+                .Some(_) => http.Outcome.Reply(http.Response.json(200u16, balancer_status_json(state))),
+            },
+            R_BACKENDS_SWITCH => match auth_device(req, devices_file) {
+                .None => http.Outcome.Reply(unauthorized()),
+                .Some(_) => http.Outcome.Reply(handle_backends_switch(req, state)),
+            },
+            R_BACKENDS_STOP => match auth_device(req, devices_file) {
+                .None => http.Outcome.Reply(unauthorized()),
+                .Some(_) => http.Outcome.Reply(handle_backends_stop(req, state)),
+            },
+            R_HUB_BACKENDS_GET => {
+                if is_lan && (auth_device(req, devices_file) is .None) {
+                    return http.Outcome.Reply(unauthorized())
+                }
+                http.Outcome.Reply(http.Response.json(200u16, balancer_status_json(state)))
+            },
+            R_HUB_BACKENDS_SWITCH => {
+                if is_lan && (auth_device(req, devices_file) is .None) {
+                    return http.Outcome.Reply(unauthorized())
+                }
+                http.Outcome.Reply(handle_backends_switch(req, state))
+            },
+            R_HUB_BACKENDS_STOP => {
+                if is_lan && (auth_device(req, devices_file) is .None) {
+                    return http.Outcome.Reply(unauthorized())
+                }
+                http.Outcome.Reply(handle_backends_stop(req, state))
             },
             R_DEVICE => match auth_device(req, devices_file) {
                 .None => http.Outcome.Reply(unauthorized()),
@@ -532,4 +574,54 @@ priv fn handle_hub_capture(req: http.Request, state: std.sync.Shared<std.sync.Mu
     o.push("interactive", jbool(rec.interactive))
     o.push("text", jstr(text))
     http.Response.json(200u16, o.finish())
+}
+
+priv fn handle_backends_switch(req: http.Request, state: std.sync.Shared<std.sync.Mutex<HubState>>) -> http.Response
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let raw: str = std.text.from_utf8_lossy(req.body_bytes())
+    let parsed: Option<std.json.Value> = parse(raw)
+    let .Some(body) = parsed else {
+        return http.Response.json(400u16, err_obj("invalid JSON body"))
+    }
+    let backend: str = std.text.trim(field_str(body, "backend") ?? "")
+    if backend.len() == 0u64 {
+        return http.Response.json(400u16, err_obj("backend is required"))
+    }
+    let force: bool = field_bool(body, "force") ?? false
+    let wait_ms: u64 = field_u64(body, "waitMs") ?? 30_000u64
+    let caller: str = std.text.trim(field_str(body, "agent") ?? "")
+    let update_default: bool = field_bool(body, "updateDefault") ?? true
+    match balancer_switch(state, backend, force, wait_ms, caller, update_default) {
+        .Ok(snap) => {
+            let o: std.json.ObjectBuilder = jobj()
+            o.push("ok", jbool(true))
+            o.push("backends", snap)
+            http.Response.json(200u16, o.finish())
+        },
+        .Err(why) => {
+            let code: u16 = if why.contains("busy") || why.contains("progress") { 409u16 } else { 500u16 }
+            http.Response.json(code, err_obj(why))
+        },
+    }
+}
+
+priv fn handle_backends_stop(req: http.Request, state: std.sync.Shared<std.sync.Mutex<HubState>>) -> http.Response
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let raw: str = std.text.from_utf8_lossy(req.body_bytes())
+    let parsed: Option<std.json.Value> = if std.text.trim(raw).len() > 0u64 { parse(raw) } else { .Some(jobj().finish()) }
+    let body: std.json.Value = parsed ?? jobj().finish()
+    let force: bool = field_bool(body, "force") ?? false
+    let wait_ms: u64 = field_u64(body, "waitMs") ?? 15_000u64
+    match balancer_stop(state, force, wait_ms) {
+        .Ok(snap) => {
+            let o: std.json.ObjectBuilder = jobj()
+            o.push("ok", jbool(true))
+            o.push("backends", snap)
+            http.Response.json(200u16, o.finish())
+        },
+        .Err(why) => {
+            let code: u16 = if why.contains("busy") || why.contains("progress") { 409u16 } else { 500u16 }
+            http.Response.json(code, err_obj(why))
+        },
+    }
 }

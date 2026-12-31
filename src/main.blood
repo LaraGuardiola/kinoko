@@ -32,6 +32,7 @@ priv fn root_usage() needs { std.sys.Stdio } {
     root_err("       kinoko send <id> <msg>  (send a message to any active session)\n")
     root_err("       kinoko attach <cmd...>  (hook & bridge any harness once)\n")
     root_err("       kinoko detach <name>    (remove auto-bridge hook for a harness)\n")
+    root_err("       kinoko engine <cmd>     (GPU load balancer: status, switch, stop, media, ask)\n")
     root_err("       kinoko eval --task ...  (benchmark harnesses on the same task)\n")
     root_err("       kinoko db <cmd>         (stats, migrate, rekey, backup, studio)\n")
     root_err("       kinoko memory <cmd>     (list, search, save, delete)\n")
@@ -141,6 +142,7 @@ priv fn run_kinoko(mut args: Vec<str>, home: str) -> u8 needs {
     let db_path: Option<str> = par.db_path.clone()
     let flag_context_window: Option<str> = par.flag("contextWindow")
     let flag_reasoning: Option<str> = par.flag("reasoningEffort")
+    let flag_thinking: Option<str> = par.flag("thinking")
     let flag_thinking_budget: Option<str> = par.flag("thinkingBudget")
     let flag_pairs: Vec<(str, str)> = par.flags.entries()
     let mode: ArgsMode = if explicit_mode || prompt is .Some(_) {
@@ -316,12 +318,16 @@ priv fn run_kinoko(mut args: Vec<str>, home: str) -> u8 needs {
 
     let profile_opt: Option<store.Profile> = if mode is ArgsMode.Print { .None } else { store.profiles.active_profile(home.clone()) }
     let explicit_thinking: bool = flag_reasoning is .Some(_) || flag_thinking_budget is .Some(_)
-    let saved_thinking: Option<str> = if mode is ArgsMode.Print || explicit_thinking {
+    let saved_thinking: Option<str> = if flag_thinking is .Some(t) {
+        .Some(t.clone())
+    } else if explicit_thinking {
         .None
     } else {
         store.config.load_saved_thinking(home.clone())
     }
-    let want_thinking: Option<str> = if explicit_thinking {
+    let want_thinking: Option<str> = if flag_thinking is .Some(t) {
+        .Some(t.clone())
+    } else if explicit_thinking {
         .None
     } else {
         match saved_thinking {
@@ -657,6 +663,18 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let rest: Vec<str> = args_after(args, 1u64)
         let home: str = root_home()
         run_detach_cli(rest, home)
+    } else if args.len() > 0u64 && args[0u64] == "engine" {
+        let rest: Vec<str> = args_after(args, 1u64)
+        let home: str = root_home()
+        let exe: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "kinoko" }
+        provide {
+            std.sys.Env.Snapshot,
+            std.tasks.Tasks = std.tasks.PoolTasks,
+            http.DnsLookup,
+            http.Client = http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)),
+        } {
+            run_engine_cli(rest, home, exe)
+        }
     } else if args.len() > 0u64 && args[0u64] == "eval" {
         let rest: Vec<str> = args_after(args, 1u64)
         let home: str = root_home()

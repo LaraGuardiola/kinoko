@@ -321,6 +321,33 @@ pub fn rpc_dispatch(
         }
         return false
     }
+    if kind == "queue_edit" {
+        let idx_opt: Option<u64> = core.jsonx.object_get_u64(cmd, "index")
+        let .Some(idx) = idx_opt else {
+            write_error(id, "queue_edit needs index")
+            return false
+        }
+        let text: str = core.jsonx.object_get_str(cmd, "text") ?? ""
+        if agent.edit_queued(rpc.agent, idx, text) {
+            write_ok_text(id, "queue updated")
+        } else {
+            write_error(id, "queued message not found")
+        }
+        return false
+    }
+    if kind == "queue_remove" {
+        let idx_opt: Option<u64> = core.jsonx.object_get_u64(cmd, "index")
+        let .Some(idx) = idx_opt else {
+            write_error(id, "queue_remove needs index")
+            return false
+        }
+        if agent.remove_queued(rpc.agent, idx) {
+            write_ok_text(id, "queue removed")
+        } else {
+            write_error(id, "queued message not found")
+        }
+        return false
+    }
     if kind == "abort" {
         agent.abort(rpc.agent)
         write_ok_text(id, "aborting")

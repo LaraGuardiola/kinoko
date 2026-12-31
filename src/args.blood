@@ -43,6 +43,7 @@ priv fn args_flag_key(key: str) -> Option<str> {
     else if key == "context-window" || key == "contextWindow" { .Some("contextWindow") }
     else if key == "max-output-tokens" || key == "maxOutputTokens" { .Some("maxOutputTokens") }
     else if key == "reasoning-effort" || key == "reasoningEffort" { .Some("reasoningEffort") }
+    else if key == "thinking" { .Some("thinking") }
     else if key == "thinking-budget" || key == "thinkingBudget" { .Some("thinkingBudget") }
     else if key == "thinking-replay" || key == "thinkingReplay" { .Some("thinkingReplay") }
     else if key == "retries" { .Some("retries") }
